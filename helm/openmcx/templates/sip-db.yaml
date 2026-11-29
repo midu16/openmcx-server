@@ -26,13 +26,13 @@ spec:
           env:
             - {name: MYSQL_DATABASE, value: mcx}
             - {name: MYSQL_USER, value: mcx}
-            - {name: MYSQL_PASSWORD_FILE, value: /run/secrets/mysql-password}
-            - {name: MYSQL_ROOT_PASSWORD_FILE, value: /run/secrets/mysql-root-password}
+            - {name: MYSQL_PASSWORD_FILE, value: /run/mysql-secret/mysql-password}
+            - {name: MYSQL_ROOT_PASSWORD_FILE, value: /run/mysql-secret/mysql-root-password}
           ports:
             - {name: mysql, containerPort: 3306, protocol: TCP}
           readinessProbe:
             exec:
-              command: [sh, -c, 'MYSQL_PWD=$(cat /run/secrets/mysql-root-password) mysql -h 127.0.0.1 -u root -D mcx -e "SELECT 1 FROM subscriber LIMIT 1" >/dev/null']
+              command: [sh, -c, 'MYSQL_PWD=$(cat /run/mysql-secret/mysql-root-password) mysql -h 127.0.0.1 -u root -D mcx -e "SELECT 1 FROM subscriber LIMIT 1" >/dev/null']
             periodSeconds: 3
             timeoutSeconds: 3
             failureThreshold: 3
@@ -44,7 +44,7 @@ spec:
             failureThreshold: 6
           volumeMounts:
             - {name: data, mountPath: /var/lib/mysql}
-            - {name: secrets, mountPath: /run/secrets, readOnly: true}
+            - {name: secrets, mountPath: /run/mysql-secret, readOnly: true}
             - {name: initdb, mountPath: /docker-entrypoint-initdb.d, readOnly: true}
           {{- include "openmcx.containerExtras" (dict "root" . "name" "sip-db") | nindent 10 }}
       volumes:

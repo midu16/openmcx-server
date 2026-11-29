@@ -1,0 +1,83 @@
+{{- /*
+OpenShift: the OAI 5G chart runs privileged workloads that OpenShift's default restricted-v2 forbids.
+- oai-upf runs as a privileged container (it owns the GTP/UPF user plane).
+- oai-nr-ue mounts a /dev/net/tun hostPath and adds NET_ADMIN/NET_RAW/SYS_NICE for the 5G PDU session tunnel.
+- ue-pool-route is a privileged, host-network + host-PID DaemonSet that routes the UE pool through the UPF.
+- the core NFs (amf, smf, pcf, ..., including nrf/udm) run as root and write a root-owned pid file
+  (e.g. /oai_udm00.pid); a non-root uid cannot.
+This SecurityContextConstraints allows exactly that, bound to this release's namespace, and is given
+a high priority so it wins over the other cluster-built-ins (which would otherwise fall back to
+restricted-v2 and the root NFs die on the pid file). Creating it needs cluster-admin.
+*/ -}}
+{{- if and .Values.openshift.enabled .Values.openshift.scc.create }}
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: oai-5g
+  labels:
+    {{- include "oai5g.labels" (dict "root" . "name" "scc") | nindent 4 }}
+  annotations:
+    kubernetes.io/description: >-
+      OAI 5G ({{ .Release.Namespace }}/{{ .Release.Name }}): privileged UPF, host network/PID +
+      /dev/net/tun UE, NET_ADMIN/NET_RAW/SYS_NICE, root core NFs.
+allowPrivilegedContainer: true
+allowPrivilegeEscalation: true
+allowHostDirVolumePlugin: false
+allowHostIPC: false
+allowHostNetwork: true
+allowHostPID: true
+allowHostPorts: true
+readOnlyRootFilesystem: false
+allowedCapabilities: [NET_ADMIN, NET_RAW, SYS_NICE]
+defaultAddCapabilities: []
+requiredDropCapabilities: []
+fsGroup:
+  type: RunAsAny
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+volumes: ['*']
+# Above the other cluster-built-ins, so privileged/hostworkloads use this instead of restricted-v2.
+priority: 1000
+users:
+  - system:serviceaccount:{{ .Release.Namespace }}:default
+groups: []
+---
+# oai-nr-ue also needs NET_ADMIN/NET_RAW/SYS_NICE without the host-network/PID hostpath of oai-5g.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: oai-nr-ue-tun
+  labels:
+    {{- include "oai5g.labels" (dict "root" . "name" "nr-ue") | nindent 4 }}
+  annotations:
+    kubernetes.io/description: >-
+      OAI nr-UE ({{ .Release.Namespace }}/{{ .Release.Name }}): /dev/net/tun hostPath +
+      NET_ADMIN/NET_RAW/SYS_NICE for the 5G PDU session tunnel.
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: true
+allowHostDirVolumePlugin: true
+allowHostIPC: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostPorts: false
+readOnlyRootFilesystem: false
+allowedCapabilities: [NET_ADMIN, NET_RAW, SYS_NICE]
+defaultAddCapabilities: []
+requiredDropCapabilities: []
+fsGroup:
+  type: RunAsAny
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+volumes: ['*']
+users:
+  - system:serviceaccount:{{ .Release.Namespace }}:default
+groups: []
+{{- end }}
