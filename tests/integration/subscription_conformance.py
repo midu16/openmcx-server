@@ -83,12 +83,21 @@ def main():
         if not mine:
             continue
         uri = mine[0]['line'].split()[1]
-        cms(psi, 'Request-URI: the PSI of the CMS', CFG + 'p1 a)1)', bare(uri) == args.service, args.service, uri)
-        cms(psi, 'Request-URI: the auid parameter', CFG + 'p1 a)2)', auid(uri) == document, document, uri)
+        cms(psi, 'Request-URI: the PSI of the CMS', 'req 24.484:6.3.13.2.3/p1/a)1)', bare(uri) == args.service, args.service, uri)
+        cms(psi, 'Request-URI: the auid parameter', 'req 24.484:6.3.13.2.3/p1/a)2)', auid(uri) == document, document, uri)
         common(cms, psi, mine[0], [CFG + item for item in ('p1 b)', 'p1 c)', 'p1 d)')])
         notified(cms, psi, mine[0]['call_id'], document, f'TS 24.484 6.3.13.3.2.4 p2; TS 24.484 {clause}.12 p1', CFG + 'p2')
         tags = {tag for m in notifies(mine[0]['call_id']) for tag in re.findall(r' new-etag="([^"]*)"', m['body'])}
         cms(psi, 'a change of the document is notified', f'TS 24.484 6.3.13.3.2.4 p2; TS 24.484 {clause}.12 p1', len(tags) >= 2, 'a new entity tag', len(tags))
+
+    # The client's subscription to its MCPTT documents: each is in a NOTIFY of the accepted dialog.
+    mine = [m for m in initial if 'org.3gpp.mcptt.' in m['body'] and not header(m, 'p-asserted-service')]
+    for message in mine:
+        step, call = bare(header(message, 'p-asserted-identity')), message['call_id']
+        sent = ''.join(m['body'] for m in notifies(call))
+        for document, clause in (('ue-config', '8.2.2'), ('user-profile', '8.3.2'), ('service-config', '8.4.2')):
+            good = f'org.3gpp.mcptt.{document}/' in sent and 200 in answers(call, 'SUBSCRIBE')
+            cms(step, f'a client is notified of its {document} document', f'TS 24.484 {clause}.12 p1', good, 'NOTIFY', f'{len(notifies(call))} NOTIFYs')
 
     groups = [m for m in initial if 'org.openmobilealliance.groups/' in m['body']]
     servers = [m for m in groups if header(m, 'p-asserted-service')]
@@ -98,7 +107,7 @@ def main():
         good = bool(entries) and all(e.startswith('org.openmobilealliance.groups/global/byGroupID/') for e in entries)
         gms(psi, 'an initial SUBSCRIBE with Event xcap-diff for group documents', GRP + 'p2', True, 'a SUBSCRIBE', message['line'])
         gms(psi, 'a resource-lists body', GRP + 'p2 a)', 'application/resource-lists+xml' in header(message, 'content-type'), 'application/resource-lists+xml', header(message, 'content-type'))
-        gms(psi, 'each <entry> is a relative reference to a document addressed by group ID', f'{GRP}p2 a)1); {GRP}p2 a)1)A); {GRP}p2 a)1)B)', good, 'global/byGroupID/<group>', entries)
+        gms(psi, 'each <entry> is a relative reference to a document addressed by group ID', '; '.join(f'req 24.481:6.3.13.2.2/p2/a)1){x}' for x in ('', 'A)', 'B)')), good, 'global/byGroupID/<group>', entries)
         gms(psi, 'Request-URI: the PSI of the GMS', GRP + 'p2 b)', bare(message['line'].split()[1]) == args.service, args.service, message['line'])
         common(gms, psi, message, [GRP + item for item in ('p2 c)', 'p2 e)', 'p2 f)')])
         notified(gms, psi, message['call_id'], 'org.openmobilealliance.groups/', 'TS 24.481 6.3.13.3.2.3 p2', GRP + 'p3')
