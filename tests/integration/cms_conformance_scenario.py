@@ -436,6 +436,7 @@ class Run:
         """CMS.5: clauses 8.3.2.6, 9.3.2.6 and 10.3.2.6."""
         rows = {'mcptt': dict(prio='p4', call='p6', group='p7', info='p8', pre='p9'), 'mcvideo': dict(prio='p4', info='p5', pre='p6'),
                 'mcdata': dict(prio='p4', group='p5', layer='p6', info='p7', pre='p8')}
+        self.wrong_auid('CMS.5', 'mcs.location-user-config', '7.4.2.6 p1')
         for service, (clause, name) in SERVICES.items():
             key, ref = f'{service}.user-profile', f'{clause}.3.2.6'
             doc, items = self.docs[key], rows[service]
@@ -476,7 +477,7 @@ class Run:
             'pqi': ('p19', 'p18', 'p23'), 'ens': ('p20', 'p19', 'p24'), 'elevel': ('p21', 'p20', 'p25'), 'ins': ('p22', 'p21', 'p26'),
             'ilevel': ('p23', 'p22', 'p27'), 'nns': ('p24', 'p23', 'p28'), 'nlevel': ('p25', 'p24', None), 'form': ('p28', 'p33', 'p14'),
             'value': ('p29', 'p34', 'p15'), 'twice': ('p35', 'p30', 'p34'), 'files': (None, None, 'p20'),
-            'form2': (None, None, 'p37'), 'value2': (None, None, 'p38'), 'timer': (None, 'p36', None),
+            'form2': (None, 'p39', 'p37'), 'value2': (None, None, 'p38'), 'timer': (None, 'p36', None),
         }
         for index, (service, (clause, name)) in enumerate(SERVICES.items()):
             key, ref = f'{service}.service-config', f'{clause}.4.2.6'
@@ -527,7 +528,7 @@ class Run:
                 'nlevel': ('a normal priority level of 99', priority('normal', level='99')),
                 'form': ('a duration that is not PT<n>S', duration('P1M')),
                 'value': ('a negative duration', duration('-PT30S')),
-                'form2': ('a <hang-time> that is not PT<n>S', hang('P1M')),
+                'form2': ('a <private-call-hang-timer> that is not PT<n>S', body.replace('<anyExt>', '<anyExt>' + timers.replace('>300<', '>3<').replace('PT3S', 'P1M', 1), 1)) if service == 'mcvideo' else ('a <hang-time> that is not PT<n>S', hang('P1M')),
                 'value2': ('a negative <hang-time>', hang('-PT30S')),
                 'timer': ('a <T100-transmission-request> of 300', body.replace('<anyExt>', f'<anyExt>{timers}', 1)),
                 'files': ('no <default-file-availability>', re.sub(r'<default-file-availability>.*?</default-file-availability>', '', body)),

@@ -287,6 +287,7 @@ class Run(Base):
         kind = made['headers'].get('content-type', '')
         self.out.check(case, 'formation', 'the response is a GMOP document', TS + '6.3.14.3.1 p5', kind.startswith(GMOP), GMOP, kind)
         same = bool(tag) and tag.group(1).replace('&#34;', '"').replace('&quot;', '"').strip('"') == document['headers'].get('etag', '').strip('"')
+        self.check(case, 'formation', 'the response has the root <document> with a <response>', '7.3.4.1 p2; =7.3.4.1/p3/b)', ('document/response',), made, good=bool(re.search(r'^(<\?xml[^>]*>)?\s*<(\w+:)?document[\s>]', made['body'])) and bool(re.search(r'<(\w+:)?response[\s>]', made['body'])))
         self.out.check(case, 'formation', 'with the ETag of the document', f'{TS}6.3.14.3.1 p5; {TS}7.3.4.6 p2 a)', same, document['headers'].get('etag'), tag and tag.group(1))
         self.check(case, 'formation', 'the document has <on-network-temporary>', '7.2.2 p25 a)', ('both groups',), document, good=all(f'>{g}<' in document['body'] for g in both))
         for name, reply in (('north', north), ('south', south)):

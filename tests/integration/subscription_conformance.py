@@ -7,7 +7,9 @@
 the CMS and the GMS), as verdict.json files (verdicts.py): test cases CMS.9 and GMS.7.
 
 The capture (Ethernet framing, e.g. tcpdump -i eth0 in the network namespace of mcptt-server) holds the start of the
-MCVideo and MCData servers and of a client, then a change of both service configurations.
+MCVideo and MCData servers and of a client, then a change of both service configurations. In a protected lab it also
+holds the NOTIFYs with group key transport payloads (GKTP). With the request logs of the CMS and the GMS (log level
+debug) and the servers' addresses, the documents the MCS servers fetch are judged too.
 
 Specifications: TS 24.484 V19.6.0 clause 6.3.13, TS 24.481 V19.3.0 clause 6.3.13, RFC 5875, RFC 6665.
 """
@@ -15,6 +17,7 @@ Specifications: TS 24.484 V19.6.0 clause 6.3.13, TS 24.481 V19.3.0 clause 6.3.13
 import argparse
 import json
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from verdicts import Verdicts
@@ -25,8 +28,54 @@ ICSI = 'urn:urn-7:3gpp-service.ims.icsi.mcptt'
 CFG, GRP = 'TS 24.484 6.3.13.2.3 ', 'TS 24.481 6.3.13.2.2 '
 TITLES = {
     'CMS.9': 'The MCS servers subscribe to their service configuration documents (6.3.13.2.3, 6.3.13.3.2.4)',
+    'CMS.10': 'The MCS servers retrieve their service configuration documents (6.3.3.2.3)',
     'GMS.7': 'The MCS servers and the clients subscribe to group documents (6.3.13)',
+    'GMS.8': 'The group key transport payloads in a NOTIFY (7.7)',
+    'GMS.9': 'The MCS servers retrieve group documents (6.3.3.2.3)',
 }
+GKTP = '{urn:3gpp:ns:mcpttGKTP:1.0}'
+
+
+# ------------------------------------------------------------------------------
+def group_keys(check, messages):
+    """The <GKTPs> elements the NOTIFYs carry against clause 7.7.2; one check of each kind for all of them."""
+    found, seen = [], set()
+    for message in messages:
+        if message['request'] and message['method'] == 'NOTIFY' and 'mcpttGKTP' in message['body'] and message['body'] not in seen:
+            seen.add(message['body'])
+            found += [(e.get('sel'), e.find(GKTP + 'GKTPs')) for e in ET.fromstring(message['body'].encode()).iter() if e.get('sel')]
+    found = [(sel, keys) for sel, keys in found if keys is not None]
+    if not found:
+        return
+    groups = [g for _, keys in found for g in keys.iter(GKTP + 'GMK-GKTPs')]
+    loads = [k for _, keys in found for k in keys.iter(GKTP + 'GKTP')]
+    count = f'{len(found)} elements, {len(loads)} <GKTP>'
+    row = lambda name, ref, good: check('GMS.8', 'GKTPs', name, f'req 24.481:7.7.{ref}', good, 'yes', count)
+    row('the element is selected under <group>/<list-service>', '2/p2/b)', all('/group/list-service/' in sel for sel, _ in found))
+    row('at most one <GMK-GKTPs>', '2/p4/a)', all(len(keys.findall(GKTP + 'GMK-GKTPs')) <= 1 for _, keys in found))
+    row('at most one <MKFC-GKTPs>', '2/p4/b)', all(len(keys.findall(GKTP + 'MKFC-GKTPs')) <= 1 for _, keys in found))
+    known = {GKTP + name for name in ('GKTP', 'on-network-regrouped-GKTPs', 'anyExt')}
+    row('<GMK-GKTPs> has <GKTP> elements', '2/p5/a)', bool(loads) and all(child.tag in known for g in groups for child in g))
+    row('each <GKTP> has an "id"', '2/p7/a)', bool(loads) and all(k.get('id') for k in loads))
+    row('hexadecimal payloads', '2/p5/a)', all(re.fullmatch(r'([0-9A-Fa-f]{2})+', (k.text or '').strip()) for k in loads))
+    ids = [[k.get('id') for k in parent.findall(GKTP + 'GKTP')] for _, keys in found for parent in keys.iter()]
+    row('"id" is unique within its parent', '8/p11', all(len(i) == len(set(i)) for i in ids))
+
+
+# ------------------------------------------------------------------------------
+def retrievals(check, args):
+    """The documents the MCS servers fetched, from the request logs: by XCAP or by another interface."""
+    line = re.compile(r' HTTP GET (\S+) \| (\d+) \| .* \| ([\d.]+):\d+$')
+    seen = {kind: [m.groups() for m in map(line.search, path.read_text().splitlines()) if m] for kind, path in (('cms', args.cms_log), ('gms', args.gms_log))}
+    for name, address in (server.split('=') for server in args.server):
+        mine = {kind: [(path, code) for path, code, peer in rows if peer == address] for kind, rows in seen.items()}
+        document = f'/xcap-root/org.3gpp.{name}.service-config/'
+        good = any(path.startswith(document) and code == '200' for path, code in mine['cms'])
+        check('CMS.10', name, 'HTTP GET of its service configuration, by "auid"', 'TS 24.484 6.3.3.2.3 p1; req 24.484:5.3/p1/-4', good, document, sorted({p for p, _ in mine['cms']}))
+        private = sorted({p for p, _ in mine['gms'] if p.startswith('/internal/group')})
+        good = any(p.startswith('/xcap-root/org.openmobilealliance.groups/') for p, _ in mine['gms'])
+        result = good if good or private else 'unchecked'
+        check('GMS.9', name, 'HTTP GET of a group document with its XCAP URI', 'TS 24.481 6.3.3.2.3 p1; req 24.481:5.2A/p1/-4', result, '/xcap-root/org.openmobilealliance.groups/', sorted({p for p, _ in mine['gms']}))
 
 
 # ------------------------------------------------------------------------------
@@ -36,6 +85,9 @@ def main():
     parser.add_argument('capture', type=Path)
     parser.add_argument('--service', default='sip:mcptt@mcx.test', help='the PSI of the CMS and GMS subscription proxy')
     parser.add_argument('--verdicts', type=Path, action='append', required=True, help='directories: of the CMS run, of the GMS run')
+    parser.add_argument('--cms-log', type=Path, help='the request log of the CMS (log level debug)')
+    parser.add_argument('--gms-log', type=Path, help='the request log of the GMS')
+    parser.add_argument('--server', action='append', default=[], help='an MCS server and its address, e.g. mcdata=172.31.0.16')
     parser.add_argument('--dut', default='OpenMCX')
     args = parser.parse_args()
     messages, seen = [], set()
@@ -116,6 +168,9 @@ def main():
             token = '<mcptt-access-token' in message['body']
             step = bare(header(message, 'p-asserted-identity'))
             gms(step, 'the client is identified by its access token', 'TS 24.481 6.3.13.3.2.2 p2 c)', token and 200 in answers(message['call_id'], 'SUBSCRIBE'), 'token; 200', f'{token}; {answers(message["call_id"], "SUBSCRIBE")}')
+    group_keys(outs[1].check, messages)
+    if args.server:
+        retrievals(lambda case, *rest: outs[0 if case[0] == 'C' else 1].check(case, *rest), args)
     totals = [out.write(TITLES) for out in (outs if len(args.verdicts) > 1 else outs[:1])]
     print(json.dumps(dict(check='subscription-conformance', checks=totals)))
 
