@@ -40,6 +40,13 @@ const (
 	mcpttICSI            = "urn:urn-7:3gpp-service.ims.icsi.mcptt"
 	mcdataICSI           = "urn:urn-7:3gpp-service.ims.icsi.mcdata"
 	mcvideoICSI          = "urn:urn-7:3gpp-service.ims.icsi.mcvideo"
+	// TS 24.481 clause 7.2.2: the enablers of an MCData group document are the ICSI values of the MCData services (TS
+	// 24.282): short data service, file distribution and enhanced service.
+	mcdataSDSICSI = mcdataICSI + ".sds"
+	mcdataFDICSI  = mcdataICSI + ".fd"
+	mcdataESICSI  = mcdataICSI + ".es"
+	// The maximum duration of a group call when the group's call_policy names none.
+	defaultMaximumDurationMs = 3600000.0
 )
 
 // ------------------------------------------------------------------------------
@@ -64,10 +71,16 @@ type listServiceXML struct {
 	PermittedArea        *groupAreaXML        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 permitted-geographic-area,omitempty"`
 	MandatoryArea        *groupAreaXML        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mandatory-geographic-area,omitempty"`
 	Disabled             *struct{}            `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-disabled,omitempty"`
-	ProtectMedia         bool                 `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-media"`
-	// TS 24.481 clause 7.2.2 (MCData group document): <mcdata-protect-media>, read as the group's media protection.
-	MCDataProtectMedia *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-protect-media,omitempty"`
-	ProtectFloor       bool  `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-floor-control-signalling"`
+	// The protection of the group (protected): <protect-media> and <protect-floor-control-signalling> of an MCPTT group
+	// document, and the elements of an MCVideo and of an MCData one (TS 24.481 clause 7.2.2).
+	ProtectMedia        *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-media"`
+	MCVideoProtectMedia *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcvideo-protect-media,omitempty"`
+	MCDataProtectMedia  *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-protect-media,omitempty"`
+	ProtectFloor        *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-floor-control-signalling"`
+	MCVideoProtectTx    *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcvideo-protect-transmission-control,omitempty"`
+	MCDataProtectTx     *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-protect-transmission-control,omitempty"`
+	// <mcvideo-on-network-maximum-duration> (TS 24.481 clause 7.2.2): the maximum duration of the group's MCVideo calls.
+	MCVideoMaxDuration string `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcvideo-on-network-maximum-duration,omitempty"`
 	// The acknowledged group call (TS 24.481 clause 7.2.4.2, TS 24.379 clause 6.3.3.3): the minimum number of members
 	// acknowledging before the call starts, the value of timer TNG1 (xs:duration) and the action at its expiry
 	// ("proceed" or "abandon", table 7.2.2-1); the required members carry <on-network-required> in their <entry>.
@@ -83,7 +96,7 @@ type listServiceXML struct {
 	// MCData group (TS 24.481 clause 7.2.2): the short data service, file distribution and their size limits.
 	AllowSDS             *bool                  `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-allow-short-data-service,omitempty"`
 	AllowFD              *bool                  `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-allow-file-distribution,omitempty"`
-	AllowEnhancedStatus  bool                   `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-allow-enhanced-status,omitempty"`
+	AllowEnhancedStatus  *bool                  `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-allow-enhanced-status,omitempty"`
 	EnhancedStatusValues *enhancedStatusListXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-enhanced-status-operational-values"`
 	MaxSDSBytes          int                    `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-on-network-max-data-size-for-SDS,omitempty"`
 	MaxFDBytes           int                    `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-on-network-max-data-size-for-FD,omitempty"`
@@ -192,6 +205,17 @@ type groupEntryXML struct {
 	// <on-network-required> (TS 24.481 clause 7.2.4.2): the member is a required member of the group's calls (TS 24.379
 	// clause 6.3.3.3).
 	Required *struct{} `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-required,omitempty"`
+	// <mcvideo-mcvideo-id>, <mcdata-mcdata-id> (the member's IDs in an MCVideo and an MCData group document) and
+	// <user-reception-priority> (TS 24.481 clause 7.2.2), read from an uploaded document.
+	MCVideoID             *serviceIDXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcvideo-mcvideo-id,omitempty"`
+	MCDataID              *serviceIDXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mcdata-mcdata-id,omitempty"`
+	UserReceptionPriority int           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 user-reception-priority,omitempty"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.2: <mcvideo-mcvideo-id> and <mcdata-mcdata-id>, with the ID in the "uri" attribute.
+type serviceIDXML struct {
+	URI string `xml:"uri,attr"`
 }
 
 // ------------------------------------------------------------------------------
@@ -380,7 +404,7 @@ type groupExtension struct {
 // TS 24.481 clause 7.2.2: groupDocument renders a group, already reduced to what the requester may
 // read, as the group document. withList false leaves out <list> (TS 24.481 clause 6.3.16.3).
 func groupDocument(group Group, withList bool) ([]byte, error) {
-	ls := listServiceXML{URI: group.ID, ProtectMedia: group.ProtectMedia, ProtectFloor: group.ProtectFloor,
+	ls := listServiceXML{URI: group.ID, ProtectMedia: &group.ProtectMedia, ProtectFloor: &group.ProtectFloor,
 		PreconfiguredUseOnly: group.PreconfiguredUseOnly, AudioCutIn: group.AudioCutIn,
 		PermittedArea: groupAreaOf(group.PermittedArea), MandatoryArea: groupAreaOf(group.MandatoryArea)}
 	if group.MultiTalker != nil {
@@ -420,7 +444,7 @@ func groupDocument(group Group, withList bool) ([]byte, error) {
 	if group.Type != "chat" {
 		invite := true
 		ls.InviteMembers = &invite
-		durationMs := 3600000.0
+		durationMs := defaultMaximumDurationMs
 		if value, ok := group.CallPolicy["maximum_duration_ms"].(float64); ok && value > 0 {
 			durationMs = value
 		}
@@ -454,7 +478,7 @@ func groupDocument(group Group, withList bool) ([]byte, error) {
 		ls.MaxSDSBytes, ls.MaxFDBytes, ls.MaxAutoRecvBytes = data.MaxSDSBytes, data.MaxFDBytes, data.MaxAutoRecvBytes
 	}
 	if group.MCData != nil && group.MCData.AllowEnhancedStatus {
-		ls.AllowEnhancedStatus = true
+		ls.AllowEnhancedStatus = &group.MCData.AllowEnhancedStatus
 		values := &enhancedStatusListXML{}
 		for _, value := range group.MCData.EnhancedStatusValues {
 			text := languageStringXML{LangType: "en", LangText: value.Value}
@@ -524,15 +548,7 @@ func acknowledgementMs(duration string) (float64, error) {
 // <on-network-timeout-for-acknowledgement-of-required-members> (acknowledgement_timeout_ms) and the action at its
 // expiry (acknowledgement_action; a value other than "proceed" and "abandon" is kept and read as "abandon", item u)).
 func readAcknowledgement(group *Group, ls listServiceXML) error {
-	set := func(key string, value interface{}) {
-		if _, ok := group.CallPolicy[key]; ok {
-			return
-		}
-		if group.CallPolicy == nil {
-			group.CallPolicy = map[string]interface{}{}
-		}
-		group.CallPolicy[key] = value
-	}
+	set := func(key string, value interface{}) { setPolicy(&group.CallPolicy, key, value) }
 	if ls.List != nil {
 		var required []interface{}
 		for _, entry := range ls.List.Entries {
@@ -564,6 +580,110 @@ func readAcknowledgement(group *Group, ls listServiceXML) error {
 }
 
 // ------------------------------------------------------------------------------
+// Helper: sets a key of a policy that does not have it.
+func setPolicy(policy *map[string]interface{}, key string, value interface{}) {
+	if _, ok := (*policy)[key]; ok {
+		return
+	}
+	if *policy == nil {
+		*policy = map[string]interface{}{}
+	}
+	(*policy)[key] = value
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a protection element's value "true" "is used when the element is not present". The group has
+// one value for its MC services: protected when any of their elements says so or when there is none, not protected when
+// those present say "false" (a document of one MC service has only that service's elements).
+func protected(elements ...*bool) bool {
+	present := false
+	for _, element := range elements {
+		if element != nil && *element {
+			return true
+		}
+		present = present || element != nil
+	}
+	return !present
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a maximum duration element as the policy's maximum_duration_ms, unless the policy has one. The
+// default, which the GMS writes for a group without the key, adds nothing.
+func readMaximumDuration(policy *map[string]interface{}, duration string) error {
+	if duration = strings.TrimSpace(duration); duration == "" {
+		return nil
+	}
+	ms, err := acknowledgementMs(duration)
+	if err != nil {
+		return err
+	}
+	if ms > 0 && ms != defaultMaximumDurationMs {
+		setPolicy(policy, "maximum_duration_ms", ms)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.2.2 and 7.2.8: the MCVideo and the MCData part of a group document without the project extension's
+// (another GMC's): the members by <mcvideo-mcvideo-id> and <mcdata-mcdata-id>, the services by the enablers of
+// <supported-services>, and the elements of each service; an absent <mcdata-allow-...> element means "true".
+func readServiceParts(group *Group, ls listServiceXML) error {
+	supports := func(enablers ...string) bool {
+		return slices.ContainsFunc(ls.SupportedServices.Services, func(service serviceXML) bool {
+			return slices.Contains(enablers, strings.TrimSpace(service.Enabler))
+		})
+	}
+	video := &GroupMCVideo{Members: []string{}}
+	data := &GroupMCData{Members: []string{}}
+	if ls.List != nil {
+		for _, entry := range ls.List.Entries {
+			if id := entry.MCDataID; id != nil && id.URI != "" && !slices.Contains(data.Members, id.URI) {
+				data.Members = append(data.Members, id.URI)
+			}
+			id := entry.MCVideoID
+			if id == nil || id.URI == "" || slices.Contains(video.Members, id.URI) {
+				continue
+			}
+			video.Members = append(video.Members, id.URI)
+			if entry.UserPriority != 0 {
+				if video.UserPriorities == nil {
+					video.UserPriorities = map[string]int{}
+				}
+				video.UserPriorities[id.URI] = entry.UserPriority
+			}
+			if entry.UserReceptionPriority != 0 {
+				if video.UserReceptionPriorities == nil {
+					video.UserReceptionPriorities = map[string]int{}
+				}
+				video.UserReceptionPriorities[id.URI] = entry.UserReceptionPriority
+			}
+		}
+	}
+	if group.MCVideo == nil && (supports(mcvideoICSI) || len(video.Members) > 0) {
+		if err := readMaximumDuration(&video.CallPolicy, ls.MCVideoMaxDuration); err != nil {
+			return err
+		}
+		video.PreconfiguredUseOnly = ls.PreconfiguredUseOnly
+		group.MCVideo = video
+	}
+	if group.MCData == nil && (supports(mcdataICSI, mcdataSDSICSI, mcdataFDICSI, mcdataESICSI) || len(data.Members) > 0 ||
+		ls.AllowSDS != nil || ls.AllowFD != nil) {
+		allowed := func(element *bool) bool { return element == nil || *element }
+		// The plain MCData ICSI, which the OpenMCX client writes, stands for the short data service.
+		data.SDSSupported, data.FDSupported = supports(mcdataICSI, mcdataSDSICSI), supports(mcdataFDICSI)
+		data.AllowSDS, data.AllowFD, data.AllowEnhancedStatus = allowed(ls.AllowSDS), allowed(ls.AllowFD), allowed(ls.AllowEnhancedStatus)
+		data.MaxSDSBytes, data.MaxFDBytes, data.MaxAutoRecvBytes = ls.MaxSDSBytes, ls.MaxFDBytes, ls.MaxAutoRecvBytes
+		if ls.EnhancedStatusValues != nil {
+			for _, status := range ls.EnhancedStatusValues.Status {
+				data.EnhancedStatusValues = append(data.EnhancedStatusValues, EnhancedStatusValue{ID: status.ID, Value: status.ShortText.LangText})
+			}
+		}
+		group.MCData = data
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2: parseGroupDocument reads a group document back into a Group.
 func parseGroupDocument(raw []byte) (Group, error) {
 	var doc groupDocXML
@@ -574,8 +694,8 @@ func parseGroupDocument(raw []byte) (Group, error) {
 	if ls.URI == "" {
 		return Group{}, errors.New("group document without a list-service uri")
 	}
-	group := Group{ID: ls.URI, ProtectMedia: ls.ProtectMedia || (ls.MCDataProtectMedia != nil && *ls.MCDataProtectMedia),
-		ProtectFloor:         ls.ProtectFloor,
+	group := Group{ID: ls.URI, ProtectMedia: protected(ls.ProtectMedia, ls.MCVideoProtectMedia, ls.MCDataProtectMedia),
+		ProtectFloor:         protected(ls.ProtectFloor, ls.MCVideoProtectTx, ls.MCDataProtectTx),
 		PreconfiguredUseOnly: ls.PreconfiguredUseOnly, AudioCutIn: ls.AudioCutIn, Members: []string{},
 		PermittedArea: geoAreasOf(ls.PermittedArea), MandatoryArea: geoAreasOf(ls.MandatoryArea)}
 	if ls.MultiTalkerControl {
@@ -640,21 +760,10 @@ func parseGroupDocument(raw []byte) (Group, error) {
 		group.CallPolicy, group.FloorPriorityCaps, group.PriorityPolicy = extension.CallPolicy, extension.FloorPriorityCaps, extension.PriorityPolicy
 		group.MCData, group.MCVideo = extension.MCData, extension.MCVideo
 	}
-	// An uploaded MCData group document without the project extension (a GMC's request, e.g. a temporary group, TS
-	// 24.481 clause 6.3.14.3.1): its MCData part from the MCData elements of <list-service> (clause 7.2.2).
-	if group.MCData == nil && (ls.AllowSDS != nil || ls.AllowFD != nil || slices.ContainsFunc(ls.SupportedServices.Services,
-		func(service serviceXML) bool { return service.Enabler == mcdataICSI })) {
-		data := &GroupMCData{MaxSDSBytes: ls.MaxSDSBytes, MaxFDBytes: ls.MaxFDBytes, MaxAutoRecvBytes: ls.MaxAutoRecvBytes,
-			AllowEnhancedStatus: ls.AllowEnhancedStatus}
-		data.SDSSupported = slices.ContainsFunc(ls.SupportedServices.Services,
-			func(service serviceXML) bool { return service.Enabler == mcdataICSI })
-		if ls.AllowSDS != nil {
-			data.AllowSDS = *ls.AllowSDS
-		}
-		if ls.AllowFD != nil {
-			data.AllowFD = *ls.AllowFD
-		}
-		group.MCData = data
+	// What the project extension does not carry comes from the standard elements, before the rules that grant rights in
+	// the MCVideo and MCData parts.
+	if err := readServiceParts(&group, ls); err != nil {
+		return Group{}, err
 	}
 	if ls.Ruleset != nil {
 		readRules(&group, ls.Ruleset.Rules)
@@ -673,8 +782,11 @@ func parseGroupDocument(raw []byte) (Group, error) {
 			}
 		}
 	}
-	if group.CallPolicy == nil && ls.MaxParticipants > 0 {
-		group.CallPolicy = map[string]interface{}{"max_participants": float64(ls.MaxParticipants)}
+	if ls.MaxParticipants > 0 {
+		setPolicy(&group.CallPolicy, "max_participants", float64(ls.MaxParticipants))
+	}
+	if err := readMaximumDuration(&group.CallPolicy, ls.MaxDuration); err != nil {
+		return Group{}, err
 	}
 	if err := readAcknowledgement(&group, ls); err != nil {
 		return Group{}, err

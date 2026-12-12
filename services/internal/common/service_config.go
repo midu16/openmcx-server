@@ -642,7 +642,7 @@ func (svc *service) getServiceConfig(writer http.ResponseWriter, request *http.R
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.3, 9.4.2.3 and 10.4.2.3: checkServiceConfigDocuments validates the service configuration
-// documents the CMS generates against their schemas.
+// documents the CMS generates against their schemas and the constraints an uploaded one must meet.
 func (svc *service) checkServiceConfigDocuments() error {
 	if err := svc.cfg.ServiceConfig.Validate(); err != nil {
 		return err
@@ -650,6 +650,9 @@ func (svc *service) checkServiceConfigDocuments() error {
 	for _, auid := range []string{"org.3gpp.mcptt.service-config", "org.3gpp.mcvideo.service-config", "org.3gpp.mcdata.service-config"} {
 		raw, _, schema, _ := svc.serviceConfigDocument(auid)
 		if err := schemaError(schema.validate(raw)); err != nil {
+			return fmt.Errorf("%s service configuration document: %w", auid, err)
+		}
+		if err := serviceConfigConstraints(raw, svc.cfg.Domain); err != nil {
 			return fmt.Errorf("%s service configuration document: %w", auid, err)
 		}
 	}
@@ -660,7 +663,8 @@ func (svc *service) checkServiceConfigDocuments() error {
 // TS 24.484 clauses 6.3.4.3 and 8.4.2.9 (9.4.2.9, 10.4.2.9) with RFC 4825 section 8.2: putServiceConfig: an
 // authorised CMC (an MC service user whose site entry grants configuration management, as for the user profiles)
 // replaces a service configuration document, under the configuration management scope of its MC service. The body is
-// the document of the AUID's MIME type and schema (RFC 4825 section 8.2.5); the replaced document is kept in the
+// the document of the AUID's MIME type and schema (RFC 4825 section 8.2.5), within the constraints of clauses 8.4.2.6,
+// 9.4.2.6 and 10.4.2.6 (serviceConfigConstraints); the replaced document is kept in the
 // CMS's data directory and served in place of the one of the site's service_config, and the MC servers that
 // subscribe to it are notified (the SIP front of the CMS follows its entity tag).
 func (svc *service) putServiceConfig(writer http.ResponseWriter, request *http.Request) {
@@ -695,7 +699,11 @@ func (svc *service) putServiceConfig(writer http.ResponseWriter, request *http.R
 		writeJSON(writer, http.StatusUnsupportedMediaType, map[string]string{"error": "unsupported_media_type"})
 		return
 	}
-	if err := schemaError(schema.validate(raw)); err != nil {
+	err = schemaError(schema.validate(raw))
+	if err == nil {
+		err = serviceConfigConstraints(raw, svc.cfg.Domain)
+	}
+	if err != nil {
 		svc.logEvent("service_config_refused", map[string]any{"auid": auid, "by": claims.MCPTTID, "error": err.Error()})
 		writeXCAPError(writer, err)
 		return
@@ -763,6 +771,11 @@ func (svc *service) loadServiceConfigDocuments() error {
 		}
 		if err := schemaError(schema.validate(doc)); err != nil {
 			return fmt.Errorf("service configuration documents: %s: %w", auid, err)
+		}
+		// A document stored before the CMS checked the constraints: still served, so that the CMS starts and the
+		// document can be replaced; the MC service servers may refuse it.
+		if err := serviceConfigConstraints(doc, svc.cfg.Domain); err != nil {
+			svc.logEvent("service_config_stored_invalid", map[string]any{"auid": auid, "error": err.Error()})
 		}
 	}
 	svc.serviceConfigMu.Lock()

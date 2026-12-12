@@ -18,6 +18,7 @@ Specifications: TS 24.481 V19.3.0 (Rel-19), OMA-TS-XDM_Group-V1_1_1, RFC 4825.
 import argparse
 import json
 import re
+import subprocess
 import time
 from pathlib import Path
 from urllib.parse import quote as url_quote
@@ -36,7 +37,25 @@ TITLES = {
     'GMS.4': 'Group documents addressed by a group ID and authorisation (7.2.11.2, 7.2.12.1)',
     'GMS.5': 'Temporary groups: formation and tear down (6.3.14, 6.3.15)',
     'GMS.6': 'Retrieval of a group document without its members (6.3.16)',
+    'GMS.10': 'What the MC service servers get from a group document with standard elements only (7.2.2, 7.2.8)',
 }
+
+# Runs in the MCPTT server's container: the GMS's internal interface as that server uses it, with the credentials of the
+# server's own configuration, which are not printed. Prints each status and body.
+INTERNAL = r'''
+import base64, json, ssl, sys, urllib.error, urllib.request
+cfg = json.load(open("/config/mcptt-server.json"))["common"]
+basic = "Basic " + base64.b64encode((cfg["client_id"] + ":" + cfg["secret"]).encode()).decode()
+context = ssl.create_default_context(cafile="/config/tls/ca.crt")
+out = []
+for path in json.load(sys.stdin):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(cfg["gms"] + path, headers={"Authorization": basic}), context=context, timeout=15) as r:
+            out.append({"status": r.status, "headers": {}, "body": r.read().decode("utf-8", "replace")})
+    except urllib.error.HTTPError as error:
+        out.append({"status": error.code, "headers": {}, "body": error.read().decode("utf-8", "replace")})
+print(json.dumps(out))
+'''
 
 
 # ------------------------------------------------------------------------------
@@ -318,6 +337,63 @@ class Run(Base):
             self.check(case, 'tear down', f'{name} is free again', '6.3.15.3.2 p1 b)', ('unmarked',), reply, good=result)
 
     # ------------------------------------------------------------------------------
+    def internal(self, *paths):
+        """The GMS's replies to the MCPTT server's internal requests."""
+        run = subprocess.run(self.cli + ['exec', '-T', 'mcptt-server', 'python3', '-c', INTERNAL], input=json.dumps(paths), capture_output=True, text=True, timeout=120)
+        if run.returncode:
+            raise RuntimeError('internal request: ' + run.stderr.strip()[-2000:])
+        return json.loads(run.stdout.strip().splitlines()[-1])
+
+    # ------------------------------------------------------------------------------
+    def standard_services(self):
+        """GMS.10: a document without the project's own element, as another vendor's GMC writes it, at the servers."""
+        case, url, group = 'GMS.10', self.tree + self.name, f'/internal/group?id={quote(self.uri)}'
+        silent = '<gi:protect-media>false</gi:protect-media>'
+        plain = self.document().replace(silent, '')
+        video = ''.join(f'<gi:mcvideo-protect-{name}>false</gi:mcvideo-protect-{name}>' for name in ('media', 'transmission-control'))
+        floor = '<gi:protect-floor-control-signalling>false</gi:protect-floor-control-signalling>'
+        for label, body, want in (
+            ('no protection element', plain, (True, True)),
+            ('<protect-media> "false" alone', self.document(), (False, True)),
+            ('both elements "false"', self.document(extra=floor), (False, False)),
+            ('the MCVideo elements "false"', plain.replace('</list-service>', video + '</list-service>'), (False, False)),
+        ):
+            made = self.send([('PUT', url, GROUP, body)])[0]
+            reply = self.internal(group)[0]
+            seen = json.loads(reply['body']) if reply['status'] == 200 else {}
+            self.out.check(case, 'protection', label, TS + '7.2.8', made['status'] in (200, 201) and (seen.get('protect_media'), seen.get('protect_floor')) == want,
+                           f'media {want[0]}, floor control {want[1]}', f'PUT {made["status"]}: media {seen.get("protect_media")}, floor control {seen.get("protect_floor")}')
+        self.send([('PUT', url, GROUP, plain)])
+        key = self.internal(f'/internal/gktp?group_id={quote(self.uri)}&user_id={quote(self.me["client-b"])}')[0]
+        if self.site.get('security'):
+            self.check(case, 'protection', 'no protection element: a member gets the group\'s key', '7.2.8', (200,), {**key, 'body': ''})
+        else:
+            self.out.check(case, 'protection', 'no protection element: a member gets the group\'s key', TS + '7.2.8', 'unchecked', '', '', 'the lab has no KMS')
+
+        roles = ('client-a', 'client-b')
+        entries = ''.join(f'<entry uri="{self.me[r]}"><gi:mcvideo-mcvideo-id uri="{self.ids[r]["mcvideo"]}"/><gi:mcdata-mcdata-id uri="{self.ids[r]["mcdata"]}"/></entry>' for r in roles)
+        served = f'<oxe:service enabler="{ICSI}mcvideo"><oxe:group-media><gi:mcvideo-video-media/></oxe:group-media></oxe:service>' + ''.join(
+            f'<oxe:service enabler="{ICSI}mcdata.{kind}"/>' for kind in ('sds', 'fd'))
+        extra = ('<gi:on-network-maximum-duration>PT120S</gi:on-network-maximum-duration><gi:mcvideo-on-network-maximum-duration>PT90S</gi:mcvideo-on-network-maximum-duration>'
+                 '<gi:mcdata-on-network-max-data-size-for-SDS>1000</gi:mcdata-on-network-max-data-size-for-SDS>')
+        made = self.send([('PUT', url, GROUP, self.document(entries=entries, extra=extra).replace('</oxe:supported-services>', served + '</oxe:supported-services>'))])[0]
+        self.check(case, 'services', 'a document of the three MC services is stored', '6.3.4.3 p1', (200,), made)
+        reply = self.internal(group)[0]
+        seen = json.loads(reply['body']) if reply['status'] == 200 else {}
+        part = lambda name: seen.get(name) or {}
+        for name, ref, want, got in (
+            ('the maximum duration of a group call', '7.2.8', 120000, (seen.get('call_policy') or {}).get('maximum_duration_ms')),
+            ('the MCVideo members', '7.2.2', [self.ids[r]['mcvideo'] for r in roles], part('mcvideo').get('members')),
+            ('the maximum duration of an MCVideo group call', '7.2.8', 90000, (part('mcvideo').get('call_policy') or {}).get('maximum_duration_ms')),
+            ('the MCData members', '7.2.2', [self.ids[r]['mcdata'] for r in roles], part('mcdata').get('members')),
+            ('SDS is supported and, by default, allowed', '7.2.8', [True, True], [part('mcdata').get(k) for k in ('sds_supported', 'allow_sds')]),
+            ('FD is supported and, by default, allowed', '7.2.8', [True, True], [part('mcdata').get(k) for k in ('fd_supported', 'allow_fd')]),
+            ('the size limit of an SDS', '7.2.8', 1000, part('mcdata').get('max_sds_bytes')),
+        ):
+            self.out.check(case, 'services', name, TS + ref, got == want, want, got)
+        self.send([('PUT', url, GROUP, self.document())])
+
+    # ------------------------------------------------------------------------------
     def removal(self):
         """GMS.1 and GMS.4: deletion, by the group ID, removes both."""
         shared, users = self.by_id(self.uri), self.tree + self.name
@@ -330,7 +406,7 @@ class Run(Base):
     def run(self):
         """All parts in order; the text of the first one that broke, or None."""
         broken = None
-        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.temporary_groups, self.removal):
+        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.temporary_groups, self.standard_services, self.removal):
             try:
                 part()
             except Exception as error:  # the other parts still run
@@ -343,7 +419,7 @@ class Run(Base):
 
 # ------------------------------------------------------------------------------
 def main():
-    """Run the test cases GMS.1 to GMS.6 and write their verdicts."""
+    """Run the test cases GMS.1 to GMS.6 and GMS.10 and write their verdicts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compose', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)

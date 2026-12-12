@@ -232,3 +232,86 @@ func TestGroupDocumentAcknowledgedCall(test *testing.T) {
 		test.Fatalf("acknowledged call elements without a call policy: %v\n%s", err, raw)
 	}
 }
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a group document without a protection element means a protected group; the elements of the
+// document's own MC service say otherwise.
+func TestGroupProtectionDefault(test *testing.T) {
+	for _, tc := range []struct {
+		name, elements string
+		media, floor   bool
+	}{
+		{"no element", "", true, true},
+		{"media only", "<g:protect-media>false</g:protect-media>", false, true},
+		{"floor control only", "<g:protect-floor-control-signalling>false</g:protect-floor-control-signalling>", true, false},
+		{"both false", "<g:protect-media>false</g:protect-media><g:protect-floor-control-signalling>0</g:protect-floor-control-signalling>", false, false},
+		{"MCVideo", "<g:mcvideo-protect-media>false</g:mcvideo-protect-media><g:mcvideo-protect-transmission-control>false</g:mcvideo-protect-transmission-control>", false, false},
+		{"MCData", "<g:mcdata-protect-media>false</g:mcdata-protect-media><g:mcdata-protect-transmission-control>false</g:mcdata-protect-transmission-control>", false, false},
+		{"MCVideo media true", "<g:protect-media>false</g:protect-media><g:mcvideo-protect-media>true</g:mcvideo-protect-media>", true, true},
+	} {
+		group, err := parseGroupDocument([]byte(`<group xmlns="urn:oma:xml:poc:list-service" xmlns:g="urn:3gpp:ns:mcpttGroupInfo:1.0">` +
+			`<list-service uri="sip:t@mcx.test">` + tc.elements + `</list-service></group>`))
+		if err != nil || group.ProtectMedia != tc.media || group.ProtectFloor != tc.floor {
+			test.Errorf("%s: media %v floor %v, %v", tc.name, group.ProtectMedia, group.ProtectFloor, err)
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.2.2 and 7.2.8: the MCVideo part, the MCData part and the maximum duration of a group document with
+// the standard elements only; the project extension, where present, has precedence.
+func TestStandardGroupDocumentServices(test *testing.T) {
+	document := func(extension string) []byte {
+		return []byte(`<group xmlns="urn:oma:xml:poc:list-service" xmlns:g="urn:3gpp:ns:mcpttGroupInfo:1.0" xmlns:cp="urn:ietf:params:xml:ns:common-policy"` +
+			` xmlns:oxe="urn:oma:xml:xdm:extensions"><list-service uri="sip:t@mcx.test"><list>` +
+			`<entry uri="sip:a@mcx.test"><g:user-priority>7</g:user-priority><g:user-reception-priority>4</g:user-reception-priority>` +
+			`<g:mcvideo-mcvideo-id uri="sip:a.v@mcx.test"/><g:mcdata-mcdata-id uri="sip:a.d@mcx.test"/></entry>` +
+			`<entry uri="sip:b@mcx.test"><g:mcvideo-mcvideo-id uri="sip:b.v@mcx.test"/><g:mcdata-mcdata-id uri="sip:b.d@mcx.test"/></entry></list>` +
+			`<cp:ruleset><cp:rule id="m"><cp:conditions><is-list-member/></cp:conditions><cp:actions>` +
+			`<g:mcvideo-allow-emergency-call>true</g:mcvideo-allow-emergency-call>` +
+			`<g:mcdata-allow-transmit-data-in-this-group>true</g:mcdata-allow-transmit-data-in-this-group></cp:actions></cp:rule></cp:ruleset>` +
+			`<oxe:supported-services><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcvideo"><oxe:group-media><g:mcvideo-video-media/></oxe:group-media></oxe:service>` +
+			`<oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.sds"/><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.fd"/></oxe:supported-services>` +
+			`<g:on-network-max-participant-count>5</g:on-network-max-participant-count><g:on-network-maximum-duration>PT2M</g:on-network-maximum-duration>` +
+			`<g:mcvideo-on-network-maximum-duration>PT90S</g:mcvideo-on-network-maximum-duration>` +
+			`<g:mcdata-on-network-max-data-size-for-SDS>1000</g:mcdata-on-network-max-data-size-for-SDS>` + extension + `</list-service></group>`)
+	}
+	raw := document("")
+	if err := groupDocumentSchema.validate(raw); err != nil {
+		test.Fatalf("the test document is not schema-valid: %v", err)
+	}
+	group, err := parseGroupDocument(raw)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if want := (map[string]interface{}{"max_participants": 5.0, "maximum_duration_ms": 120000.0}); !reflect.DeepEqual(group.CallPolicy, want) {
+		test.Errorf("call policy %v", group.CallPolicy)
+	}
+	if want := (&GroupMCVideo{Members: []string{"sip:a.v@mcx.test", "sip:b.v@mcx.test"}, CallPolicy: map[string]interface{}{"maximum_duration_ms": 90000.0},
+		UserPriorities: map[string]int{"sip:a.v@mcx.test": 7}, UserReceptionPriorities: map[string]int{"sip:a.v@mcx.test": 4},
+		AllowEmergencyCall: true}); !reflect.DeepEqual(group.MCVideo, want) {
+		test.Errorf("MCVideo part %#v", group.MCVideo)
+	}
+	if want := (&GroupMCData{Members: []string{"sip:a.d@mcx.test", "sip:b.d@mcx.test"}, SDSSupported: true, FDSupported: true, AllowSDS: true,
+		AllowFD: true, AllowEnhancedStatus: true, TransmitAll: true, MaxSDSBytes: 1000}); !reflect.DeepEqual(group.MCData, want) {
+		test.Errorf("MCData part %#v", group.MCData)
+	}
+	// The parts survive the GMS writing the document again (a group regroup marks it).
+	written, err := groupDocument(group, true)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if back, err := parseGroupDocument(written); err != nil || !reflect.DeepEqual(back, group) {
+		test.Errorf("round trip %v\n%#v\n%#v", err, group, back)
+	}
+	extended, err := parseGroupDocument(document(`<configuration xmlns="urn:openmcx:ns:groupConfiguration:1.0">` +
+		`{"call_policy":{"maximum_duration_ms":5000},"mcvideo":{"members":["sip:x.v@mcx.test"]}}</configuration>`))
+	if err != nil || extended.CallPolicy["maximum_duration_ms"] != 5000.0 || !reflect.DeepEqual(extended.MCVideo.Members, []string{"sip:x.v@mcx.test"}) {
+		test.Errorf("the extension has no precedence: %v %#v", err, extended)
+	}
+	// An MCPTT group document has neither part.
+	plain, err := parseGroupDocument([]byte(`<group xmlns="urn:oma:xml:poc:list-service"><list-service uri="sip:t@mcx.test"><list><entry uri="sip:a@mcx.test"/></list></list-service></group>`))
+	if err != nil || plain.MCVideo != nil || plain.MCData != nil || plain.CallPolicy != nil {
+		test.Errorf("an MCPTT group document: %v %#v", err, plain)
+	}
+}
