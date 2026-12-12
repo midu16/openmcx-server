@@ -474,7 +474,7 @@ class Run:
         refs = {  # rule: paragraph per service
             'auid': ('p1', 'p1', 'p1'), 'params': ('p5', 'p6', 'p6'), 'empty': ('p6', 'p7', 'p7'), 'choice': ('p8', 'p9', 'p9'),
             'domain': ('p9', 'p10', 'p10'), 'unknown': ('p10', 'p11', 'p11'), 'alias': ('p12', 'p13', None), 'levels': ('p15', 'p16', None),
-            'pqi': ('p19', 'p18', 'p23'), 'ens': ('p20', 'p19', 'p24'), 'elevel': ('p21', 'p20', 'p25'), 'ins': ('p22', 'p21', 'p26'),
+            'pqi': ('p19', 'p18', 'p23'), 'prose': ('p17', 'p17', 'p22'), 'ens': ('p20', 'p19', 'p24'), 'elevel': ('p21', 'p20', 'p25'), 'ins': ('p22', 'p21', 'p26'),
             'ilevel': ('p23', 'p22', 'p27'), 'nns': ('p24', 'p23', 'p28'), 'nlevel': ('p25', 'p24', None), 'form': ('p28', 'p33', 'p14'),
             'value': ('p29', 'p34', 'p15'), 'twice': ('p35', 'p30', 'p34'), 'files': (None, None, 'p20'),
             'form2': (None, 'p39', 'p37'), 'value2': (None, None, 'p38'), 'timer': (None, 'p36', None),
@@ -496,6 +496,7 @@ class Run:
 
             common = lambda inner: body.replace('<on-network>', f'<common>{inner}</common><on-network>', 1)
             pqi = f'<off-network><default-pqi><{"mcdata-one-to-one-call" if service == "mcdata" else service + "-private-call"}-signalling>99</{"mcdata-one-to-one-call" if service == "mcdata" else service + "-private-call"}-signalling></default-pqi></off-network>'
+            prose = pqi.replace('default-pqi', 'default-prose-per-packet-priority').replace('>99<', '>9<')
             wait = '<tx-and-rx-control><time-temp-data-waiting>{}</time-temp-data-waiting></tx-and-rx-control>'
             hang = lambda value: body.replace('</max-no-participants>', f'</max-no-participants><hang-time>{value}</hang-time>', 1)
 
@@ -520,6 +521,7 @@ class Run:
                 'alias': ('<min-length-alias> 300', common('<min-length-alias>300</min-length-alias>')),
                 'levels': ('<num-levels-group-hierarchy> 60000', common('<broadcast-group><num-levels-group-hierarchy>60000</num-levels-group-hierarchy></broadcast-group>')),
                 'pqi': ('a <default-pqi> of 99', body.replace(on, on + pqi)),
+                'prose': ('a <default-prose-per-packet-priority> of 9', body.replace(on, on + prose)),
                 'ens': ('an emergency namespace that is none of RFC 8101', priority('emergency', namespace='dsn')),
                 'ins': ('an imminent peril namespace that is none of RFC 8101', priority('imminent-peril', namespace='dsn')),
                 'nns': ('a normal namespace that is none of RFC 8101', priority('normal', namespace='dsn')),
