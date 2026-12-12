@@ -529,11 +529,11 @@ def add_group_management(fixture):
     }
     for user in site['users']:
         if user['mcptt_id'] == ids['client-a']:
-            user['group_management'] = dict(create=True)
+            user.setdefault('group_management', {})['create'] = True
             # An MC service administrator: updates others' profiles (TS 24.484 clause 6.3.4).
             user['config_management'] = True
         if user['mcptt_id'] == ids['client-b']:
-            user['group_management'] = dict(manage=[group])
+            user.setdefault('group_management', {})['manage'] = [group]
     site_file.write_text(json.dumps(site, indent=2) + '\n')
 
 
