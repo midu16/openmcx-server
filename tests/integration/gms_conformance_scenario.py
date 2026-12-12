@@ -36,7 +36,6 @@ TITLES = {
     'GMS.4': 'Group documents addressed by a group ID and authorisation (7.2.11.2, 7.2.12.1)',
     'GMS.5': 'Temporary groups: formation and tear down (6.3.14, 6.3.15)',
     'GMS.6': 'Retrieval of a group document without its members (6.3.16)',
-    'GMS.7': 'Subscription to group documents (6.3.13)',
 }
 
 
@@ -68,9 +67,10 @@ class Run(Base):
 
     # ------------------------------------------------------------------------------
     def check(self, case, step, name, ref, want, reply, good=None, note=''):
-        """One check of a reply's status (want: the statuses allowed) or of good."""
+        """One check of a reply's status (want: the statuses allowed) or of good. A ref "=clause/path" names a requirement
+        by its id, for a dash of a list."""
         result = reply['status'] in want if good is None else good
-        return self.out.check(case, step, name, '; '.join(TS + r for r in ref.split('; ')), result, '/'.join(map(str, want)), show(reply), note)
+        return self.out.check(case, step, name, '; '.join('req 24.481:' + r[1:] if r[0] == '=' else r[1:] if r[0] == '*' else TS + r for r in ref.split('; ')), result, '/'.join(map(str, want)), show(reply), note)
 
     # ------------------------------------------------------------------------------
     def document(self, uri=None, members=('client-a', 'client-b'), extra='', services=True, entries=None, rule=True):
@@ -107,8 +107,8 @@ class Run(Base):
             found = re.search(r'alt-value[^>]*>([^<]+)<', reply['body'])
             self.check(case, 'create', f'a group ID {label}: an <alt-value> is offered', '6.3.2.3 p2 c)', ('alt-value',), reply, good=bool(found))
         made, again = self.send([('PUT', url, GROUP, body), ('GET', url)])
-        self.check(case, 'create', 'PUT of a new document', '6.3.2.3 p2 d); 5.2 p1/-4', (201,), made)
-        self.check(case, 'retrieve', 'GET of the document', '6.3.3.3 p1; 5.2 p1/-5', (200,), again)
+        self.check(case, 'create', 'PUT of a new document', '6.3.2.3 p2 d); =5.2/p1/-4', (201,), made)
+        self.check(case, 'retrieve', 'GET of the document', '6.3.3.3 p1; =5.2/p1/-5', (200,), again)
         kind = again['headers'].get('content-type', '')
         self.out.check(case, 'retrieve', 'Content-Type', TS + '7.2.6', kind.split(';')[0] == GROUP, GROUP, kind)
         etag = again['headers'].get('etag', '')
@@ -121,7 +121,7 @@ class Run(Base):
         self.check(case, 'update', 'PUT with a stale If-Match', '6.3.4.3 p1', (412,), stale)
         self.check(case, 'update', 'PUT with another media type', '6.3.4.3 p1', (415,), wrong)
         self.check(case, 'update', 'PUT that is not well-formed', '6.3.4.3 p1', (409,), broken, good='not-well-formed' in broken['body'])
-        self.check(case, 'update', 'PUT replaces the document', '6.3.4.3 p1; 5.2 p1/-6', (200,), updated)
+        self.check(case, 'update', 'PUT replaces the document', '6.3.4.3 p1; =5.2/p1/-6', (200,), updated)
         after = self.send([('GET', url)])[0]
         self.check(case, 'update', 'the new content is served with a new ETag', '6.3.4.3 p1', (200,), after, good='conformance 2' in after['body'] and after['headers'].get('etag') != etag)
 
@@ -132,16 +132,16 @@ class Run(Base):
         entry = at + '/list/' + quote(f'entry[@uri="{self.me["client-c"]}"]')
         xml = f'<entry xmlns="urn:oma:xml:poc:list-service" uri="{self.me["client-c"]}"><display-name>c</display-name></entry>'
         steps = (
-            ('PUT creates an element', '6.3.6.3 p1; 5.2 p1/-8', (201,), ('PUT', entry, ELEMENT, xml), None, None),
+            ('PUT creates an element', '6.3.6.3 p1; =5.2/p1/-8', (201,), ('PUT', entry, ELEMENT, xml), None, None),
             ('PUT replaces an element', '6.3.6.3 p1', (200,), ('PUT', entry, ELEMENT, xml.replace('>c<', '>cc<')), None, None),
-            ('GET of an element', '6.3.8.3 p1; 5.2 p1/-10', (200,), ('GET', entry), ELEMENT, '>cc<'),
+            ('GET of an element', '6.3.8.3 p1; =5.2/p1/-10', (200,), ('GET', entry), ELEMENT, '>cc<'),
             ('PUT of an element outside the schema', '6.3.6.3 p1', (409,), ('PUT', entry, ELEMENT, xml.replace('display-name', 'nonsense')), None, 'schema-validation-error'),
             ('PUT of an element without a parent', '6.3.6.3 p1', (409,), ('PUT', at + '/nothing/here', ELEMENT, '<here xmlns="urn:oma:xml:poc:list-service"/>'), None, 'no-parent'),
-            ('GET of an attribute', '6.3.11.3 p1; 5.2 p1/-13', (200,), ('GET', entry + '/@uri'), ATTRIBUTE, self.me['client-c']),
-            ('PUT of an attribute', '6.3.9.3 p1; 5.2 p1/-11', (200, 201), ('PUT', at + '/@uri', ATTRIBUTE, self.uri), None, None),
-            ('DELETE of a mandatory attribute', '6.3.10.3 p1; 5.2 p1/-12', (409,), ('DELETE', at + '/@uri'), None, None),
+            ('GET of an attribute', '6.3.11.3 p1; =5.2/p1/-13', (200,), ('GET', entry + '/@uri'), ATTRIBUTE, self.me['client-c']),
+            ('PUT of an attribute', '6.3.9.3 p1; =5.2/p1/-11', (200, 201), ('PUT', at + '/@uri', ATTRIBUTE, self.uri), None, None),
+            ('DELETE of a mandatory attribute', '6.3.10.3 p1; =5.2/p1/-12', (409,), ('DELETE', at + '/@uri'), None, None),
             ('GET of the namespace bindings', '6.3.12.3 p1', (200,), ('GET', at + '/namespace::*'), BINDINGS, 'urn:oma:xml:poc:list-service'),
-            ('DELETE of an element', '6.3.7.3 p1; 5.2 p1/-9', (200,), ('DELETE', entry), None, None),
+            ('DELETE of an element', '6.3.7.3 p1; =5.2/p1/-9', (200,), ('DELETE', entry), None, None),
             ('GET of the deleted element', '6.3.7.3 p1', (404,), ('GET', entry), None, None),
             ('DELETE of an element that does not exist', '6.3.7.3 p1', (404,), ('DELETE', entry), None, None),
         )
@@ -202,7 +202,7 @@ class Run(Base):
             ('no "uri" on <list-service>', '7.2.2 p2 a)', (409,), '', self.document().replace(f' uri="{self.uri}"', '', 1)),
             ('no "uri" on an <entry>', '7.2.2 p8 a)', (409,), '', self.document(entries='<entry/>')),
             ('no <supported-services>', '7.2.2 p2 e)', (409,), '', self.document(services=False)),
-            ('a duplicate <entry>', '7.2.7 p1', (409,), 'constraint-failure', self.document(entries=two)),
+            ('a duplicate <entry>', '*OMA-TS-XDM_Group-V1_1_1 5.1.6', (409,), 'constraint-failure', self.document(entries=two)),
             ('members invited without a maximum duration', '7.2.7 p2', (409,), 'constraint-failure', self.document(extra=invite)),
             ('an unknown element', '7.2.8 p8', (200, 201), '', self.document(extra='<x:new xmlns:x="urn:example:new">1</x:new>')),
             ('an unknown attribute', '7.2.8 p11', (200, 201), '', self.document().replace('<list-service ', '<list-service xmlns:x="urn:example:new" x:new="1" ', 1)),
@@ -278,7 +278,7 @@ class Run(Base):
         clean = self.send([('GET', self.by_id(self.north))])[0]
         self.check(case, 'formation', 'the other constituent group stays unmarked', '6.3.14.3.1 p3', ('unmarked',), clean, good='on-network-regrouped' not in clean['body'])
         made = self.send([('POST', url, GMOP, ask(self.temporary, both))])[0]
-        self.check(case, 'formation', 'the temporary group is formed', '6.3.14.3.1 p5; 5.2 p1/-16', (200, 201), made)
+        self.check(case, 'formation', 'the temporary group is formed', '6.3.14.3.1 p5; =5.2/p1/-16', (200, 201), made)
         if made['status'] not in (200, 201):
             return
         tag = re.search(r'temporary-group-document-ETag[^>]*>([^<]+)<', made['body'])
@@ -291,12 +291,13 @@ class Run(Base):
         self.check(case, 'formation', 'the document has <on-network-temporary>', '7.2.2 p25 a)', ('both groups',), document, good=all(f'>{g}<' in document['body'] for g in both))
         for name, reply in (('north', north), ('south', south)):
             mark = tree_of(reply['body']).find('list-service/on-network-regrouped') if reply['status'] == 200 else None
-            if not self.check(case, 'formation', f'{name} is marked regrouped', '6.3.14.3.1 p4 a) 1); 6.3.14.3.2 p4 b)', ('marked',), reply, good=mark is not None, note='' if reply['status'] == 200 else 'the document could not be read'):
+            if not self.check(case, 'formation', f'{name} is marked regrouped', '6.3.14.3.2 p4 b); 6.3.14.3.2 p4 c); =6.3.14.3.1/p4/a)1)C)i)', ('marked',), reply, good=mark is not None, note='' if reply['status'] == 200 else 'the document could not be read'):
                 continue
-            self.check(case, 'formation', f'{name}: the temporary group ID', '7.2.2 p27 a); 6.3.14.3.1 p4 a) 1) C) i) -1', (self.temporary,), reply, good=mark.get('temporary-MCPTT-group-ID') == self.temporary)
-            self.check(case, 'formation', f'{name}: the requestor', '7.2.2 p27 b); 6.3.14.3.1 p4 a) 1) C) i) -2', (self.me['client-a'],), reply, good=mark.get('temporary-MCPTT-group-requestor') == self.me['client-a'])
-            self.check(case, 'formation', f'{name}: the constituent groups', '7.2.2 p27 c); 6.3.14.3.1 p4 a) 1) C) i) -3', both, reply, good=sorted(n.text for n in mark.iter('constituent-MCPTT-group-ID')) == sorted(both))
-            self.check(case, 'formation', f'{name}: the group priority', '6.3.14.3.1 p4 a) 1) C) i) -4', (5,), reply, good=mark.findtext('on-network-group-priority') == '5')
+            self.check(case, 'formation', f'{name}: the temporary group ID', '7.2.2 p27 a); =6.3.14.3.1/p4/a)1)C)i)-1', (self.temporary,), reply, good=mark.get('temporary-MCPTT-group-ID') == self.temporary)
+            self.check(case, 'formation', f'{name}: the requestor', '7.2.2 p27 b); =6.3.14.3.1/p4/a)1)C)i)-2', (self.me['client-a'],), reply, good=mark.get('temporary-MCPTT-group-requestor') == self.me['client-a'])
+            self.check(case, 'formation', f'{name}: the constituent groups', '7.2.2 p27 c); =6.3.14.3.1/p4/a)1)C)i)-3', both, reply, good=sorted(n.text for n in mark.iter('constituent-MCPTT-group-ID')) == sorted(both))
+            self.check(case, 'formation', f'{name}: <protect-media>', '=6.3.14.3.1/p4/a)1)C)i)-5', ('false',), reply, good=mark.findtext('protect-media') == 'false')
+            self.check(case, 'formation', f'{name}: the group priority', '=6.3.14.3.1/p4/a)1)C)i)-4', (5,), reply, good=mark.findtext('on-network-group-priority') == '5')
         twice = self.send([('POST', url + '2', GMOP, ask(self.temporary.replace('-temp@', '-temp2@'), (self.north,)))])[0]
         self.check(case, 'formation', 'a group already combined', '6.3.14.3.2 p2 a); 6.3.14.3.1 p3', (403,), twice)
         for name, target, ref in (('a regrouped group is not deleted', self.by_id(self.north), '7.2.12.1 p9'),
@@ -307,20 +308,20 @@ class Run(Base):
         other = self.send([('DELETE', self.by_id(self.temporary))], 'client-b')[0]
         self.check(case, 'tear down', 'another user does not tear it down', '7.2.12.1 p7', (403,), other)
         down = self.send([('DELETE', url)])[0]
-        self.check(case, 'tear down', 'the requestor tears it down', '6.3.15.3.1 p2; 5.2 p1/-17', (200,), down)
+        self.check(case, 'tear down', 'the requestor tears it down', '6.3.15.3.1 p2; =5.2/p1/-17', (200,), down)
         gone, north = self.send([('GET', url), ('GET', self.by_id(self.north))])
         south = self.send([('GET', self.by_id(self.south))], 'client-c')[0]
         self.check(case, 'tear down', 'the document is gone', '6.3.15.3.1 p2', (404,), gone)
         for name, reply in (('north', north), ('south', south)):
             result = 'unchecked' if reply['status'] != 200 else 'on-network-regrouped' not in reply['body']
-            self.check(case, 'tear down', f'{name} is free again', '6.3.15.3.1 p1 a) 1); 6.3.15.3.2 p1 b)', ('unmarked',), reply, good=result)
+            self.check(case, 'tear down', f'{name} is free again', '6.3.15.3.2 p1 b)', ('unmarked',), reply, good=result)
 
     # ------------------------------------------------------------------------------
     def removal(self):
         """GMS.1 and GMS.4: deletion, by the group ID, removes both."""
         shared, users = self.by_id(self.uri), self.tree + self.name
         gone, one, two = self.send([('DELETE', shared), ('GET', users), ('GET', shared)])
-        self.check('GMS.1', 'delete', 'DELETE of the document', '6.3.5.3 p1; 5.2 p1/-7', (200,), gone)
+        self.check('GMS.1', 'delete', 'DELETE of the document', '6.3.5.3 p1; =5.2/p1/-7', (200,), gone)
         self.check('GMS.4', 'addresses', 'the deletion by group ID removes the user\'s document', '7.2.11.2 p1 f)', (404,), one)
         self.check('GMS.1', 'delete', 'GET of the deleted document', '6.3.5.3 p1', (404,), two)
 

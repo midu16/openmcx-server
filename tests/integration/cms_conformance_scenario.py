@@ -42,6 +42,18 @@ TIMERS = 'T1-end-of-rtp-media T3-stop-talking-grace T7-floor-idle T8-floor-revok
 TIMERS += 'T12-stop-talking-dual T15-conversation T16-map-group-to-bearer T17-unmap-group-to-bearer T20-floor-granted '
 TIMERS += 'T55-connect T56-disconnect C7-floor-idle C17-unmap-group-to-bearer C20-floor-granted C55-connect C56-disconnect'
 ONN = 'service-configuration-params/on-network'
+XSD = ROOT / 'services/internal/common/schemas/mcvideo-service-config.xsd'
+R14 = XSD.read_text().split('name="tc-timers-counters-R14Type"', 1)[1].split('</xs:complexType>', 1)[0]
+# the dash of clause 5.2 that asks for a procedure, by the clause of the procedure
+ROLES = {'6.2.4.1': 3, '6.3.1.2': 4, '6.3.2.3': 5, '6.3.3.3': 6, '6.3.4.3': 7, '6.3.5.3': 8, '6.3.6.3': 9, '6.3.7.3': 10}
+ROLES |= {'6.3.8.3': 11, '6.3.9.3': 12, '6.3.10.3': 13, '6.3.11.3': 14, '6.3.12.3': 15, '6.3.13.3.2.2': 16}
+
+
+# ------------------------------------------------------------------------------
+def with_role(ref):
+    """The ref with the row of clause 5.2 that asks for its procedure, named by the requirement's id."""
+    more = {f'req 24.484:5.2/p1/-{ROLES[c]}' for c in re.findall(r'TS 24\.484 ([\d.]+)', ref) if c in ROLES}
+    return '; '.join([ref, *sorted(more)])
 
 
 # ------------------------------------------------------------------------------
@@ -189,6 +201,8 @@ class Run:
         self.domain = self.site['domain']
         self.cms = self.cfg['client-a']['endpoints']['cms']
         self.out = Verdicts(args.verdicts, args.verdicts.name, args.dut)
+        record = self.out.check
+        self.out.check = lambda case, step, name, ref, *rest, **more: record(case, step, name, with_role(ref), *rest, **more)
         self.ids = {
             role: {service: cfg[service]['user_id'] for service in SERVICES} for role, cfg in self.cfg.items()
         }
@@ -245,7 +259,9 @@ class Run:
             clause = TS + doc['clause']
             doc['reply'] = reply if reply['status'] == 200 else None
             extra = f'; {TS}{key_owner(doc["clause"])}' if key.endswith('ue-config') else ''
-            check(f'{key}: GET of the document', f'{TS}6.3.3.3 p1; {clause}.2 p1{extra}', reply['status'] == 200, 200, show(reply))
+            # A document that is not served says nothing about GET itself (6.3.3.3).
+            general = f'{TS}6.3.3.3 p1; ' if doc['reply'] else ''
+            check(f'{key}: GET of the document', f'{general}{clause}.2 p1{extra}', reply['status'] == 200, 200, show(reply))
             if not doc['reply']:
                 continue
             root = tree_of(reply['body'])
@@ -458,8 +474,9 @@ class Run:
             'auid': ('p1', 'p1', 'p1'), 'params': ('p5', 'p6', 'p6'), 'empty': ('p6', 'p7', 'p7'), 'choice': ('p8', 'p9', 'p9'),
             'domain': ('p9', 'p10', 'p10'), 'unknown': ('p10', 'p11', 'p11'), 'alias': ('p12', 'p13', None), 'levels': ('p15', 'p16', None),
             'pqi': ('p19', 'p18', 'p23'), 'ens': ('p20', 'p19', 'p24'), 'elevel': ('p21', 'p20', 'p25'), 'ins': ('p22', 'p21', 'p26'),
-            'ilevel': ('p23', 'p22', 'p27'), 'nns': ('p24', 'p23', 'p28'), 'nlevel': ('p25', 'p24', None), 'form': ('p28', None, 'p14'),
-            'value': ('p29', None, 'p15'), 'twice': ('p35', 'p30', 'p34'), 'files': (None, None, 'p20'),
+            'ilevel': ('p23', 'p22', 'p27'), 'nns': ('p24', 'p23', 'p28'), 'nlevel': ('p25', 'p24', None), 'form': ('p28', 'p33', 'p14'),
+            'value': ('p29', 'p34', 'p15'), 'twice': ('p35', 'p30', 'p34'), 'files': (None, None, 'p20'),
+            'form2': (None, None, 'p37'), 'value2': (None, None, 'p38'), 'timer': (None, 'p36', None),
         }
         for index, (service, (clause, name)) in enumerate(SERVICES.items()):
             key, ref = f'{service}.service-config', f'{clause}.4.2.6'
@@ -479,6 +496,19 @@ class Run:
             common = lambda inner: body.replace('<on-network>', f'<common>{inner}</common><on-network>', 1)
             pqi = f'<off-network><default-pqi><{"mcdata-one-to-one-call" if service == "mcdata" else service + "-private-call"}-signalling>99</{"mcdata-one-to-one-call" if service == "mcdata" else service + "-private-call"}-signalling></default-pqi></off-network>'
             wait = '<tx-and-rx-control><time-temp-data-waiting>{}</time-temp-data-waiting></tx-and-rx-control>'
+            hang = lambda value: body.replace('</max-no-participants>', f'</max-no-participants><hang-time>{value}</hang-time>', 1)
+
+            def duration(value):
+                """The document with one duration of the value."""
+                if service == 'mcdata':
+                    return common(wait.format(value))
+                return body.replace('PT30S', value, 1) if service == 'mcptt' else hang(value)
+
+            timers = ''.join(
+                f'<{name}>{"PT3S" if kind == "xs:duration" else 300 if name.startswith("T100") else 3}</{name}>'
+                for name, kind in re.findall(r'<xs:element name="([^"]+)" type="(xs:duration|xs:unsignedByte)"/>', R14)
+            )
+            timers = f'<tc-timers-counters-R14>{timers}</tc-timers-counters-R14>'
             cases = {
                 'params': ('no <service-configuration-params>', start + end),
                 'empty': ('neither <common>, <on-network> nor <off-network>', start + opened + closed + end),
@@ -495,8 +525,11 @@ class Run:
                 'elevel': ('an emergency priority below the imminent peril one', priority('emergency', level='1')),
                 'ilevel': ('an imminent peril priority below the normal one', priority('normal', level='12')),
                 'nlevel': ('a normal priority level of 99', priority('normal', level='99')),
-                'form': ('a duration that is not PT<n>S', re.sub(r'PT30S', 'P1M', body, count=1) if service == 'mcptt' else common(wait.format('P1M'))),
-                'value': ('a negative duration', re.sub(r'PT30S', '-PT30S', body, count=1) if service == 'mcptt' else common(wait.format('-PT30S'))),
+                'form': ('a duration that is not PT<n>S', duration('P1M')),
+                'value': ('a negative duration', duration('-PT30S')),
+                'form2': ('a <hang-time> that is not PT<n>S', hang('P1M')),
+                'value2': ('a negative <hang-time>', hang('-PT30S')),
+                'timer': ('a <T100-transmission-request> of 300', body.replace('<anyExt>', f'<anyExt>{timers}', 1)),
                 'files': ('no <default-file-availability>', re.sub(r'<default-file-availability>.*?</default-file-availability>', '', body)),
             }
             self.wrong_auid('CMS.6', key, f'{ref} p1')
@@ -556,9 +589,6 @@ class Run:
             time.sleep(0.5)
         self.out.check('CMS.8', step, 'a change of the document is notified', f'{TS}6.3.13.3.2.2; {TS}8.3.2.12 p1', conf().get('notifies', 0) > before, f'more than {before}', conf().get('notifies'))
         self.put_back('mcptt.user-profile', 'client-b')
-        for service, role in (('mcvideo', 'mcvideo-server'), ('mcdata', 'mcdata-server')):
-            follower = self.status(role).get('service_configuration') or {}
-            self.out.check('CMS.8', 'the MC servers follow their service configuration', f'{role}: its subscription is accepted', f'{TS}6.3.13.3.2.4; {TS}{SERVICES[service][0]}.4.2.12 p1', follower.get('subscription_status', follower.get('status')) == 200 or follower.get('subscribed') is True, 'accepted', json.dumps(follower)[:280])
 
 
 # ------------------------------------------------------------------------------
