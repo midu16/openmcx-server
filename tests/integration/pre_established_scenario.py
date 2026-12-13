@@ -382,6 +382,13 @@ def main():
         wait('PE-09 client-a sets up a new session', established)
         ended = server_event('pre_established_session_ended')
         subprocess.run(cli + ['kill', '-s', 'SIGKILL', 'client-a'], capture_output=True, text=True, timeout=30)
+        # "start" does nothing for a container that Docker still counts as running.
+        wait(
+            'PE-09 client-a\'s container has stopped',
+            lambda: not subprocess.run(
+                cli + ['ps', '--status', 'running', '-q', 'client-a'], capture_output=True, text=True, timeout=30, check=True
+            ).stdout.strip(),
+        )
         (args.artifacts / 'client-a' / 'status.json').unlink(missing_ok=True)
         subprocess.run(cli + ['start', 'client-a'], capture_output=True, text=True, timeout=60, check=True)
         wait(
