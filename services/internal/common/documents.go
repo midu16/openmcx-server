@@ -97,6 +97,14 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 	// mcptt-user-profile-<index>.xml (clause 8.3.1A).
 	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
 	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
+	// TS 24.484 clauses 6.3.2.3, 6.3.4.3 and 6.3.5.3: documents stored and deleted by an administrator.
+	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID} {
+		documents.HandleFunc("PUT /xcap-root/"+auid+"/users/{xui}/{document}", svc.putCMSDocument(auid))
+	}
+	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID} {
+		documents.HandleFunc("DELETE /xcap-root/"+auid+"/users/{xui}/{document}", svc.deleteCMSDocument(auid))
+	}
+	documents.HandleFunc("DELETE /xcap-root/{auid}/global/{document}", svc.deleteServiceConfig)
 	mux.HandleFunc("GET /internal/user-profile", svc.getInternalUserProfile)
 	mux.HandleFunc("GET /internal/user", svc.getInternalUser)
 	mux.HandleFunc("GET /internal/functional-alias", svc.getInternalFunctionalAlias)
@@ -363,6 +371,9 @@ func (svc *service) userProfileDocument(id string) ([]byte, int) {
 	if !ok {
 		return nil, http.StatusNotFound
 	}
+	if svc.mcpttProfileDeleted(user) {
+		return nil, http.StatusNotFound
+	}
 	if stored, updated := svc.uploadedProfile(user); updated {
 		return stored, http.StatusOK
 	}
@@ -404,11 +415,12 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	current, status := svc.userProfileDocument(id)
-	if status != http.StatusOK {
+	created := known && status == http.StatusNotFound // deleted before (cms_documents.go)
+	if status != http.StatusOK && !created {
 		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
 		return
 	}
-	if match := request.Header.Get("If-Match"); match != "" && match != "*" && match != documentETag(current) {
+	if match := request.Header.Get("If-Match"); match != "" && (created || match != "*" && match != documentETag(current)) {
 		writeJSON(writer, http.StatusPreconditionFailed, map[string]string{"error": "precondition_failed"})
 		return
 	}
@@ -467,8 +479,17 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	svc.mu.Unlock()
+	if err := svc.setStoredDocument(cmsDocumentKey(mcpttProfileAUID, id, ""), nil); err != nil {
+		svc.logEvent("user_profile_save_failed", map[string]any{"user_id": id, "error": err.Error()})
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
+		return
+	}
 	svc.logEvent("user_profile_updated", map[string]any{"user_id": id, "by": claims.MCPTTID})
 	writer.Header().Set("ETag", documentETag(raw))
+	if created {
+		writer.WriteHeader(http.StatusCreated)
+		return
+	}
 	writer.WriteHeader(http.StatusOK)
 }
 
@@ -636,8 +657,12 @@ func (svc *service) getInternalUser(writer http.ResponseWriter, request *http.Re
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	// The rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
+	// The rights of the documents an administrator stored or deleted (TS 24.484 clauses 6.3.4.3 and 6.3.5.3).
+	regroup := svc.mcdataRegroup(user)
 	user = svc.effectiveUser(user)
+	if request.URL.Query().Get("mcdata_id") != "" {
+		user.Regroup = regroup // one record, two services
+	}
 	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: user.profileIndex(), MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
 		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
 		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers,

@@ -72,6 +72,8 @@ type service struct {
 	// entity tag of the configured profile each was uploaded over (uploadedMCVideoProfile).
 	mcvideoProfileDocs  map[string][]byte
 	mcvideoProfileBases map[string]string
+	// The other documents stored through the CMS, and the marks of the deleted ones (cms_documents.go).
+	cmsDocs map[string]storedCMSDocument
 	// Service configuration documents replaced through the CMS (TS 24.484 clause 6.3.4.3), by AUID.
 	serviceConfigMu   sync.RWMutex
 	serviceConfigDocs map[string][]byte
@@ -178,6 +180,9 @@ func (svc *service) routes(mux *http.ServeMux) error {
 			return err
 		}
 		if err := svc.loadMCVideoProfileDocuments(); err != nil {
+			return err
+		}
+		if err := svc.loadCMSDocuments(); err != nil {
 			return err
 		}
 		if err := svc.checkProfileDocuments(); err != nil {

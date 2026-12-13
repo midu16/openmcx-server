@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 // ------------------------------------------------------------------------------
@@ -153,12 +154,102 @@ func (svc *service) getLocationConfig(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
-	raw, err := xml.Marshal(svc.locationConfigXML(user))
-	if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "internal"})
+	raw, status := svc.locationDocument(user)
+	if status != http.StatusOK {
+		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
 		return
 	}
-	writeDocument(writer, request, append([]byte(xml.Header), raw...), locationConfigMIME)
+	writeDocument(writer, request, raw, locationConfigMIME)
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the location user configuration data document served for a user: the one an administrator stored (TS 24.484
+// clause 6.3.4.3), else the one of the configuration; 404 once it is deleted.
+func (svc *service) locationDocument(user User) ([]byte, int) {
+	if record, ok := svc.storedLocationDocument(user); ok {
+		if record.Deleted {
+			return nil, http.StatusNotFound
+		}
+		return record.XML, http.StatusOK
+	}
+	raw, err := xml.Marshal(svc.locationConfigXML(user))
+	if err != nil {
+		return nil, http.StatusInternalServerError
+	}
+	return append([]byte(xml.Header), raw...), http.StatusOK
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 7.4.2.1: locationPolicyOf reads a document an administrator stored back into the user's location
+// record, the inverse of locationConfigXML; what the document has no element for (the reporting configuration) stays
+// as in the record configured. The record has one right for all targets, so a right is taken only when it is granted
+// for all of them: "request" needs its three actions, and an action of a rule with conditions does not count, except
+// the <identity> of <allow-to-share-location-information>, which names the users to share with. A nil document (a
+// deleted one) grants nothing.
+func locationPolicyOf(configured *LocationPolicy, raw []byte) *LocationPolicy {
+	policy := LocationPolicy{}
+	if configured != nil {
+		policy = *configured
+	}
+	policy.Request, policy.Configure, policy.ShareWith = false, false, []string{}
+	root, err := parseXMLTree(raw)
+	if raw == nil || err != nil {
+		return &policy
+	}
+	policy.Report = nil
+	for _, ext := range root.Children {
+		if ext.Name.Local == "anyExt" && child(ext, profileExtensionNS, "location-reporting-disabled") != nil {
+			no := false
+			policy.Report = &no
+		}
+	}
+	granted := map[string]bool{}
+	if ruleset := child(root, commonPolicyNS, "ruleset"); ruleset != nil {
+		for _, rule := range ruleset.Children {
+			actions := child(rule, commonPolicyNS, "actions")
+			if actions == nil {
+				continue
+			}
+			ids, all := ruleIdentities(child(rule, commonPolicyNS, "conditions"))
+			for _, action := range actions.Children {
+				if text := strings.TrimSpace(action.Text); action.Name.Space != locationConfigNS || text != "true" && text != "1" {
+					continue
+				}
+				if all {
+					granted[action.Name.Local] = true
+				} else if action.Name.Local == "allow-to-share-location-information" {
+					policy.ShareWith = append(policy.ShareWith, ids...)
+				}
+			}
+		}
+	}
+	policy.Request = granted["allow-request-location-of-users"] && granted["allow-request-location-of-groups"] &&
+		granted["allow-subscription-on-location-information"]
+	policy.Configure = granted["allow-change-location-configuration-of-users"]
+	if granted["allow-to-share-location-information"] {
+		policy.ShareWith = []string{"*"}
+	}
+	return &policy
+}
+
+// ------------------------------------------------------------------------------
+// RFC 4745 section 7: whom a rule's <conditions> name: everyone without any condition, the <one> entries of an
+// <identity> that is the only condition, and nobody with a condition the servers do not evaluate.
+func ruleIdentities(conditions *xmlNode) ([]string, bool) {
+	if conditions == nil || len(conditions.Children) == 0 {
+		return nil, true
+	}
+	identity := child(conditions, commonPolicyNS, "identity")
+	if identity == nil || len(conditions.Children) != 1 {
+		return nil, false
+	}
+	var ids []string
+	for _, one := range identity.Children {
+		if id, ok := one.attr("id"); ok && one.Name.Local == "one" && len(one.Children) == 0 {
+			ids = append(ids, id)
+		}
+	}
+	return ids, false
 }
 
 // ------------------------------------------------------------------------------

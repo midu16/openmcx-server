@@ -76,14 +76,16 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 	}
 	id := request.PathValue("mcvideoID")
 	current, index, status := svc.mcvideoProfileDocument(id)
-	if status == http.StatusOK && request.PathValue("document") != mcvideoProfileDocumentName(index) {
-		status = http.StatusNotFound // one MCVideo user profile document per user, at its index
+	user, known := svc.siteUser("mcvideo_id", id)
+	created := known && status == http.StatusNotFound && svc.mcvideoProfileDeleted(user) // cms_documents.go
+	if (status == http.StatusOK || created) && request.PathValue("document") != mcvideoProfileDocumentName(index) {
+		status, created = http.StatusNotFound, false // one MCVideo user profile document per user, at its index
 	}
-	if status != http.StatusOK {
+	if status != http.StatusOK && !created {
 		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
 		return
 	}
-	if match := request.Header.Get("If-Match"); match != "" && match != "*" && match != documentETag(current) {
+	if match := request.Header.Get("If-Match"); match != "" && (created || match != "*" && match != documentETag(current)) {
 		writeJSON(writer, http.StatusPreconditionFailed, map[string]string{"error": "precondition_failed"})
 		return
 	}
@@ -107,7 +109,6 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 		writeXCAPError(writer, err)
 		return
 	}
-	user, _ := svc.siteUser("mcvideo_id", id)
 	generated, _, err := svc.generatedMCVideoProfile(user)
 	if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
@@ -142,8 +143,17 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 		return
 	}
 	svc.mu.Unlock()
+	if err := svc.setStoredDocument(cmsDocumentKey(mcvideoProfileAUID, id, ""), nil); err != nil {
+		svc.logEvent("mcvideo_user_profile_save_failed", map[string]any{"user_id": id, "error": err.Error()})
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
+		return
+	}
 	svc.logEvent("mcvideo_user_profile_updated", map[string]any{"user_id": id, "by": claims.MCPTTID})
 	writer.Header().Set("ETag", documentETag(raw))
+	if created {
+		writer.WriteHeader(http.StatusCreated)
+		return
+	}
 	writer.WriteHeader(http.StatusOK)
 }
 

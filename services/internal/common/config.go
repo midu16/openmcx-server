@@ -227,12 +227,14 @@ type GroupManagementPolicy struct {
 // clause 13.2.3.2 step 5) or change their reporting (clause 13.2.2A step 5), may report its
 // own (clause 13.2.4.1, true when absent), whom it shares its location with ("*" for
 // any authorised requester; any when absent), and its reporting configuration
-// (the servers' JSON form of the annex F.3 <Configuration>).
+// (the servers' JSON form of the annex F.3 <Configuration>). To the servers an empty list of
+// users to share with is nobody, which only a stored or deleted location document gives
+// (locationPolicyOf); an empty one in the configuration is as if absent (effectiveUser).
 type LocationPolicy struct {
 	Request       bool            `json:"request,omitempty"`
 	Configure     bool            `json:"configure,omitempty"`
 	Report        *bool           `json:"report,omitempty"`
-	ShareWith     []string        `json:"share_with,omitempty"`
+	ShareWith     []string        `json:"share_with,omitzero"`
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 }
 

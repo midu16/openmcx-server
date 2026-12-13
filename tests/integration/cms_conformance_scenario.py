@@ -375,8 +375,17 @@ class Run:
             self.nodes(key, doc, url, mime, body, check)
             gone = self.send([('DELETE', url)])[0]
             check('DELETE of the document', '6.3.5.3 p1', (200,), gone)
+            # The CMS generates a UE configuration (8.2.1A) and a service configuration again; the others are gone.
+            again = not key.endswith(('ue-config', 'service-config'))
+            if gone['status'] == 200:
+                after = self.send([('GET', url)])[0]
+                check('GET after the DELETE: ' + ('no document' if again else 'the generated document'), '6.3.5.3 p1', (404,) if again else (200,), after)
             if writable:
-                check('the original document is back', '6.3.4.3 p1', (200, 201), self.put_back(key, role))
+                back = self.put_back(key, role)
+                if again and gone['status'] == 200:
+                    check('PUT creates the document', '6.3.2.3 p1', (201,), back)
+                else:
+                    check('the original document is back', '6.3.4.3 p1', (200, 201), back)
 
     # ------------------------------------------------------------------------------
     def nodes(self, key, doc, url, mime, body, check):
@@ -562,7 +571,7 @@ class Run:
 
     # ------------------------------------------------------------------------------
     def ue_configs(self):
-        """CMS.7: the rules of the UE configuration documents, which need a PUT the CMS does not offer."""
+        """CMS.7: the rules of the UE configuration documents; only the MCPTT one can be PUT."""
         last = {'7.2.2.6': 40, '8.2.2.6': 19, '9.2.2.6': 19, '10.2.2.6': 17}
         for key, clause in (('mcptt.ue-init-config', '7.2.2'), ('mcptt.ue-config', '8.2.2'), ('mcvideo.ue-config', '9.2.2'), ('mcdata.ue-config', '10.2.2')):
             doc = self.docs[key]
@@ -573,6 +582,38 @@ class Run:
                 self.out.check('CMS.7', key, f'{key}: PUT of the document', f'{TS}6.3.4.3 p1', False, '200/201', show(reply))
                 for number in range(2, last[f'{clause}.6'] + 1):
                     self.out.check('CMS.7', key, f'{key}: rule of paragraph {number}', f'{TS}{clause}.6 p{number}', 'unchecked', '', '', 'the CMS takes no PUT of this document')
+            elif key == 'mcptt.ue-config':
+                self.mcptt_ue_rules(key, doc['originals']['client-b'])
+                self.put_back(key, 'client-b')
+
+    # ------------------------------------------------------------------------------
+    def mcptt_ue_rules(self, key, body):
+        """CMS.7: the paragraphs of clause 8.2.2.6 that can be checked with one changed value each."""
+        ref = '8.2.2.6'
+        ident = lambda inner: body.replace('<common>', f'<mcptt-UE-id>{inner}</mcptt-UE-id><common>', 1)
+        imei = lambda inner: ident(f'<IMEI-range>{inner}</IMEI-range>')
+        value = lambda name, new: re.sub(rf'<{name}>[^<]*</{name}>', f'<{name}>{new}</{name}>', body, count=1)
+        cases = (
+            ('p2', 'an XUI that is none of a user', body, self.docs[key]['urls']['client-b'].replace(quote(self.ids['client-b']['mcptt'], safe=''), 'sip:nobody@unknown.example')),
+            ('p5', 'no <on-network>', re.sub(r'<on-network>.*</on-network>', '', body, flags=re.S), None),
+            ('p7', 'a domain that is not a domain name', body.replace(f'domain="{self.domain}"', 'domain="not..a-domain-"'), None),
+            ('p8', 'an unknown domain', body.replace(f'domain="{self.domain}"', 'domain="unknown.example"'), None),
+            ('p9', 'an <Instance-ID-URN> that is no instance ID', ident('<Instance-ID-URN>urn:gsma:imei:12</Instance-ID-URN>'), None),
+            ('p10', 'a <TAC> of 7 digits', imei('<TAC>1234567</TAC>'), None),
+            ('p11', 'an <SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR>12345</SNR>'), None),
+            ('p12', 'a <Low-SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR-range><Low-SNR>12345</Low-SNR><High-SNR>123456</High-SNR></SNR-range>'), None),
+            ('p12', 'a <High-SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR-range><Low-SNR>123456</Low-SNR><High-SNR>12345</High-SNR></SNR-range>'), None),
+            ('p14', '<Max-Simul-Call-N4> 0', value('Max-Simul-Call-N4', 0), None),
+            ('p14', '<Max-Simul-Trans-N5> 0', value('Max-Simul-Trans-N5', 0), None),
+            ('p15', 'an <MCPTT-Group-ID> that is no URI', value('MCPTT-Group-ID', 'not a uri'), None),
+            ('p17', '<Relay-Service> "maybe"', value('Relay-Service', 'maybe'), None),
+            ('p19', '<IPv6Preferred> "maybe"', value('IPv6Preferred', 'maybe'), None),
+        )
+        for item, label, changed, url in cases:
+            if changed == body and not url:
+                self.out.check('CMS.7', key, f'{key}: {label}', f'{TS}{ref} {item}', 'unchecked', '', '', 'the document served has no such element to change')
+            else:
+                self.refused('CMS.7', key, label, f'{ref} {item}', changed, url=url, role='client-b')
 
     # ------------------------------------------------------------------------------
     def subscriptions(self):
@@ -591,6 +632,14 @@ class Run:
         while time.monotonic() < deadline and conf().get('notifies', 0) <= before:
             time.sleep(0.5)
         self.out.check('CMS.8', step, 'a change of the document is notified', f'{TS}6.3.13.3.2.2; {TS}8.3.2.12 p1', conf().get('notifies', 0) > before, f'more than {before}', conf().get('notifies'))
+        self.put_back('mcptt.user-profile', 'client-b')
+        time.sleep(6)  # past the next poll of the subscription function, so that the change below is one of its own
+        before = conf().get('notifies', 0)
+        self.send([('DELETE', doc['urls']['client-b'])])
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and conf().get('notifies', 0) <= before:
+            time.sleep(0.5)
+        self.out.check('CMS.8', step, 'the deletion of the document is notified', f'{TS}6.3.13.3.2.2; {TS}6.3.5.3 p1', conf().get('notifies', 0) > before, f'more than {before}', conf().get('notifies'))
         self.put_back('mcptt.user-profile', 'client-b')
 
 

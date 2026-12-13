@@ -541,6 +541,9 @@ func (svc *service) mcvideoProfileDocument(id string) ([]byte, int, int) {
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
 	}
+	if svc.mcvideoProfileDeleted(user) {
+		return nil, index, http.StatusNotFound
+	}
 	// TS 24.484 clause 6.3.4.3: the document an authorised CMC stored, while it is the latest change.
 	if stored, updated := svc.uploadedMCVideoProfile(user, generated); updated {
 		return stored, index, http.StatusOK

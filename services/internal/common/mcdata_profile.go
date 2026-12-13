@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // ------------------------------------------------------------------------------
@@ -226,7 +227,7 @@ func mcdataProfileRights(user User) []profileRight {
 // The <MCDataPrivateRecipient> <entry> (clause 10.3.2.7; TS 24.282 clauses 6.2.8.3.1.1 1)a), b) and 6.3.7.2.6): any
 // target ("LocallyDetermined") with emergency_private_any or several emergency_private_recipients (the schema holds
 // one; the server checks the list), the single recipient ("UsePreConfigured" with its MCData ID), else no target
-// ("UsePreConfigured" without a <uri-entry> value). This system has no off-network ProSe user: a zero <User-Info-ID>
+// ("UsePreConfigured" without a <uri-entry> value). This system has no off-network ProSe user: a zero <User-Info-ID> (6 octets, clause 10.3.2.6)
 // in the <ProSeUserID-entry> the schema requires stands for none.
 func mcdataEmergencyCallElement(policy *MCDataPolicy) profileElement {
 	name := func(local string) xml.Name { return xml.Name{Space: mcdataProfileNS, Local: local} }
@@ -250,7 +251,7 @@ func mcdataEmergencyCallElement(policy *MCDataPolicy) profileElement {
 		{XMLName: name("MCDataGroupInitiation"), Children: []profileElement{entry(initiation.EntryInfo, initiation.URI)}},
 		{XMLName: name("MCDataPrivateRecipient"), Children: []profileElement{entry(info, uri),
 			{XMLName: name("ProSeUserID-entry"), Attrs: []xml.Attr{{Name: xml.Name{Local: "index"}, Value: "0"}},
-				Children: []profileElement{{XMLName: name("User-Info-ID"), Text: "00"}}}}}}}
+				Children: []profileElement{{XMLName: name("User-Info-ID"), Text: "000000000000"}}}}}}}
 }
 
 // ------------------------------------------------------------------------------
@@ -376,8 +377,9 @@ func mcdataProfileDocumentName(index int) string {
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 10.3.2.6: mcdataProfileConstraints are the validation constraints the schema does not express:
-// the XUI of the document URI and the document name, and the maximum of simultaneous service authorizations
-// (authorizationLimitConstraint).
+// the XUI of the document URI and the document name, the range of the priorities, the length of the ProSe identities, and
+// the maximum of simultaneous service authorizations (authorizationLimitConstraint). The user has one MCData user profile
+// document, so no other one can contain a <Pre-selected-indication>.
 func mcdataProfileConstraints(raw []byte, xui, name string) error {
 	root, err := parseXMLTree(raw)
 	if err != nil {
@@ -390,6 +392,44 @@ func mcdataProfileConstraints(raw []byte, xui, name string) error {
 	if name != "mcdata-user-profile-"+index+".xml" {
 		return constraintFailure("The user profile document name does not comply with the format: 'mcdata-user-profile-<profile-index>.xml'")
 	}
+	var check func(node *xmlNode) error
+	check = func(node *xmlNode) error {
+		if node.Name.Space == mcdataProfileNS {
+			text := strings.TrimSpace(node.Text)
+			switch node.Name.Local {
+			case "RelativePresentationPriority":
+				if value, err := strconv.Atoi(strings.TrimPrefix(text, "+")); err != nil || value < 0 || value > 255 {
+					return constraintFailure("Priority value out of range")
+				}
+			case "DiscoveryGroupID":
+				if octets(text) != 3 {
+					return constraintFailure("Invalid Discovery Group ID")
+				}
+			case "ApplicationLayerGroupID":
+				if octets(text) != 3 {
+					return constraintFailure("Invalid Application Layer Group ID")
+				}
+			case "User-Info-ID":
+				if octets(text) != 6 {
+					return constraintFailure("Invalid User Info ID")
+				}
+			}
+		}
+		for _, childNode := range node.Children {
+			if err := check(childNode); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := check(root); err != nil {
+		return err
+	}
+	// A number the servers could not apply, which the schema's types let through.
+	var doc mcdataProfileXML
+	if err := xml.Unmarshal(raw, &doc); err != nil {
+		return constraintFailure("The document cannot be applied: " + err.Error())
+	}
 	return authorizationLimitConstraint(root)
 }
 
@@ -400,6 +440,12 @@ func (svc *service) mcdataProfileDocument(id string) ([]byte, int, int) {
 	user, ok := svc.siteUser("mcdata_id", id)
 	if !ok || user.MCDataID == "" {
 		return nil, 0, http.StatusNotFound
+	}
+	if record, ok := svc.storedMCDataProfile(user); ok {
+		if record.Deleted {
+			return nil, user.profileIndex(), http.StatusNotFound
+		}
+		return record.XML, user.profileIndex(), http.StatusOK
 	}
 	// With the rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
 	doc := svc.mcdataProfileXML(svc.effectiveUser(user)).completed(svc, user)

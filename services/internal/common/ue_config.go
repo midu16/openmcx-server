@@ -219,6 +219,10 @@ func (svc *service) mcpttUEConfigFor(mcpttID, name string) ([]byte, int) {
 	if !ok {
 		return nil, http.StatusNotFound
 	}
+	// The document an administrator provisioned for this UE, else the one generated from the master document.
+	if record, stored := svc.storedDocument(cmsDocumentKey(mcpttUEConfigAUID, mcpttID, name), ""); stored {
+		return record.XML, http.StatusOK
+	}
 	raw, ok, err := svc.mcpttUEConfigDocument(user, instanceID)
 	if err != nil {
 		return nil, http.StatusInternalServerError

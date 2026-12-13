@@ -130,8 +130,9 @@ func TestCMSDocumentURIConstraints(test *testing.T) {
 		{"PUT", "org.3gpp.mcvideo.user-profile/users/" + video + "/mcvideo-profile.xml", bob, 409, "does not comply with the format"},
 		{"GET", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-profile.xml", bob, 404, ""},
 		{"GET", "org.3gpp.mcdata.ue-config/users/" + mcptt + "/x.xml", bob, 404, ""},
-		{"DELETE", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-1.xml", bob, 405, ""},
 		{"GET", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-1.xml", bob, 200, ""},
+		{"PUT", "org.3gpp.mcdata.user-profile/users/" + mcptt + "/mcdata-profile.xml", bob, 409, "does not comply with the format"},
+		{"DELETE", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-2.xml", bob, 404, ""},
 	} {
 		request := httptest.NewRequest(testCase.method, "/xcap-root/"+testCase.path, strings.NewReader("<x/>"))
 		if testCase.token != "" {

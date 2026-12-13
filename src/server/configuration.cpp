@@ -139,8 +139,15 @@ void McServer::notify_configuration(const std::string &dialog) {
         service_failed("cms");
         break;
       }
-      // A document the CMS does not have is not reported.
-      if (reply.status != 200) continue;
+      // A document the CMS does not have is not reported, unless it had it: a deleted document has a "previous-etag"
+      // and no "new-etag" (RFC 5874, TS 24.484 clause 6.3.5.3).
+      if (reply.status != 200) {
+        if (reply.status != 404 || last.empty()) continue;
+        const auto sel = auid + (xui.empty() ? "/global/" : "/users/" + xcap_segment(xui) + "/") + xcap_segment(name);
+        changes.emplace_back(sel, last, std::string{});
+        last.clear();
+        continue;
+      }
       const auto current = reply.json().value("document_etag", std::string{});
       if (current != last || sub.initial) {
         // RFC 5875 section 4.1: the document's path relative to the XCAP root; a user profile under the name of
