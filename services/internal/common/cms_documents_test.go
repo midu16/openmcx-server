@@ -65,11 +65,15 @@ func (run *cmsTest) want(status int, method, path, token, body, mime string, hea
 }
 
 // ------------------------------------------------------------------------------
-// Helper: the user record the MC service servers get, as the JSON they read.
-func (run *cmsTest) internal(claim, id string) map[string]any {
+// Helper: the user record the MC service servers get, as the JSON they read; index: the profile the client selected.
+func (run *cmsTest) internal(claim, id string, index ...string) map[string]any {
 	run.Helper()
 	rr := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/internal/user?"+url.Values{claim: {id}}.Encode(), nil)
+	query := url.Values{claim: {id}}
+	if len(index) > 0 {
+		query.Set("profile_index", index[0])
+	}
+	request := httptest.NewRequest(http.MethodGet, "/internal/user?"+query.Encode(), nil)
 	request.SetBasicAuth(run.cfg.ServerClientID, run.cfg.ServerSecret)
 	run.cms.ServeHTTP(rr, request)
 	user := map[string]any{}
@@ -260,7 +264,7 @@ func TestCMSStoredMCDataProfile(test *testing.T) {
 		}
 	}
 	run.want(415, "PUT", path, run.bob, document, userProfileMIME)
-	run.want(404, "PUT", strings.Replace(path, "-1.xml", "-2.xml", 1), run.bob, document, mcdataProfileMIME)
+	run.want(409, "PUT", strings.Replace(path, "-1.xml", "-2.xml", 1), run.bob, document, mcdataProfileMIME)
 }
 
 // ------------------------------------------------------------------------------

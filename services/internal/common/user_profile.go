@@ -51,6 +51,7 @@ type profileXML struct {
 	ProfileIndex int               `xml:"user-profile-index,attr"`
 	Status       bool              `xml:"Status"`
 	ProfileName  string            `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}         `xml:"Pre-selected-indication"`
 	Common       profileCommon     `xml:"Common"`
 	OnNetwork    *profileOnNetwork `xml:"OnNetwork,omitempty"`
 	Ruleset      *profileRuleset   `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -727,8 +728,8 @@ func (doc profileXML) mcpttID() string {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.6: profileConstraints are the validation constraints that the schema does not express,
 // checked after it (RFC 4825 section 8.2.5). xui is the XUI of the document URI and name the document name the
-// document is stored under, mcptt-user-profile-<profile-index>.xml (this CMS keeps one document per user, so
-// <Pre-selected-indication> is optional, clause 8.3.2.6).
+// document is stored under, mcptt-user-profile-<profile-index>.xml (the
+// <Pre-selected-indication>, which concerns all the profiles of the user: preselectedConstraint).
 func profileConstraints(raw []byte, xui, name string) error {
 	root, err := parseXMLTree(raw)
 	if err != nil {

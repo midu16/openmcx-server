@@ -407,8 +407,7 @@ void McServer::service_authorization(const SipMessage &message, SipResponse &res
 //   steps 8 and 9: the settings are cached until the publication expires, and the answer is 200;
 //   step 10: <am-settings> is the client's current Answer-Mode Indication (its private calls, clauses 6.3.2.2.5.2 and
 //     6.3.2.2.6.2 step 5); step 10a: <multiplex-support> is kept with the binding; steps 11 and 12: the
-//     <selected-user-profile-index> is kept; this server holds one user profile per user (the one the CMS and, with
-//     MCPTT-2, the user database give), which is the active one whatever the index.
+//     <selected-user-profile-index> is kept and names the active user profile at the CMS (active_profile_query).
 // Not implemented: step 13, implicit affiliation from the user profile's <ImplicitAffiliations> (clause 9.2.2.2.15),
 // which the service authorisation (clause 7.3.3 step 13) does not do either.
 void McServer::service_settings_publish(const SipMessage &message, SipResponse &response) {

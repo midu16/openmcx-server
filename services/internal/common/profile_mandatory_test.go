@@ -126,7 +126,7 @@ func TestCMSDocumentURIConstraints(test *testing.T) {
 		{"GET", "org.3gpp.mcptt.service-config/users/" + mcptt + "/service-config.xml", bob, 404, ""},
 		{"PUT", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-profile.xml", bob, 409, "does not comply with the format"},
 		{"PUT", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-a.xml", bob, 409, "does not comply with the format"},
-		{"PUT", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-2.xml", bob, 404, ""},
+		{"PUT", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-user-profile-2.xml", bob, 415, ""},
 		{"PUT", "org.3gpp.mcvideo.user-profile/users/" + video + "/mcvideo-profile.xml", bob, 409, "does not comply with the format"},
 		{"GET", "org.3gpp.mcptt.user-profile/users/" + mcptt + "/mcptt-profile.xml", bob, 404, ""},
 		{"GET", "org.3gpp.mcdata.ue-config/users/" + mcptt + "/x.xml", bob, 404, ""},

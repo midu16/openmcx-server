@@ -255,8 +255,8 @@ func (svc *service) checkMCPTTUEConfigDocuments() error {
 // TS 24.484 clause 6.3.13.3.2.2 step e and RFC 5875: getInternalConfigurationDocument tells the subscription
 // function of the CMS (the MCPTT server's xcap-diff notifier, server credentials) the current entity tag of a
 // configuration management document named by its AUID, its XUI (none for a global document) and its name: the MCPTT
-// UE configuration and user profile documents of a user and the service configuration documents. A user profile is
-// reported under its current name (the profile index in use).
+// UE configuration and user profile documents of a user and the service configuration documents. A further
+// profile of the user is reported under its own name, any other one as the configured profile, under its current name.
 func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter, request *http.Request) {
 	if !svc.requireInternal(writer, request) {
 		return
@@ -269,8 +269,13 @@ func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter,
 	case auid == mcpttUEConfigAUID && xui != "":
 		raw, status = svc.mcpttUEConfigFor(xui, name)
 	case auid == "org.3gpp.mcptt.user-profile" && xui != "":
+		user, ok := svc.siteUser("mcptt_id", xui)
+		if further, found := svc.furtherProfileNamed(mcpttProfileAUID, user, name); ok && found {
+			raw, status = further, http.StatusOK
+			break
+		}
 		raw, status = svc.userProfileDocument(xui)
-		if user, ok := svc.siteUser("mcptt_id", xui); ok && status == http.StatusOK {
+		if ok && status == http.StatusOK {
 			name = profileDocumentName(user.profileIndex())
 		}
 	case xui == "" && serviceConfigReadName(auid, name):

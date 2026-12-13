@@ -21,7 +21,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-from urllib.parse import quote as url_quote
+from urllib.parse import quote as url_quote, unquote
 
 from cms_conformance_scenario import Run as Base, show, tree_of
 from xcap_probe import xcap
@@ -39,6 +39,7 @@ TITLES = {
     'GMS.6': 'Retrieval of a group document without its members (6.3.16)',
     'GMS.10': 'What the MC service servers get from a group document with standard elements only (7.2.2, 7.2.8)',
 }
+CLIENT_TITLES = {'GMC.1': 'The client retrieves a group document without its members (6.3.16.2)'}
 
 # Runs in the MCPTT server's container: the GMS's internal interface as that server uses it, with the credentials of the
 # server's own configuration, which are not printed. Prints each status and body.
@@ -285,6 +286,23 @@ class Run(Base):
                 self.check('GMS.6', label, f'{label}: no <list>', '6.3.16.3 p2 b)', ('no list',), reply, good=root.find('list-service/list') is None)
 
     # ------------------------------------------------------------------------------
+    def client_without_members(self):
+        """GMC.1: the Linux client (client-a) retrieves the group without its members."""
+        error = self.command('client-a', f'group-fetch {self.uri}')
+        url = self.by_id(self.uri)
+        last = lambda: self.status('client-a').get('xcap_last') or {}
+        self.until(lambda: last().get('method') == 'POST' and unquote(last().get('url', '')) == unquote(url), 10)
+        found = last()
+        reply = dict(status=found.get('status', 0), body=found.get('body', error), headers={})
+        check = lambda name, ref, want, good: self.client_out.check('GMC.1', 'group ID', name, TS + ref, good, want, show(reply))
+        check('the client sends a POST', '6.3.16.2 p1', 'POST', found.get('method') == 'POST')
+        check('at the URI of the group ID', '6.3.16.2 p1 a)', url, unquote(found.get('url', '')) == unquote(url))
+        check('with a GMOP document that asks for the group without members: the answer has no <list>', '6.3.16.2 p1 b)', '200, no <list>',
+              found.get('status') == 200 and '<list-service' in found.get('body', '') and '<list>' not in found.get('body', ''))
+        kept = self.until(lambda: self.uri in (self.status('client-a').get('group_floor_settings') or {}), 10)
+        check('and takes the answer as the group document', '6.3.16.2 p2', 'the settings of the group kept', kept is not None)
+
+    # ------------------------------------------------------------------------------
     def temporary_groups(self):
         """GMS.5: formation, its effects and the tear down."""
         case = 'GMS.5'
@@ -423,7 +441,7 @@ class Run(Base):
     def run(self):
         """All parts in order; the text of the first one that broke, or None."""
         broken = None
-        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.temporary_groups, self.standard_services, self.removal):
+        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.client_without_members, self.temporary_groups, self.standard_services, self.removal):
             try:
                 part()
             except Exception as error:  # the other parts still run
@@ -449,7 +467,8 @@ def main():
     args.verdicts = args.verdicts or args.artifacts / 'gms-verdicts'
     run = Run(args)
     broken = run.run()
-    print(json.dumps(dict(scenario='gms-conformance', broken=broken, checks=run.out.write(TITLES))))
+    total, client = run.out.write(TITLES), run.client_out.write(CLIENT_TITLES)
+    print(json.dumps(dict(scenario='gms-conformance', broken=broken, checks=total, client_checks=client)))
     return 1 if broken else 0
 
 

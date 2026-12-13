@@ -8,7 +8,8 @@
 // service_config.go.)
 //
 // What a DELETE leaves:
-//   - a user profile or a location user configuration data document: no document. A GET is answered 404 and the servers
+//   - a user profile at another index than the configured one (user_profile_selection.go): nothing;
+//   - the configured user profile or a location user configuration data document: no document. A GET is answered 404 and the servers
 //     apply none of its rights (effectiveUser), until a PUT creates the document again or the user's configuration
 //     changes, as a later change supersedes an uploaded document;
 //   - an MCPTT UE configuration document: the one generated from the master document (TS 24.484 clause 8.2.1A: "if the
@@ -56,8 +57,12 @@ type cmsDocument struct {
 	// Whether an administrator stored the document served; generated: whether one is generated in its place once it is
 	// deleted.
 	stored, generated bool
-	schema            *documentSchema
-	constraints       func(raw []byte) error
+	// Whether it is a user profile at another index than the configured one (user_profile_selection.go), and the
+	// document of the configured one, which settings_without_effect compares with.
+	further     bool
+	configured  []byte
+	schema      *documentSchema
+	constraints func(raw []byte) error
 	// Whether the constraints are checked before the schema, whose types would otherwise answer first.
 	constraintsFirst bool
 	// Removes the document from where documents.go, mcvideo_profile_upload.go or service_config.go keep it.
@@ -213,8 +218,11 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 	switch auid {
 	case mcpttProfileAUID:
 		user, ok := svc.siteUser("mcptt_id", id)
-		if !ok || name != profileDocumentName(user.profileIndex()) {
+		if !ok {
 			return doc, false
+		}
+		if name != profileDocumentName(user.profileIndex()) {
+			return svc.furtherCMSDocument(auid, user, name)
 		}
 		doc.base = configuredETag(svc.servedProfileXML(user))
 		doc.current, _ = svc.userProfileDocument(id)
@@ -227,8 +235,11 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 		}
 	case mcvideoProfileAUID:
 		user, ok := svc.siteUser("mcvideo_id", id)
-		if !ok || name != mcvideoProfileDocumentName(user.profileIndex()) {
+		if !ok || user.MCVideoID == "" {
 			return doc, false
+		}
+		if name != mcvideoProfileDocumentName(user.profileIndex()) {
+			return svc.furtherCMSDocument(auid, user, name)
 		}
 		generated, _, err := svc.generatedMCVideoProfile(user)
 		if err != nil {
@@ -245,13 +256,21 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 		}
 	case mcdataProfileAUID:
 		user, ok := svc.siteUser("mcdata_id", id)
-		if !ok || user.MCDataID == "" || name != mcdataProfileDocumentName(user.profileIndex()) {
+		if !ok || user.MCDataID == "" {
 			return doc, false
+		}
+		if name != mcdataProfileDocumentName(user.profileIndex()) {
+			return svc.furtherCMSDocument(auid, user, name)
 		}
 		doc.base = configuredETag(svc.mcdataProfileXML(user))
 		doc.current, _, _ = svc.mcdataProfileDocument(id)
 		doc.mime, doc.schema = mcdataProfileMIME, mcdataProfileSchema
-		doc.constraints = func(raw []byte) error { return mcdataProfileConstraints(raw, id, name) }
+		doc.constraints = func(raw []byte) error {
+			if err := mcdataProfileConstraints(raw, id, name); err != nil {
+				return err
+			}
+			return svc.preselectedConstraint(auid, user, name, raw)
+		}
 	case locationConfigAUID:
 		user, ok := svc.userByServiceID(id)
 		if !ok || name != locationDocumentName(user.profileIndex()) {
@@ -375,6 +394,9 @@ func (svc *service) putCMSDocument(auid string) http.HandlerFunc {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
 			return
 		}
+		if doc.configured != nil {
+			svc.reportSettingsWithoutEffect(doc.key, claims.MCPTTID, raw, doc.configured)
+		}
 		svc.logEvent("cms_document_updated", map[string]any{"document": doc.key, "by": claims.MCPTTID})
 		writer.Header().Set("ETag", documentETag(raw))
 		if doc.current == nil {
@@ -400,7 +422,7 @@ func (svc *service) deleteCMSDocument(auid string) http.HandlerFunc {
 			return
 		}
 		record := &storedCMSDocument{Base: doc.base, Deleted: true}
-		if doc.generated {
+		if doc.generated || doc.further {
 			record = nil
 		}
 		svc.finishDelete(writer, request, claims, doc, func() error {

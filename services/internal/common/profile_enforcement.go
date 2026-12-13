@@ -198,8 +198,14 @@ func (svc *service) uploadedProfile(user User) ([]byte, bool) {
 // TS 24.484 clauses 6.3.4.3 and 6.3.5.3: effectiveUser is the user as the servers enforce it: with the rights of the
 // MCPTT, MCVideo and MCData user profile documents and of the location document an administrator stored, and without
 // those of a deleted document. The MCData document comes last: it decides the MCData rights, which the MCPTT one
-// carries too.
-func (svc *service) effectiveUser(user User) User {
+// carries too. Of several profiles of a service it is the active one (activeProfile) with no index selected.
+func (svc *service) effectiveUser(user User) User { return svc.effectiveUserWith(user, nil) }
+
+// ------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.3 steps 11 and 12 (TS 24.281, TS 24.282 likewise): effectiveUserWith is effectiveUser with the
+// profile index the client selected, by the AUID of the service's user profiles. A further MCPTT profile decides the
+// MCPTT rights only: the MCData ones are those of the MCData profiles, or as without it.
+func (svc *service) effectiveUserWith(user User, selected map[string]*int) User {
 	configured := user
 	if svc.mcpttProfileDeleted(configured) {
 		user = applyProfile(user, profileXML{})
@@ -212,7 +218,31 @@ func (svc *service) effectiveUser(user User) User {
 			user = applyProfile(user, doc)
 		}
 	}
-	if svc.mcvideoProfileDeleted(configured) {
+	if raw, _ := svc.activeProfile(mcpttProfileAUID, configured, selected[mcpttProfileAUID]); raw != nil {
+		var doc profileXML
+		if err := xml.Unmarshal(raw, &doc); err != nil { // checked when it was stored
+			svc.logEvent("user_profile_unreadable", map[string]any{"user_id": user.MCPTTID, "error": err.Error()})
+			doc = profileXML{}
+		}
+		data := user.MCData
+		user = applyProfile(configured, doc)
+		user.MCData = data
+	}
+	if raw, _ := svc.activeProfile(mcvideoProfileAUID, configured, selected[mcvideoProfileAUID]); raw != nil {
+		var doc mcvideoProfileXML
+		err := xml.Unmarshal(raw, &doc)
+		record := map[string]any{"private_call": map[string]any{"callable": false}}
+		if err == nil {
+			var applied map[string]any
+			if applied, err = applyMCVideoProfile(configured.MCVideo, doc, svc.cfg.Endpoints.KMS); err == nil {
+				record = applied
+			}
+		}
+		if err != nil {
+			svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		}
+		user.MCVideo = record
+	} else if svc.mcvideoProfileDeleted(configured) {
 		user.MCVideo = map[string]any{"private_call": map[string]any{"callable": false}}
 		if location, ok := configured.MCVideo["location"]; ok { // the location document's rights, not the profile's
 			user.MCVideo["location"] = location
@@ -224,7 +254,7 @@ func (svc *service) effectiveUser(user User) User {
 			user.MCVideo = record
 		}
 	}
-	if record, ok := svc.storedMCDataProfile(configured); ok {
+	if record, ok := svc.activeMCDataProfile(configured, selected[mcdataProfileAUID]); ok {
 		var doc mcdataProfileXML
 		if record.Deleted || xml.Unmarshal(record.XML, &doc) != nil { // checked when it was stored
 			user.MCData = &MCDataPolicy{}
@@ -259,10 +289,19 @@ func (svc *service) effectiveUser(user User) User {
 }
 
 // ------------------------------------------------------------------------------
+// Helper: the record of the user's active MCData user profile, when it is not the one of the configuration.
+func (svc *service) activeMCDataProfile(user User, selected *int) (storedCMSDocument, bool) {
+	if raw, _ := svc.activeProfile(mcdataProfileAUID, user, selected); raw != nil {
+		return storedCMSDocument{XML: raw}, true
+	}
+	return svc.storedMCDataProfile(user)
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.484 clause 10.3.2.1 item 11 b: mcdataRegroup is the user's <allow-regroup> for MCData: of the MCData user
 // profile document an administrator stored or deleted, else as configured (one setting for the services).
-func (svc *service) mcdataRegroup(user User) bool {
-	record, ok := svc.storedMCDataProfile(user)
+func (svc *service) mcdataRegroup(user User, selected *int) bool {
+	record, ok := svc.activeMCDataProfile(user, selected)
 	if !ok {
 		return user.Regroup
 	}

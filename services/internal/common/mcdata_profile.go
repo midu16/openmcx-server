@@ -53,6 +53,7 @@ type mcdataProfileXML struct {
 	ProfileIndex int             `xml:"user-profile-index,attr"`
 	Status       bool            `xml:"Status"`
 	ProfileName  string          `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}       `xml:"Pre-selected-indication"`
 	Common       mcdataCommon    `xml:"Common"`
 	OnNetwork    mcdataOnNetwork `xml:"OnNetwork"`
 	Ruleset      *profileRuleset `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -382,8 +383,8 @@ func mcdataProfileDocumentName(index int) string {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 10.3.2.6: mcdataProfileConstraints are the validation constraints the schema does not express:
 // the XUI of the document URI and the document name, the range of the priorities, the length of the ProSe identities, and
-// the maximum of simultaneous service authorizations (authorizationLimitConstraint). The user has one MCData user profile
-// document, so no other one can contain a <Pre-selected-indication>.
+// the maximum of simultaneous service authorizations (authorizationLimitConstraint). The
+// <Pre-selected-indication> concerns all the profiles of the user: preselectedConstraint.
 func mcdataProfileConstraints(raw []byte, xui, name string) error {
 	root, err := parseXMLTree(raw)
 	if err != nil {
@@ -452,7 +453,10 @@ func (svc *service) mcdataProfileDocument(id string) ([]byte, int, int) {
 		return record.XML, user.profileIndex(), http.StatusOK
 	}
 	// With the rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
-	doc := svc.mcdataProfileXML(svc.effectiveUser(user)).completed(svc, user)
+	index := user.profileIndex()
+	choice := map[string]*int{mcpttProfileAUID: &index, mcdataProfileAUID: &index}
+	doc := svc.mcdataProfileXML(svc.effectiveUserWith(user, choice)).completed(svc, user)
+	doc.Preselected = svc.generatedPreselected(mcdataProfileAUID, user)
 	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
@@ -474,6 +478,12 @@ func (svc *service) getMCDataProfile(writer http.ResponseWriter, request *http.R
 		return
 	}
 	raw, index, status := svc.mcdataProfileDocument(id)
+	if user, known := svc.siteUser("mcdata_id", id); known {
+		if further, ok := svc.furtherProfileNamed(mcdataProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, further, mcdataProfileMIME)
+			return
+		}
+	}
 	if status == http.StatusOK && request.PathValue("document") != mcdataProfileDocumentName(index) {
 		status = http.StatusNotFound
 	}

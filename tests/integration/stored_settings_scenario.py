@@ -19,7 +19,10 @@ measures the effect; the document is put back afterwards:
   - ST-08 the <on-network-hang-timer> and the emergency state's cancellation timeout of a group document (TS 24.481
     clause 7.2.8);
   - ST-09 the MCPTT UE configuration in the client (clause 8.2.2.7);
-  - ST-10 the event that names the settings nothing applies.
+  - ST-10 the event that names the settings nothing applies;
+  - ST-11 to ST-13 a second MCPTT, MCVideo and MCData user profile the client selects (TS 24.379 clauses 7.2.3 and 7.3.4
+    step 11, TS 24.281 and TS 24.282 likewise): its rights and limits apply until the first one is selected again;
+  - ST-14 the selected MCPTT user profile deleted: the client takes the one of its activation again.
 
 Specifications: TS 24.484 V19.6.0 (Rel-19), TS 24.481 (Rel-19), TS 24.379 V19.7.0 (Rel-19).
 """
@@ -57,25 +60,6 @@ class Run(Base):
         """Record and print one check."""
         (self.passed if good else self.failed).append(name)
         print('pass' if good else 'FAIL', name, detail, flush=True)
-
-    # ------------------------------------------------------------------------------
-    def until(self, condition, timeout=20):
-        """The seconds until condition holds, or None after timeout."""
-        start = time.monotonic()
-        while time.monotonic() < start + timeout:
-            if condition():
-                return time.monotonic() - start
-            time.sleep(0.1)
-        return None
-
-    # ------------------------------------------------------------------------------
-    def command(self, role, text):
-        """Run one client command; its error text, or ''."""
-        run = subprocess.run(
-            self.cli + ['exec', '-T', role, 'mcx-client', '--config', f'/config/{role}.json', '--command', text],
-            capture_output=True, text=True, timeout=20,
-        )
-        return (run.stderr or run.stdout).strip() or 'failed' if run.returncode else ''
 
     # ------------------------------------------------------------------------------
     def events(self, service, name):
@@ -283,6 +267,80 @@ class Run(Base):
                     and all(settings.get(key) == value for key, value in limits.items()), json.dumps(settings)[:300])
 
     # ------------------------------------------------------------------------------
+    def second_profile(self, service, change):
+        """Store a second user profile of client-a with change(body) applied; its URL."""
+        doc = self.docs[f'{service}.user-profile']
+        first = doc['urls']['client-a']
+        body = self.send([('GET', first)])[0]['body'].replace('user-profile-index="1"', 'user-profile-index="2"', 1)
+        after = change(re.sub(r'<Pre-selected-indication[^>]*>(</Pre-selected-indication>)?', '', body))
+        assert after != body, f'{service}: the change has no place in the profile'
+        url = first.replace('-profile-1.xml', '-profile-2.xml')
+        reply = self.send([('PUT', url, doc['mime'], after)])[0]
+        assert reply['status'] == 201, f'{service}: {reply["status"]} {reply["body"][-300:]}'
+        return url
+
+    # ------------------------------------------------------------------------------
+    def selected(self, service, index):
+        """Select the profile of client-a; whether the server has its index within the wait."""
+        seen = len(self.events(f'{service}-server', 'mcdata_service_settings' if service == 'mcdata' else 'service_settings'))
+        error = self.command('client-a', f'{"" if service == "mcptt" else service + "-"}profile {index}')
+        if service == 'mcdata':
+            error = error or self.command('client-a', 'mcdata-settings-publish')
+        name = 'mcdata_service_settings' if service == 'mcdata' else 'service_settings'
+        told = self.until(lambda: any(f'"profile_index":{index}' in line for line in self.events(f'{service}-server', name)[seen:]))
+        return '' if told is not None and not error else error or f'the {service} server does not have the index'
+
+    # ------------------------------------------------------------------------------
+    def several_profiles(self):
+        """ST-11 to ST-14."""
+        refuse = lambda body: re.sub(r'(<allow-private-call\b[^>]*>)true<', r'\g<1>false<', body)
+        url = self.second_profile('mcptt', refuse)
+        error = self.selected('mcptt', 2)
+        failed = json.dumps(self.status('client-a').get('last_call_failure'))
+        self.command('client-a', f"private {self.me['client-b']} auto")
+        begun = self.until(lambda: self.active('client-a'), 5)
+        self.result('ST-11 no private call with the second MCPTT profile, which does not allow it', not error and begun is None,
+                    error or failed + ' -> ' + json.dumps(self.status('client-a').get('last_call_failure')))
+        self.idle()
+        error = self.selected('mcptt', 1)
+        self.command('client-a', f"private {self.me['client-b']} auto")
+        self.result('ST-11 with the first one selected again it is accepted',
+                    not error and self.until(lambda: self.active('client-a', 'client-b')) is not None, error)
+        self.idle()
+
+        video = self.second_profile('mcvideo', refuse)
+        call = lambda role: self.status(role).get('mcvideo_call_state')
+        ask = f"mcvideo-private {self.ids['client-b']['mcvideo']} auto"
+        error = self.selected('mcvideo', 2)
+        self.command('client-a', ask)
+        self.result('ST-12 no MCVideo private call with the second MCVideo profile',
+                    not error and self.until(lambda: call('client-a') == 'active', 5) is None, error)
+        error = self.selected('mcvideo', 1)
+        self.command('client-a', ask)
+        self.result('ST-12 with the first one selected again it is accepted',
+                    not error and self.until(lambda: call('client-a') == 'active') is not None, error)
+        self.command('client-a', 'mcvideo-hangup')
+        self.until(lambda: call('client-a') in (None, 'idle') and call('client-b') in (None, 'idle'))
+
+        data = self.second_profile('mcdata', lambda body: re.sub(r'(<MaxTime1To1>)[^<]*', r'\g<1>PT8S', body))
+        session = lambda role: self.status(role).get('mcdata_media_session')
+        error = self.selected('mcdata', 2) or self.command('client-a', f"sds-session {self.ids['client-b']['mcdata']}")
+        begun = self.until(lambda: session('client-a') and session('client-b'))
+        took = self.until(lambda: not session('client-a') and not session('client-b'), 40)
+        self.result('ST-13 a one-to-one SDS session ends at the <MaxTime1To1> of the second MCData profile',
+                    not error and begun is not None and took is not None and 5 <= took <= 8 + LATE_S, error or f'after {took and round(took, 1)} s')
+        error = self.selected('mcdata', 1)
+
+        error = error or self.selected('mcptt', 2)
+        gone = self.send([('DELETE', each) for each in (url, video, data)])
+        back = self.until(lambda: (self.status('client-a').get('configuration') or {}).get('profile_index') == 1, 60)
+        self.command('client-a', f"private {self.me['client-b']} auto")
+        self.result('ST-14 the selected profile deleted: the first one is in use again',
+                    not error and back is not None and all(reply['status'] == 200 for reply in gone)
+                    and self.until(lambda: self.active('client-a', 'client-b')) is not None, error or f'after {back and round(back, 1)} s')
+        self.idle()
+
+    # ------------------------------------------------------------------------------
     def without_effect(self):
         """ST-10."""
         right = '<allow-presence-status xmlns="urn:3gpp:mcptt:user-profile:1.0">true</allow-presence-status>'
@@ -308,7 +366,7 @@ def main():
     ready = run.until(lambda: all(run.status(role).get('affiliated') and run.status(role).get('mcvideo_authorized')
                                   and run.status(role).get('mcdata_authorized') for role in ('client-a', 'client-b')), 120)
     assert ready is not None, 'the clients are not ready'
-    for part in (run.ue_configuration, run.service_configuration, run.profiles, run.group_document, run.without_effect):
+    for part in (run.ue_configuration, run.service_configuration, run.profiles, run.group_document, run.several_profiles, run.without_effect):
         try:
             part()
         except Exception as error:  # the other parts still run

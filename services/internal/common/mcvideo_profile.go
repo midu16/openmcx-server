@@ -55,6 +55,7 @@ type mcvideoProfileXML struct {
 	ProfileIndex int                      `xml:"user-profile-index,attr"`
 	Status       bool                     `xml:"Status"`
 	ProfileName  string                   `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}                `xml:"Pre-selected-indication"`
 	Common       mcvideoCommon            `xml:"Common"`
 	OnNetwork    *mcvideoOnNetwork        `xml:"OnNetwork,omitempty"`
 	Ruleset      *profileRuleset          `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -604,7 +605,9 @@ func (svc *service) mcvideoProfileDocument(id string) ([]byte, int, int) {
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
 	}
-	raw, err := xml.Marshal(doc.completed(user))
+	doc = doc.completed(user)
+	doc.Preselected = svc.generatedPreselected(mcvideoProfileAUID, user)
+	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
 	}
@@ -625,6 +628,12 @@ func (svc *service) getMCVideoProfile(writer http.ResponseWriter, request *http.
 		return
 	}
 	raw, index, status := svc.mcvideoProfileDocument(id)
+	if user, known := svc.siteUser("mcvideo_id", id); known {
+		if further, ok := svc.furtherProfileNamed(mcvideoProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, further, mcvideoProfileMIME)
+			return
+		}
+	}
 	if status == http.StatusOK && request.PathValue("document") != mcvideoProfileDocumentName(index) {
 		status = http.StatusNotFound
 	}

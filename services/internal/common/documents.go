@@ -380,6 +380,10 @@ func (svc *service) getUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	if user, known := svc.siteUser("mcptt_id", id); known && !profileDocumentAddressed(request.PathValue("document"), user) {
+		if raw, ok := svc.furtherProfileNamed(mcpttProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, raw, userProfileMIME)
+			return
+		}
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
@@ -412,7 +416,9 @@ func (svc *service) userProfileDocument(id string) ([]byte, int) {
 	if stored, updated := svc.uploadedProfile(user); updated {
 		return stored, http.StatusOK
 	}
-	raw, err := xml.Marshal(svc.servedProfileXML(user).completed(user))
+	doc := svc.servedProfileXML(user).completed(user)
+	doc.Preselected = svc.generatedPreselected(mcpttProfileAUID, user)
+	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, http.StatusInternalServerError
 	}
@@ -445,8 +451,8 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 	}
 	user, known := svc.siteUser("mcptt_id", id)
 	if known && !profileDocumentAddressed(request.PathValue("document"), user) {
-		// One MCPTT user profile document per user, at its index (TS 24.484 clause 8.3.2.8).
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
+		request.SetPathValue("xui", id)
+		svc.putCMSDocument(mcpttProfileAUID)(writer, request) // a further profile of the user
 		return
 	}
 	current, status := svc.userProfileDocument(id)
@@ -474,6 +480,9 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 	err = schemaError(userProfileSchema.validate(raw))
 	if err == nil {
 		err = profileConstraints(raw, id, profileDocumentName(user.profileIndex()))
+	}
+	if err == nil {
+		err = svc.preselectedConstraint(mcpttProfileAUID, user, profileDocumentName(user.profileIndex()), raw)
 	}
 	if err != nil {
 		svc.logEvent("user_profile_refused", map[string]any{"user_id": id, "by": claims.MCPTTID, "error": err.Error()})
@@ -694,12 +703,21 @@ func (svc *service) getInternalUser(writer http.ResponseWriter, request *http.Re
 		return
 	}
 	// The rights of the documents an administrator stored or deleted (TS 24.484 clauses 6.3.4.3 and 6.3.5.3).
-	regroup := svc.mcdataRegroup(user)
-	user = svc.effectiveUser(user)
+	// The profile the client selected is the active one of the service whose server asks.
+	auid, selected := mcpttProfileAUID, selectedProfileIndex(request)
+	if request.URL.Query().Get("mcdata_id") != "" {
+		auid = mcdataProfileAUID
+	}
+	if request.URL.Query().Get("mcvideo_id") != "" {
+		auid = mcvideoProfileAUID
+	}
+	_, active := svc.activeProfile(auid, user, selected)
+	regroup := svc.mcdataRegroup(user, selected)
+	user = svc.effectiveUserWith(user, map[string]*int{auid: selected})
 	if request.URL.Query().Get("mcdata_id") != "" {
 		user.Regroup = regroup // one record, two services
 	}
-	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: user.profileIndex(), MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
+	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: active, MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
 		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
 		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers, RecommendAffiliation: user.RecommendAffiliation,
 		Regroup: user.Regroup, LocationWhenTalking: user.LocationWhenTalking, TriggerRemoteFloorRequest: user.TriggerRemoteFloorRequest, RemoteGroupSelection: user.RemoteGroupSelection, MCDataID: user.MCDataID, MCData: user.MCData, MCVideoID: user.MCVideoID, MCVideo: user.MCVideo, Location: user.Location, Organization: svc.cfg.organization()})

@@ -16,9 +16,10 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// TS 24.484: the user profile of an MCPTT (or MCVideo) ID from the configuration management server.
+// TS 24.484: the active user profile of an MCPTT (or MCVideo) ID from the configuration management server.
 Json McServer::user_profile(const std::string &id) {
-  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id));
+  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id) +
+                                     active_profile_query(served_by_id(users_, id, false), std::time(nullptr)));
   if (profile.value(svc_.id_claim, "") != id) throw std::runtime_error("user profile unavailable");
   return service_user_profile(std::move(profile), id);
 }

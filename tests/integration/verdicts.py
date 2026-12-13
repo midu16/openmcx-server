@@ -16,8 +16,8 @@ class Verdicts:
     """The test cases of one run, written below a directory."""
 
     # ------------------------------------------------------------------------------
-    def __init__(self, directory, run_id, dut):
-        self.directory, self.run_id, self.dut, self.cases = directory, run_id, dut, {}
+    def __init__(self, directory, run_id, dut, origin='Server'):
+        self.directory, self.run_id, self.dut, self.origin, self.cases = directory, run_id, dut, origin, {}
 
     # ------------------------------------------------------------------------------
     def check(self, case, step, name, ref, result, expected='', actual='', note=''):
@@ -40,7 +40,7 @@ class Verdicts:
             for result in results:
                 total[result] = total.get(result, 0) + 1
             verdict = 'Fail' if 'fail' in results else 'Pass' if 'pass' in results else 'Inconclusive'
-            out = dict(clause=case, title=titles.get(case, case), run_id=self.run_id, dut=self.dut, origin='Server')
+            out = dict(clause=case, title=titles.get(case, case), run_id=self.run_id, dut=self.dut, origin=self.origin)
             out |= dict(verdict=verdict, strict_verdict=verdict, tbi_reason='', applicable=True)
             out['steps'] = [
                 dict(step=str(number), title=title, ref='', checks=checks)

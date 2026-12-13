@@ -16,6 +16,7 @@ Specifications: TS 24.484 V19.6.0 (Rel-19), RFC 4825, TS 24.482 V19 annex A.2.
 import argparse
 import json
 import re
+import subprocess
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -37,6 +38,8 @@ TITLES = {
     'CMS.7': 'Validation constraints of the UE configurations (7.2.2.6, x.2.2.6)',
     'CMS.8': 'Subscription to configuration documents (6.3.13)',
 }
+# The Linux client's own requests are a run of their own, cmc-... beside cms-...: the client is tested there.
+CLIENT_TITLES = {'CMC.1': 'The client fetches elements and attributes of configuration documents (6.3.8.2.2, 6.3.11.2.2)'}
 # TS 24.484 x.2.1: what a document contains: item, parent (elements by local name from the root), child or @attribute.
 TIMERS = 'T1-end-of-rtp-media T3-stop-talking-grace T7-floor-idle T8-floor-revoke T11-end-of-RTP-dual '
 TIMERS += 'T12-stop-talking-dual T15-conversation T16-map-group-to-bearer T17-unmap-group-to-bearer T20-floor-granted '
@@ -207,6 +210,9 @@ class Run:
         self.domain = self.site['domain']
         self.cms = self.cfg['client-a']['endpoints']['cms']
         self.out = Verdicts(args.verdicts, args.verdicts.name, args.dut)
+        client = re.sub(r'^(cm|gm)s-', r'\1c-', args.verdicts.name)
+        client = client if client != args.verdicts.name else client + '-client'
+        self.client_out = Verdicts(args.verdicts.with_name(client), client, 'OpenMCX Linux client', 'Client')
         record = self.out.check
         self.out.check = lambda case, step, name, ref, *rest, **more: record(case, step, name, with_role(ref), *rest, **more)
         self.ids = {
@@ -229,6 +235,25 @@ class Run:
             return json.loads((self.artifacts / role / 'status.json').read_text())
         except (FileNotFoundError, json.JSONDecodeError):
             return {}
+
+    # ------------------------------------------------------------------------------
+    def until(self, condition, timeout=20):
+        """The seconds until condition holds, or None after timeout."""
+        start = time.monotonic()
+        while time.monotonic() < start + timeout:
+            if condition():
+                return time.monotonic() - start
+            time.sleep(0.1)
+        return None
+
+    # ------------------------------------------------------------------------------
+    def command(self, role, text):
+        """Run one client command; its error text, or ''."""
+        run = subprocess.run(
+            self.cli + ['exec', '-T', role, 'mcx-client', '--config', f'/config/{role}.json', '--command', text],
+            capture_output=True, text=True, timeout=20,
+        )
+        return (run.stderr or run.stdout).strip() or 'failed' if run.returncode else ''
 
     # ------------------------------------------------------------------------------
     def documents(self):
@@ -479,6 +504,30 @@ class Run:
             self.out.check('CMS.4', key, f'{key}: the user changes no other element', f'{TS}{clause}.3.2.11 p1', other['status'] == 403, 403, show(other))
 
     # ------------------------------------------------------------------------------
+    def client_nodes(self):
+        """CMC.1: the Linux client (client-a) fetches an element and an attribute of its configuration documents."""
+        for word, key in (('profile', 'mcptt.user-profile'), ('mcvideo-profile', 'mcvideo.user-profile'), ('mcdata-profile', 'mcdata.user-profile'),
+                          ('ue-config', 'mcptt.ue-config'), ('service-config', 'mcptt.service-config')):
+            body = self.send([('GET', self.docs[key]['urls']['client-a'])])[0]['body']
+            root = tree_of(body)
+            element = next(node.tag for node in root if len(node) or node.text)
+            holder, attributes = root.tag, [name for name in root.attrib if ':' not in name and '}' not in name]
+            if not attributes:
+                holder, attributes = f'{root.tag}/{element}', list(root.find(element).attrib)
+            value = (root if holder == root.tag else root.find(element)).attrib[attributes[0]]
+            for kind, selector, clause, want in (('element', f'{root.tag}/{element}', '6.3.8.2.2', f'<{element}'),
+                                                 ('attribute', f'{holder}/@{attributes[0]}', '6.3.11.2.2', value)):
+                error = self.command('client-a', f'config-fetch {word} {selector}')
+                got = lambda: (self.status('client-a').get('configuration_nodes') or {}).get(f'{word} {selector}') or {}
+                self.until(lambda: got().get('status'), 10)
+                found, last = got(), self.status('client-a').get('xcap_last') or {}
+                good = not error and found.get('status') == 200 and found.get('kind') == kind and want in found.get('value', '')
+                url = last.get('url', '')
+                good = good and last.get('method') == 'GET' and url.startswith(self.docs[key]['urls']['client-a'].split('/users/')[0].split('/global/')[0]) and '/~~/' in url
+                self.client_out.check('CMC.1', word, f'the client fetches the {kind} {selector} of its {key}', f'{TS}{clause} p1', good,
+                               f'a GET of the node, {want[:40]}', f'{last.get("method")} {url}: {found or error}'[:400])
+
+    # ------------------------------------------------------------------------------
     def refused(self, case, key, name, ref, body, url=None, error='constraint-failure', role='client-a', note=''):
         """A PUT the CMS has to refuse with 409 and the error element; an accepted one is undone."""
         doc = self.docs[key]
@@ -533,8 +582,31 @@ class Run:
             if body:
                 wrong = doc['urls']['client-b'].replace('-user-profile-1.xml', '-profile.xml')
                 self.refused('CMS.5', key, 'a document name outside the naming convention', f'{ref} p3', body, url=wrong, role='client-b')
-            second = body and self.send([('PUT', doc['urls']['client-b'].replace('-profile-1.xml', '-profile-2.xml'), doc['mime'], body)])[0]
-            self.out.check('CMS.5', key, f'{key}: one <Pre-selected-indication> among the profiles of a user', f'{TS}{ref} {items["pre"]}', 'unchecked', '', second and show(second), 'the CMS keeps one profile document per user')
+            if body:
+                self.preselected(key, doc, body, f'{TS}{ref} {items["pre"]}')
+
+    # ------------------------------------------------------------------------------
+    def preselected(self, key, doc, body, ref):
+        """CMS.5: only one profile document of a user has the <Pre-selected-indication> element."""
+        mark = '<Pre-selected-indication/>'
+        first = doc['urls']['client-b']
+        urls = {index: first.replace('-profile-1.xml', f'-profile-{index}.xml') for index in (1, 2, 3)}
+
+        def marked(index, mine):
+            text = mine.replace('user-profile-index="1"', f'user-profile-index="{index}"', 1)
+            return re.sub(r'(<Status>[^<]*</Status>)', lambda m: m.group(1) + mark, text, count=1)
+        one, two, again, clash, served = self.send([
+            ('PUT', urls[2], doc['mime'], marked(2, body)), ('PUT', urls[3], doc['mime'], marked(3, body)), ('PUT', urls[2], doc['mime'], marked(2, body)),
+            ('PUT', urls[1], doc['mime'], marked(1, body)), ('GET', urls[1])])
+        phrase = 'Pre-selected User Profile Indication already exists in:'
+        self.out.check('CMS.5', key, f'{key}: a second profile with the <Pre-selected-indication>', ref, one['status'] == 201, '201', show(one))
+        for label, reply in (('a third profile with it too', two), ('the first profile with it too', clash)):
+            self.out.check('CMS.5', key, f'{key}: {label}', ref, reply['status'] == 409 and 'constraint-failure' in reply['body'] and phrase in reply['body'],
+                           f'409 <constraint-failure> "{phrase} ..."', show(reply))
+        self.out.check('CMS.5', key, f'{key}: the profile that has it is replaced', ref, again['status'] == 200, '200', show(again))
+        self.out.check('CMS.5', key, f'{key}: the first profile is without it', ref, served['status'] == 200 and 'Pre-selected-indication' not in served['body'], 'no element', show(served))
+        gone = self.send([('DELETE', urls[2])])[0]
+        self.out.check('CMS.5', key, f'{key}: the second profile is deleted', TS + '6.3.5.3 p1', gone['status'] == 200, '200', show(gone))
 
     # ------------------------------------------------------------------------------
     def service_configs(self):
@@ -723,14 +795,14 @@ def main():
     args.verdicts = args.verdicts or args.artifacts / 'cms-verdicts'
     run = Run(args)
     broken = None
-    for part in (run.retrieval, run.operations, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.subscriptions):
+    for part in (run.retrieval, run.operations, run.client_nodes, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.subscriptions):
         try:
             part()
         except Exception as error:  # the other parts still run
             broken = f'{part.__name__}: {type(error).__name__}: {error}'
             print('BROKEN', broken[:1500], flush=True)
-    total = run.out.write(TITLES)
-    print(json.dumps(dict(scenario='cms-conformance', broken=broken, checks=total)))
+    total, client = run.out.write(TITLES), run.client_out.write(CLIENT_TITLES)
+    print(json.dumps(dict(scenario='cms-conformance', broken=broken, checks=total, client_checks=client)))
     return 1 if broken else 0
 
 

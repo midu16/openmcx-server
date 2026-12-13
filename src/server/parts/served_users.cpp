@@ -110,6 +110,13 @@ std::string cached_answer_mode(const ServedUser &user, std::int64_t now) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.3 steps 11 and 12: the index holds while the settings last.
+std::string active_profile_query(const ServedUser *user, std::int64_t now) {
+  if (!user || !user->settings || user->settings->expires <= now || !user->settings->profile_index) return {};
+  return "&profile_index=" + std::to_string(*user->settings->profile_index);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 10.1.1.3.2 (clause 17.3.2.1.2 for an ad hoc group call): the terminating participating function
 // performs automatic (step 7) or manual (step 8) commencement when the INVITE "does not contain an Answer-Mode header
 // field and the Answer-Mode Indication received in the application/poc-settings+xml MIME body received from the

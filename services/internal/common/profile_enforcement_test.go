@@ -163,7 +163,7 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 	if updated == rr.Body.String() {
 		test.Fatalf("the rights to withdraw are not in the profile: %s", updated)
 	}
-	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusNotFound {
+	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusConflict {
 		test.Fatalf("another document name: %d", rr.Code)
 	}
 	if rr = send(handler, http.MethodPut, bobPath, strings.Replace(updated, `user-profile-index="1"`, `user-profile-index="2"`, 1)); rr.Code != http.StatusConflict ||

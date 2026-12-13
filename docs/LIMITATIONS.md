@@ -699,10 +699,17 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **Documents.** The GMS and CMS validate every group and profile document they accept against the full 3GPP and OMA
   schemas, but enforce a documented subset: the `<ruleset>` actions and lists of the user profiles and the group
   elements the services act on.
-- **One user profile document per user and service.** The CMS keeps one MCPTT, one MCVideo and one MCData user profile
-  document for a user; a PUT at another profile index is answered 404. The index a client selects
-  (`<selected-user-profile-index>`) is stored and does not change the rights the servers apply, so there is nothing to
-  mark with `<Pre-selected-indication>` (TS 24.484 §8.3.2.6, §9.3.2.6; TS 24.379 §7.3.3 steps 11 and 12).
+- **Several user profiles per user.** Besides the configured profile of each MC service, an administrator can store
+  further ones at other profile indexes (TS 24.484 §8.3, §9.3, §10.3); the servers apply the one whose index the client
+  publishes (`<selected-user-profile-index>`), else the one with the `<Pre-selected-indication>`, else the configured
+  one. An index without a document counts as none selected.
+  - MCX Admin shows the configured profile only. A change of the user's configuration does not change the further ones.
+  - A switch applies to what the user does from then on: a call that goes on and the affiliations stay as they are.
+  - A client cannot ask the CMS which profiles there are; it has to know the index. The Linux client starts with the
+    index of its activation, not with the pre-selected profile.
+  - The user cannot change which profile is the pre-selected one (TS 23.280 §10.1.4.6); an administrator can.
+  - A further MCPTT profile decides the MCPTT rights only, not the MCData ones it carries. The profile the user database
+    gives over MCPTT-2 is the configured one.
 - **Values the CMS fills in.** A user profile has every mandatory element of TS 24.484 §8.3.2.1, §9.3.2.1 and
   §10.3.2.1. Where the configuration has no value: `<MaxAffiliationsN2>` and `<MaxSimultaneousCallsN6>` 4294967295 are no limit, a private recipient
   "UsePreConfigured" with an empty `<uri-entry>` is no recipient, and the `<alias-entry>` is the user name. With MCX

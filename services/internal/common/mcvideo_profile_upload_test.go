@@ -50,7 +50,7 @@ func TestMCVideoProfileUpload(test *testing.T) {
 		want                          int
 	}{
 		{"a user without the right", path, alice, updated, mcvideoProfileMIME, http.StatusForbidden},
-		{"another document name", mcvideoProfilePath("sip:alice.mcvideo@mcx.test", 2), bob, updated, mcvideoProfileMIME, http.StatusNotFound},
+		{"another document name", mcvideoProfilePath("sip:alice.mcvideo@mcx.test", 2), bob, updated, mcvideoProfileMIME, http.StatusConflict},
 		{"another media type", path, bob, updated, userProfileMIME, http.StatusUnsupportedMediaType},
 		{"another user's XUI", path, bob, strings.Replace(updated, `XUI-URI="sip:alice.mcvideo@mcx.test"`,
 			`XUI-URI="sip:bob.mcvideo@mcx.test"`, 1), mcvideoProfileMIME, http.StatusConflict},

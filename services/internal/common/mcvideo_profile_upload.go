@@ -75,11 +75,16 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 		return
 	}
 	id := request.PathValue("mcvideoID")
+	if user, known := svc.siteUser("mcvideo_id", id); known && request.PathValue("document") != mcvideoProfileDocumentName(user.profileIndex()) {
+		request.SetPathValue("xui", id)
+		svc.putCMSDocument(mcvideoProfileAUID)(writer, request) // a further profile of the user
+		return
+	}
 	current, index, status := svc.mcvideoProfileDocument(id)
 	user, known := svc.siteUser("mcvideo_id", id)
 	created := known && status == http.StatusNotFound && svc.mcvideoProfileDeleted(user) // cms_documents.go
 	if (status == http.StatusOK || created) && request.PathValue("document") != mcvideoProfileDocumentName(index) {
-		status, created = http.StatusNotFound, false // one MCVideo user profile document per user, at its index
+		status, created = http.StatusNotFound, false
 	}
 	if status != http.StatusOK && !created {
 		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
@@ -103,6 +108,9 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 	err = schemaError(mcvideoProfileSchema.validate(raw))
 	if err == nil {
 		err = mcvideoProfileConstraints(raw, id, mcvideoProfileDocumentName(index))
+	}
+	if err == nil {
+		err = svc.preselectedConstraint(mcvideoProfileAUID, user, mcvideoProfileDocumentName(index), raw)
 	}
 	if err != nil {
 		svc.logEvent("mcvideo_user_profile_refused", map[string]any{"user_id": id, "by": claims.MCPTTID, "error": err.Error()})
