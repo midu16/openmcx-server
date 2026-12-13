@@ -467,13 +467,25 @@ def main():
         move('client-b', 48.1, 2.1)
         wait('SL-03 bob moves: the new position is notified', lambda: near(seal_at(ids['client-b']), 48.1, 2.1), 20)
         # SL-04 TS 24.545 clause 6.2.8: on demand.
+        # A periodic notification right after the answer replaces it in the status before it is seen: ask again.
+        asked = [time.monotonic()]
         server_command(f"seal-locate {ids['client-b']}")
+
+        def located():
+            """The position came as the answer to a request, which is repeated after 3 s."""
+            if seal_at(ids['client-b']).get('via') == 'request':
+                return True
+            if time.monotonic() - asked[0] > 3:
+                asked[0] = time.monotonic()
+                server_command(f"seal-locate {ids['client-b']}")
+            return False
+
         wait(
             'SL-04 the MCPTT server asks for bob\'s location on demand and gets it',
             lambda: (
                 (seal('mcptt-server').get('last_request') or {}).get('status') == 200
                 and (seal('mcptt-server').get('last_request') or {}).get('reports') == 1
-                and seal_at(ids['client-b']).get('via') == 'request'
+                and located()
             ),
         )
         # SL-05 TS 24.545 clause 6.2.20: while offline, bob's client stores its positions; back online

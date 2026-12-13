@@ -271,10 +271,49 @@ void UeConfigurationDocument() {
     assert(refused);
   }
 }
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.3, 9.2.2.7, 10.2.2.3 and 10.2.2.7: the limits, group priorities and IP version of the MCVideo
+// and MCData UE configuration documents.
+void ServiceUeConfigurationDocuments() {
+  const auto priority = [](const std::string &name, const std::string &value) {
+    return "<" + name + "-Group-Priority><" + name + "-Group-ID>sip:a@mcx.test</" + name +
+           "-Group-ID><group-priority-hierarchy>" + value + "</group-priority-hierarchy></" + name + "-Group-Priority>";
+  };
+  const auto video = [&](const std::string &limit) {
+    return "<mcvideo-UE-configuration xmlns=\"urn:3gpp:mcvideo:mcvideoUEConfig:1.0\" domain=\"mcx.test\"><common>"
+           "<MCVIDEO-Private-Call><Max-Simul-Call-Nc10>2</Max-Simul-Call-Nc10></MCVIDEO-Private-Call>"
+           "<MCVIDEO-Group-Call><Max-Simul-Call-Nc4>3</Max-Simul-Call-Nc4><Max-Simul-Trans-Nc5>" +
+           limit + "</Max-Simul-Trans-Nc5><Prioritized-MCVIDEO-Group>" + priority("MCVIDEO", "7") +
+           "</Prioritized-MCVIDEO-Group></MCVIDEO-Group-Call></common><on-network><IPv6Preferred>true</IPv6Preferred>"
+           "<Relay-Service>false</Relay-Service></on-network><anyExt/></mcvideo-UE-configuration>";
+  };
+  const auto read = mcx::parse_service_ue_configuration(video("5"));
+  assert(read.service == "mcvideo" && read.limits.at("Max-Simul-Call-Nc10") == 2 && read.ipv6_preferred);
+  assert(read.limits.at("Max-Simul-Call-Nc4") == 3 && read.limits.at("Max-Simul-Trans-Nc5") == 5);
+  assert(read.priorities.at("Prioritized-MCVIDEO-Group").at("sip:a@mcx.test") == 7);
+  const auto data = mcx::parse_service_ue_configuration(
+      "<mcdata-UE-configuration xmlns=\"urn:3gpp:mcdata:mcdataUEConfig:1.0\" domain=\"mcx.test\"><common>"
+      "<short-data-service><Max-Simul-SDS-Txns-Nc4>4</Max-Simul-SDS-Txns-Nc4><SDS-Presentation-Priority>" +
+      priority("MCData", "255") + "</SDS-Presentation-Priority></short-data-service></common><on-network>"
+      "<IPv6Preferred>false</IPv6Preferred></on-network></mcdata-UE-configuration>");
+  assert(data.service == "mcdata" && data.limits.at("Max-Simul-SDS-Txns-Nc4") == 4 && !data.ipv6_preferred);
+  assert(data.priorities.at("SDS-Presentation-Priority").at("sip:a@mcx.test") == 255);
+  for (const auto &bad : {video("0"), video("x"), std::string("<mcptt-UE-configuration/>")}) {
+    bool refused = false;
+    try {
+      (void)mcx::parse_service_ue_configuration(bad);
+    } catch (const std::exception &) {
+      refused = true;
+    }
+    assert(refused);
+  }
+}
 } // namespace
 
 //------------------------------------------------------------------------------
 int main() {
+  ServiceUeConfigurationDocuments();
   McpttDocumentValues();
   VideoAndDataDocumentValues();
   CallSettings();

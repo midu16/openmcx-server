@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -382,14 +383,13 @@ func TestCMSProfileUpdateByAdministrator(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
-// The internal group and user lookups of the GMS and CMS need the server client credentials and carry no secrets.
+// The internal user lookup of the CMS needs the server client credentials and carry no secrets.
 func TestInternalLookupsRequireServerCredentialsAndRedactSecrets(test *testing.T) {
 	cfg, key := testConfig(), testKey(test)
 	for _, tc := range []struct {
 		role   Role
 		target string
 	}{
-		{RoleGMS, "/internal/group?id=" + url.QueryEscape("sip:team@mcx.test")},
 		{RoleCMS, "/internal/user?mcptt_id=" + url.QueryEscape("sip:alice@mcx.test")},
 	} {
 		test.Run(string(tc.role), func(test *testing.T) {
@@ -665,12 +665,8 @@ func TestGMSServesBroadcastHierarchyGroups(test *testing.T) {
 		Group{ID: "sip:all@mcx.test", Type: "group-broadcast", Members: []string{"sip:alice@mcx.test"}, SubordinateGroups: []string{"sip:team@mcx.test"}},
 		Group{ID: "sip:ops@mcx.test", Type: "user-broadcast", Members: []string{"sip:alice@mcx.test", "sip:bob@mcx.test"}})
 	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
-	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape("sip:all@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	handler.ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"type":"group-broadcast"`) ||
-		!strings.Contains(rr.Body.String(), `"subordinate_groups":["sip:team@mcx.test"]`) {
+	served, rr := groupAsServer(handler, cfg, "sip:all@mcx.test")
+	if rr.Code != http.StatusOK || served.Type != "group-broadcast" || !slices.Equal(served.SubordinateGroups, []string{"sip:team@mcx.test"}) {
 		test.Fatalf("group-broadcast group not served: %d %s", rr.Code, rr.Body.String())
 	}
 	for name, mutate := range map[string]func(*Config){
@@ -808,12 +804,8 @@ func TestGMSServesChatGroupTypeAndRejectsUnknownTypes(test *testing.T) {
 	cfg.Groups = append(cfg.Groups, Group{ID: "sip:chat@mcx.test", Type: "chat", Members: []string{"sip:alice@mcx.test", "sip:bob@mcx.test"}})
 	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
 	for id, want := range map[string]string{"sip:chat@mcx.test": "chat", "sip:team@mcx.test": ""} {
-		rr := httptest.NewRecorder()
-		req := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape(id), nil)
-		req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-		handler.ServeHTTP(rr, req)
-		var served Group
-		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil || served.Type != want {
+		served, rr := groupAsServer(handler, cfg, id)
+		if rr.Code != http.StatusOK || served.Type != want {
 			test.Fatalf("group %q: status=%d body=%s", id, rr.Code, rr.Body.String())
 		}
 	}
@@ -1004,14 +996,8 @@ func TestGMSServesMCVideoMembers(test *testing.T) {
 		test.Fatal(err)
 	}
 	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
-	rr := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape(cfg.Groups[0].ID), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	handler.ServeHTTP(rr, req)
-	var served struct {
-		MCVideo *GroupMCVideo `json:"mcvideo"`
-	}
-	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil || served.MCVideo == nil ||
+	served, rr := groupAsServer(handler, cfg, cfg.Groups[0].ID)
+	if rr.Code != http.StatusOK || served.MCVideo == nil ||
 		len(served.MCVideo.Members) != 1 || served.MCVideo.Members[0] != "sip:alice.mcvideo@mcx.test" ||
 		served.MCVideo.PriorityPolicy["emergency_users"] == nil {
 		test.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())

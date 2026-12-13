@@ -20,8 +20,8 @@ import (
 var cmsAUIDs = map[string]bool{
 	"org.3gpp.mcptt.ue-init-config": true, locationConfigAUID: true, "xcap-caps": true,
 	mcpttUEConfigAUID: true, "org.3gpp.mcptt.user-profile": true, "org.3gpp.mcptt.service-config": true,
-	"org.3gpp.mcvideo.ue-config": true, "org.3gpp.mcvideo.user-profile": true, "org.3gpp.mcvideo.service-config": true,
-	"org.3gpp.mcdata.ue-config": true, "org.3gpp.mcdata.user-profile": true, "org.3gpp.mcdata.service-config": true,
+	mcvideoUEConfigAUID: true, "org.3gpp.mcvideo.user-profile": true, "org.3gpp.mcvideo.service-config": true,
+	mcdataUEConfigAUID: true, "org.3gpp.mcdata.user-profile": true, "org.3gpp.mcdata.service-config": true,
 }
 
 // ------------------------------------------------------------------------------

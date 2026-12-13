@@ -275,7 +275,7 @@ func writeXCAPError(writer http.ResponseWriter, err error) {
 // TS 24.481 clause 6.3.3.3, clause 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3: fetch the document, an element, an
 // attribute or the namespace bindings (RFC 4825 section 8.3).
 func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, target xcapTarget) {
-	claims, ok := svc.authenticateBearer(writer, request)
+	claims, server, ok := svc.groupReader(writer, request)
 	if !ok {
 		return
 	}
@@ -283,7 +283,7 @@ func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, t
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	full := svc.mayManage(claims.MCPTTID, target.doc)
+	full := server || svc.mayManage(claims.MCPTTID, target.doc)
 	var raw []byte
 	if full {
 		raw = target.doc.XML

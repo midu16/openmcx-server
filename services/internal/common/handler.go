@@ -204,7 +204,7 @@ func (svc *service) routes(mux *http.ServeMux) error {
 		if err := svc.loadServiceConfigDocuments(); err != nil {
 			return err
 		}
-		if err := svc.checkMCPTTUEConfigDocuments(); err != nil {
+		if err := svc.checkUEConfigDocuments(); err != nil {
 			return err
 		}
 		svc.routesCMS(mux)

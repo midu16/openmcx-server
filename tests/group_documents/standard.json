@@ -1,0 +1,78 @@
+{
+  "id": "sip:other@mcx.test",
+  "type": "chat",
+  "multi_talker": {
+    "allowed": [
+      "sip:bob@mcx.test"
+    ]
+  },
+  "user_priorities": {
+    "sip:alice@mcx.test": 3
+  },
+  "members": [
+    "sip:alice@mcx.test",
+    "sip:bob@mcx.test"
+  ],
+  "forbidden_deaffiliation_fas": [
+    "sip:fa@mcx.test"
+  ],
+  "protect_media": true,
+  "protect_floor": false,
+  "call_policy": {
+    "acknowledgement_action": "abandon",
+    "acknowledgement_timeout_ms": 5000,
+    "inactivity_timeout_ms": 250,
+    "max_participants": 20,
+    "maximum_duration_ms": 93784500,
+    "minimum_participants": 2,
+    "required_members": [
+      "sip:alice@mcx.test"
+    ]
+  },
+  "allow_emergency_alert": true,
+  "priority_policy": {
+    "emergency_timeout_ms": 600000,
+    "imminent_users": [
+      "sip:alice@mcx.test",
+      "sip:bob@mcx.test"
+    ],
+    "receive_only_users": [
+      "sip:bob@mcx.test"
+    ]
+  },
+  "mcdata": {
+    "members": [
+      "sip:alice.mcdata@mcx.test"
+    ],
+    "sds_supported": false,
+    "allow_sds": true,
+    "transmit_all": true,
+    "allow_fd": true,
+    "fd_supported": true,
+    "max_auto_recv_bytes": 500,
+    "enhanced_status_values": [
+      {
+        "id": "7",
+        "value": "on scene"
+      }
+    ]
+  },
+  "mcvideo": {
+    "members": [
+      "sip:alice.mcvideo@mcx.test"
+    ],
+    "call_policy": {
+      "inactivity_timeout_ms": 250
+    },
+    "priority_policy": {
+      "emergency_timeout_ms": 600000
+    },
+    "user_priorities": {
+      "sip:alice.mcvideo@mcx.test": 3
+    },
+    "user_reception_priorities": {
+      "sip:alice.mcvideo@mcx.test": 4
+    },
+    "allow_imminent_peril": true
+  }
+}

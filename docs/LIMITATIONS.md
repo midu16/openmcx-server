@@ -721,9 +721,9 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
     user's configuration changes. What others send to the user still arrives, except private calls. **The Linux client
     reads the profile of each service it is configured for when it signs in, and does not sign in to any of them while
     one is missing.**
-  - An MCPTT UE configuration goes back to the one generated from the master document (§8.2.1A), and a service
+  - A UE configuration goes back to the one generated from the master document (§8.2.1A, §9.2.1A, §10.2.1A), and a service
     configuration to the one of the configuration, as a service without one serves nobody. One that was not stored is
-    not deletable (409). The master document itself (`DEFAULT-MCPTT-UE.xml`) changes only in the configuration.
+    not deletable (409). The master document itself (`DEFAULT-MCPTT-UE.xml` and its MCVideo and MCData counterparts) changes only in the configuration.
   - A stored document is the user's rights of that service, or location rights, at the servers. They have one location
     right for all users and groups, so a location document gives the right to request locations only with all three
     request actions, and an action under a condition gives nothing, except that
@@ -732,6 +732,14 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
     configured.
   - In a stored MCVideo profile `<MCVideoGroupInfo>` does not change the groups: the group documents decide the
     members. `<allow-private-call-participation>` counts only when it is "false".
+- **UE configuration documents.** The CMS has one for each MC service and UE of a user (TS 24.484 §8.2, §9.2, §10.2). The
+  master documents are `ue_config`, `mcvideo_ue_config` and `mcdata_ue_config` of the site configuration.
+  - A user without a group of the service has no document of it (404): the schemas require a prioritized group.
+  - The four presentation priority lists of a generated MCData document are the same; a stored document can differ.
+  - The documents are in the namespaces of the schemas (`urn:3gpp:mcvideo:mcvideoUEConfig:1.0`,
+    `urn:3gpp:mcdata:mcdataUEConfig:1.0`), not the different ones of §9.2.2.4 and §10.2.2.4, and have the schemas'
+    element names, such as `<MCVIDEO-Group-Call>`.
+  - No server enforces the limits: they are the UE's. The Linux client shows the MCData ones and does not apply them.
 - **Settings that are stored and change nothing.** They are accepted, as other vendors' documents have them and some
   schemas require them, and the CMS or the GMS names those that a change adds in the event `settings_without_effect`:
   - Features that are not there: `<allow-presence-status>`, `<allow-request-presence>`,
@@ -759,6 +767,13 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
   document, which then has no comments and other namespace prefixes. A new element whose place the request
   leaves open goes where the schema allows it.
+- **Group documents at the servers** (TS 24.481 §5.2A, §6.3.3.2.3). The MCPTT, MCVideo, MCData and content servers read a
+  group document over XCAP and name themselves by their service URI (`X-3GPP-Asserted-Identity`, TS 24.482 annex A).
+  - The GMS's authorized MCS server list (§6.2.5.1) is the three service URIs of its own system. It takes the header field
+    only with the servers' client credentials (HTTP Basic), so a server of another vendor needs them too.
+  - The requests go to the GMS directly, not through an HTTP proxy as TS 24.482 annex A.2.1.3 has it.
+  - The group keys, the list of temporary groups and the provisioning by MCX Admin still use private interfaces of the GMS.
+  - The GMS and the servers have to be updated together: there is no `/internal/group` any more.
 - **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the
   MCVideo and MCData part, and the private `<configuration>` element only adds what they cannot say:
   - An `<entry>` stands for an MCPTT member. A member of the group's MCVideo or MCData part only has no `<entry>`, and is

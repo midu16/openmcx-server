@@ -924,6 +924,14 @@ void McServer::run() {
         for (const auto &[key, session] : sessions_)
           if (!session->ambient.empty() && (id == "all" || session->listened_to == id)) found.push_back(session);
         for (const auto &session : found) release_ambient(session, "administrator-action");
+      } else if (command.starts_with("group-document ")) {
+        // Operator and test aid: what this server takes from a group's document at the GMS.
+        const auto group = command.substr(15);
+        try {
+          event("group_document_read", {{"group_id", group}, {"group", gms_group(group)}});
+        } catch (const std::exception &error) {
+          event("group_document_read", {{"group_id", group}, {"error", error.what()}});
+        }
       } else if (command.starts_with("seal-")) {
         try {
           seal_command(command);

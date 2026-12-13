@@ -115,9 +115,10 @@ flowchart LR
   directly between client and server over UDP; the server relays them between the legs of a call. MCData uses MSRP
   (`src/media/msrp.cpp`) and, for IP connectivity, a GRE-in-UDP tunnel (`src/media/ipconn.cpp`).
 - **HTTP.** Clients authenticate at the IdMS (OIDC authorisation code with PKCE) and reach the other common services
-  through `mcx-http-proxy`. The servers read group documents, user profiles and the service configuration from the
-  common services' internal interface (`/internal/...`, HTTP Basic with the server's client ID and secret,
-  `src/server/parts/common_services.cpp`) and check access tokens themselves against the IdMS's keys, the JWKS its
+  through `mcx-http-proxy`. The servers read the group documents (TS 24.481 clause 6.3.3.2.3) and the service
+  configuration documents (TS 24.484 clause 6.3.3.2.3) over XCAP, and the users' rights and the group keys from the
+  common services' internal interface (`/internal/...`), all with HTTP Basic and the server's client ID and secret
+  (`src/server/parts/common_services.cpp`). They check access tokens themselves against the IdMS's keys, the JWKS its
   discovery document names (TS 33.180 annex B.11.2, `AccessTokens` in the same file), so any IdMS that follows annex
   B can issue them.
 - **Diameter.** The MCPTT server pulls the user profile from `mcx-user-db` at service authorisation (MCPTT-2,
@@ -811,7 +812,7 @@ a notification arriving later is refused 403 with warning 216, TS 24.282 clause 
 
 | Document | Source | When |
 |---|---|---|
-| Group document | GMS `GET /internal/group?id=` (`McServer::group_profile`, with regroups merged) | on each request that needs it, and polled for document subscriptions |
+| Group document (TS 24.481 clause 7.2) | the document over XCAP, `GET <common.gms>/xcap-root/org.openmobilealliance.groups/global/byGroupID/<group ID>` with the server's service URI in `X-3GPP-Asserted-Identity` (`group_document_response`), read by `parse_group_document` (`McServer::group_profile`, with regroups merged). The control command `group-document <group ID>` logs what the server takes from it (event `group_document_read`) | on each request that needs it, and polled for document subscriptions |
 | User profile | MCPTT: Diameter pull from `mcx-user-db` at service authorisation; all services: CMS `GET /internal/user?<id>=` (`McServer::user_profile`) for rulesets | on each request that needs it |
 | Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/<name>` with the server's credentials (`service-config.xml`, `mcvideo-service-config.xml` or `mcdata-service-config.xml`; TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
 | IdMS's keys, for the access tokens | the JWKS of the issuer's discovery document (`AccessTokens`, over HTTPS trusting `tls.ca_file` and the system's CAs, `HttpTrust::configured_and_system`) | at the first access token, then for a token of a new key |

@@ -27,8 +27,8 @@ const char *affiliation_namespace(bool mcdata, bool mcvideo) {
 
 //------------------------------------------------------------------------------
 // Helper: refuses an empty, oversized or binary (NUL-carrying) protocol body.
-void bounded(std::string_view body) {
-  if (body.empty() || body.size() > max_body || body.find('\0') != body.npos)
+void bounded(std::string_view body, std::size_t limit) {
+  if (body.empty() || body.size() > limit || body.find('\0') != body.npos)
     invalid("empty, oversized or binary protocol body");
 }
 
@@ -57,8 +57,8 @@ std::string lower(std::string value) {
 
 //------------------------------------------------------------------------------
 // Helper: parses a bounded XML document without network access, DTD or entities.
-Doc document(std::string_view xml) {
-  bounded(xml);
+Doc document(std::string_view xml, std::size_t limit) {
+  bounded(xml, limit);
   if (xml.find("<!DOCTYPE") != xml.npos || xml.find("<!ENTITY") != xml.npos)
     invalid("DTD and XML entities are unsupported");
   Doc doc(xmlReadMemory(xml.data(), static_cast<int>(xml.size()), "mcptt.xml", nullptr,

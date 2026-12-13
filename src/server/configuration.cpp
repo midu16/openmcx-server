@@ -40,8 +40,26 @@ std::map<std::tuple<std::string, std::string, std::string>, std::string>
 McServer::followed_configuration(const std::string &identity, const std::vector<ConfigDocument> &documents,
                                  const ConfigSubscription *current) {
   std::map<std::tuple<std::string, std::string, std::string>, std::string> etags;
+  // The directories of the user in the users tree of the MCVideo and MCData documents are named by its IDs of these
+  // services (clauses 9.2.1A and 10.2.1A).
+  std::optional<Json> user;
+  const auto own = [&](const ConfigDocument &document) {
+    if (document.xui.empty() || document.xui == identity) return true;
+    const auto *claim = document.auid.starts_with("org.3gpp.mcvideo.")  ? "mcvideo_id"
+                        : document.auid.starts_with("org.3gpp.mcdata.") ? "mcdata_id"
+                                                                        : nullptr;
+    if (!claim) return false;
+    if (!user) {
+      try {
+        user = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(identity));
+      } catch (const std::exception &) {
+        user = Json::object();
+      }
+    }
+    return user->value(claim, std::string{}) == document.xui;
+  };
   for (const auto &document : documents) {
-    if (!document.xui.empty() && document.xui != identity) {
+    if (!own(document)) {
       configsub_counters_.add("refused");
       event("configuration_subscription_refused",
             {{"subscriber", identity}, {"auid", document.auid}, {"xui", document.xui}});

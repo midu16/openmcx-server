@@ -50,13 +50,9 @@ func TestTemporaryGroup(test *testing.T) {
 		return rr
 	}
 	internal := func(gms http.Handler, id string) Group {
-		request := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape(id), nil)
-		request.SetBasicAuth(cfgA.ServerClientID, cfgA.ServerSecret)
-		rr := httptest.NewRecorder()
-		gms.ServeHTTP(rr, request)
-		var group Group
-		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &group) != nil {
-			test.Fatalf("internal group %s: %d %s", id, rr.Code, rr.Body.String())
+		group, rr := groupAsServer(gms, cfgA, id)
+		if rr.Code != http.StatusOK {
+			test.Fatalf("group %s: %d %s", id, rr.Code, rr.Body.String())
 		}
 		return group
 	}
@@ -132,10 +128,7 @@ func TestTemporaryGroup(test *testing.T) {
 	if internal(ownGMS, "sip:team@mcx.test").RegroupedBy != nil || internal(ownGMS, "sip:ops@mcx.test").RegroupedBy != nil {
 		test.Fatal("a mark outlived the temporary group")
 	}
-	request = httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape("sip:temp-1@mcx.test"), nil)
-	request.SetBasicAuth(cfgA.ServerClientID, cfgA.ServerSecret)
-	rr = httptest.NewRecorder()
-	ownGMS.ServeHTTP(rr, request)
+	_, rr = groupAsServer(ownGMS, cfgA, "sip:temp-1@mcx.test")
 	if rr.Code != http.StatusNotFound {
 		test.Fatalf("the torn down group remains: %d", rr.Code)
 	}
@@ -180,13 +173,9 @@ func TestClause_6_3_14_3_1_ConcurrentFormationsOfOneID(test *testing.T) {
 	}
 	marked := 0
 	for _, id := range []string{"sip:team@mcx.test", "sip:squad@mcx.test"} {
-		request := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape(id), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-		rr := httptest.NewRecorder()
-		gms.ServeHTTP(rr, request)
-		var group Group
-		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &group) != nil {
-			test.Fatalf("internal group %s: %d", id, rr.Code)
+		group, rr := groupAsServer(gms, cfg, id)
+		if rr.Code != http.StatusOK {
+			test.Fatalf("group %s: %d", id, rr.Code)
 		}
 		if group.RegroupedBy != nil {
 			marked++

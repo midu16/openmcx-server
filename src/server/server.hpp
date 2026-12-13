@@ -945,6 +945,11 @@ protected:
   Json internal(const std::string &role, const std::string &path) {
     return common_document(http_, cfg_.at("common"), role, path);
   }
+  // TS 24.481 clause 6.3.3.2.3: the GMS's answer to the GET of a group document, and the group it describes.
+  HttpResponse group_answer(const std::string &group) const {
+    return group_document_response(http_, cfg_.at("common"), cfg_.at(svc_.name).at("service_uri"), group);
+  }
+  Json gms_group(const std::string &group) const { return group_from(group_answer(group)); }
 
   User &authenticated(const SipMessage &message);
   User &peer_requester(const SipMessage &message, const std::string &peer);

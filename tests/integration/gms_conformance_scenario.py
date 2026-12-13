@@ -37,11 +37,13 @@ TITLES = {
     'GMS.4': 'Group documents addressed by a group ID and authorisation (7.2.11.2, 7.2.12.1)',
     'GMS.5': 'Temporary groups: formation and tear down (6.3.14, 6.3.15)',
     'GMS.6': 'Retrieval of a group document without its members (6.3.16)',
+    'GMS.9': 'The MCS servers retrieve group documents (6.3.3.2.3)',
     'GMS.10': 'What the MC service servers get from a group document with standard elements only (7.2.2, 7.2.8)',
+    'GMS.11': 'The MC service servers read group documents by XCAP as authorized MCS servers (6.2.5.1, 7.2.12.1)',
 }
 CLIENT_TITLES = {'GMC.1': 'The client retrieves a group document without its members (6.3.16.2)'}
 
-# Runs in the MCPTT server's container: the GMS's internal interface as that server uses it, with the credentials of the
+# Runs in the MCPTT server's container: requests to the GMS as that server sends them, with the credentials of the
 # server's own configuration, which are not printed. Prints each status and body.
 INTERNAL = r'''
 import base64, json, ssl, sys, urllib.error, urllib.request
@@ -49,9 +51,13 @@ cfg = json.load(open("/config/mcptt-server.json"))["common"]
 basic = "Basic " + base64.b64encode((cfg["client_id"] + ":" + cfg["secret"]).encode()).decode()
 context = ssl.create_default_context(cafile="/config/tls/ca.crt")
 out = []
-for path in json.load(sys.stdin):
+job = json.load(sys.stdin)
+headers = {"Authorization": basic} if job["credentials"] else {}
+if job["identity"]:
+    headers["X-3GPP-Asserted-Identity"] = '"' + job["identity"] + '"'
+for path in job["paths"]:
     try:
-        with urllib.request.urlopen(urllib.request.Request(cfg["gms"] + path, headers={"Authorization": basic}), context=context, timeout=15) as r:
+        with urllib.request.urlopen(urllib.request.Request(cfg["gms"] + path, headers=headers), context=context, timeout=15) as r:
             out.append({"status": r.status, "headers": {}, "body": r.read().decode("utf-8", "replace")})
     except urllib.error.HTTPError as error:
         out.append({"status": error.code, "headers": {}, "body": error.read().decode("utf-8", "replace")})
@@ -372,17 +378,65 @@ class Run(Base):
             self.check(case, 'tear down', f'{name} is free again', '6.3.15.3.2 p1 b)', ('unmarked',), reply, good=result)
 
     # ------------------------------------------------------------------------------
-    def internal(self, *paths):
+    def servers(self):
+        """GMS.11: the MCS servers at the GMS: who is taken for one, and what it reads."""
+        path = '/xcap-root/org.openmobilealliance.groups/global/byGroupID/' + quote(self.uri)
+        psi = self.site['service_uri']
+        for name, ref, want, identity, credentials in (
+            ('an MCS server of the list reads the document', '7.2.12.1; 6.3.3.3 p1; 6.2.5.1', 200, psi, True),
+            ('an identity that is not in the list', '7.2.12.1; 6.2.5.1', 403, 'sip:mcptt@other.example', True),
+            ('an identity without the credentials of the servers', '6.2.5.1', 403, psi, False),
+        ):
+            reply = self.internal(path, identity=identity, credentials=credentials)[0]
+            whole = all(self.me[role] in reply['body'] for role in ('client-a', 'client-b'))
+            self.check('GMS.11', 'MCS servers', name, ref, (want,), reply, good=reply['status'] == want and whole == (want == 200))
+        private = self.internal(f'/internal/group?id={quote(self.uri)}')[0]
+        self.check('GMS.11', 'MCS servers', 'there is no other way to a group document', '6.3.3.2.3 p1', (404,), private)
+
+    # ------------------------------------------------------------------------------
+    def retrievals(self):
+        """GMS.9: how the MCS servers fetched group documents since the start of the lab, from the GMS's request log."""
+        log = subprocess.run(self.cli + ['logs', '--no-log-prefix', 'gms'], capture_output=True, text=True, timeout=60).stdout
+        rows = [m.groups() for m in map(re.compile(r' HTTP GET (\S+) \| (\d+) \| .* \| ([\d.]+):\d+$').search, log.splitlines()) if m]
+        if not rows:
+            raise RuntimeError('no request in the log of the GMS (log level debug)')
+        for name in ('mcptt', 'mcvideo', 'mcdata'):
+            box = subprocess.run(self.cli + ['ps', '-q', f'{name}-server'], capture_output=True, text=True, timeout=60).stdout.split()[0]
+            networks = json.loads(subprocess.run(['docker', 'inspect', '-f', '{{json .NetworkSettings.Networks}}', box], capture_output=True, text=True, timeout=60).stdout)
+            addresses = {network['IPAddress'] for network in networks.values()}
+            mine = [(path, code) for path, code, peer in rows if peer in addresses]
+            tree = '/xcap-root/org.openmobilealliance.groups/'
+            good = any(path.startswith(tree) and code == '200' for path, code in mine)
+            self.out.check('GMS.9', name, 'HTTP GET of a group document with its XCAP URI', f'{TS}6.3.3.2.3 p1; {TS}6.2.4; req 24.481:5.2A/p1/-4', good if mine else 'unchecked', tree, sorted({path for path, _ in mine})[:8])
+
+    # ------------------------------------------------------------------------------
+    def internal(self, *paths, identity='', credentials=True):
         """The GMS's replies to the MCPTT server's internal requests."""
-        run = subprocess.run(self.cli + ['exec', '-T', 'mcptt-server', 'python3', '-c', INTERNAL], input=json.dumps(paths), capture_output=True, text=True, timeout=120)
+        run = subprocess.run(self.cli + ['exec', '-T', 'mcptt-server', 'python3', '-c', INTERNAL], input=json.dumps(dict(paths=paths, identity=identity, credentials=credentials)), capture_output=True, text=True, timeout=120)
         if run.returncode:
             raise RuntimeError('internal request: ' + run.stderr.strip()[-2000:])
         return json.loads(run.stdout.strip().splitlines()[-1])
 
     # ------------------------------------------------------------------------------
+    def server_group(self, uri):
+        """What the MCPTT server takes from the group's document, which it fetches from the GMS; {} when it cannot."""
+        def read():
+            out = subprocess.run(self.cli + ['logs', '--no-log-prefix', 'mcptt-server'], capture_output=True, text=True, timeout=60).stdout
+            return [json.loads(line) for line in out.splitlines() if '"event":"group_document_read"' in line]
+        before = len(read())
+        command = ['openmcx-mcptt-server', '--config', '/config/mcptt-server.json', '--command', f'group-document {uri}']
+        subprocess.run(self.cli + ['exec', '-T', 'mcptt-server', *command], check=True, capture_output=True, timeout=60)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if len(events := read()) > before:
+                return events[-1].get('group') or {}
+            time.sleep(0.3)
+        raise RuntimeError('the MCPTT server did not answer the group-document command')
+
+    # ------------------------------------------------------------------------------
     def standard_services(self):
         """GMS.10: a document without the project's own element, as another vendor's GMC writes it, at the servers."""
-        case, url, group = 'GMS.10', self.tree + self.name, f'/internal/group?id={quote(self.uri)}'
+        case, url = 'GMS.10', self.tree + self.name
         silent = '<gi:protect-media>false</gi:protect-media>'
         plain = self.document().replace(silent, '')
         video = ''.join(f'<gi:mcvideo-protect-{name}>false</gi:mcvideo-protect-{name}>' for name in ('media', 'transmission-control'))
@@ -394,8 +448,7 @@ class Run(Base):
             ('the MCVideo elements "false"', plain.replace('</list-service>', video + '</list-service>'), (False, False)),
         ):
             made = self.send([('PUT', url, GROUP, body)])[0]
-            reply = self.internal(group)[0]
-            seen = json.loads(reply['body']) if reply['status'] == 200 else {}
+            seen = self.server_group(self.uri)
             self.out.check(case, 'protection', label, TS + '7.2.8', made['status'] in (200, 201) and (seen.get('protect_media'), seen.get('protect_floor')) == want,
                            f'media {want[0]}, floor control {want[1]}', f'PUT {made["status"]}: media {seen.get("protect_media")}, floor control {seen.get("protect_floor")}')
         self.send([('PUT', url, GROUP, plain)])
@@ -413,8 +466,7 @@ class Run(Base):
                  '<gi:mcdata-on-network-max-data-size-for-SDS>1000</gi:mcdata-on-network-max-data-size-for-SDS>')
         made = self.send([('PUT', url, GROUP, self.document(entries=entries, extra=extra).replace('</oxe:supported-services>', served + '</oxe:supported-services>'))])[0]
         self.check(case, 'services', 'a document of the three MC services is stored', '6.3.4.3 p1', (200,), made)
-        reply = self.internal(group)[0]
-        seen = json.loads(reply['body']) if reply['status'] == 200 else {}
+        seen = self.server_group(self.uri)
         part = lambda name: seen.get(name) or {}
         for name, ref, want, got in (
             ('the maximum duration of a group call', '7.2.8', 120000, (seen.get('call_policy') or {}).get('maximum_duration_ms')),
@@ -441,7 +493,7 @@ class Run(Base):
     def run(self):
         """All parts in order; the text of the first one that broke, or None."""
         broken = None
-        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.client_without_members, self.temporary_groups, self.standard_services, self.removal):
+        for part in (self.documents, self.nodes, self.structure, self.access, self.without_members, self.client_without_members, self.temporary_groups, self.standard_services, self.servers, self.retrievals, self.removal):
             try:
                 part()
             except Exception as error:  # the other parts still run
@@ -454,7 +506,7 @@ class Run(Base):
 
 # ------------------------------------------------------------------------------
 def main():
-    """Run the test cases GMS.1 to GMS.6 and GMS.10 and write their verdicts."""
+    """Run the test cases GMS.1 to GMS.6 and GMS.9 to GMS.11 and write their verdicts."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compose', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)

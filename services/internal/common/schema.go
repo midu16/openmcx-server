@@ -198,6 +198,11 @@ var (
 	// TS 24.484 clause 8.2.2.3.
 	mcpttUEConfigSchema = &documentSchema{name: "MCPTT UE configuration", root: xml.Name{Space: mcpttUEConfigNS, Local: "mcptt-UE-configuration"},
 		imports: []schemaImport{{"http://www.w3.org/XML/1998/namespace", "xml.xsd"}, {mcpttUEConfigNS, "mcptt-ue-config.xsd"}}}
+	// TS 24.484 clauses 9.2.2.3 and 10.2.2.3.
+	mcvideoUEConfigSchema = &documentSchema{name: "MCVideo UE configuration", root: xml.Name{Space: mcvideoUEConfigNS, Local: "mcvideo-UE-configuration"},
+		imports: []schemaImport{{"http://www.w3.org/XML/1998/namespace", "xml.xsd"}, {mcvideoUEConfigNS, "mcvideo-ue-config.xsd"}}}
+	mcdataUEConfigSchema = &documentSchema{name: "MCData UE configuration", root: xml.Name{Space: mcdataUEConfigNS, Local: "mcdata-UE-configuration"},
+		imports: []schemaImport{{"http://www.w3.org/XML/1998/namespace", "xml.xsd"}, {mcdataUEConfigNS, "mcdata-ue-config.xsd"}}}
 	// TS 24.484 clause 9.3.2.3.
 	mcvideoProfileSchema = &documentSchema{name: "MCVideo user profile", root: xml.Name{Space: mcvideoProfileNS, Local: "mcvideo-user-profile"},
 		imports: []schemaImport{

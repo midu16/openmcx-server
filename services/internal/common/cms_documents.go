@@ -279,18 +279,20 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 		doc.key, doc.base = locationDocumentKey(user), configuredETag(svc.locationConfigXML(user))
 		doc.current, _ = svc.locationDocument(user)
 		doc.mime, doc.schema = locationConfigMIME, locationConfigSchema
-	case mcpttUEConfigAUID:
-		user, ok := svc.siteUser("mcptt_id", id)
-		if !ok {
+	case mcpttUEConfigAUID, mcvideoUEConfigAUID, mcdataUEConfigAUID:
+		usage := ueConfigUsages[auid]
+		user, ok := svc.siteUser(usage.idKey, id)
+		if !ok || id == "" {
 			return doc, false
 		}
-		if _, ok = user.ueDocument(name); !ok {
+		if _, ok = user.ueDocument(auid, name); !ok {
 			return doc, false
 		}
 		doc.key, doc.generated = cmsDocumentKey(auid, id, name), true
-		doc.current, _ = svc.mcpttUEConfigFor(id, name)
-		doc.mime, doc.schema, doc.constraintsFirst = mcpttUEConfigMIME, mcpttUEConfigSchema, true
-		doc.constraints = func(raw []byte) error { return mcpttUEConfigConstraints(raw, id, svc.cfg.Domain) }
+		doc.current, _ = svc.ueConfigFor(auid, id, name)
+		doc.mime, doc.schema = cmsDocumentType(auid)
+		doc.constraintsFirst = true
+		doc.constraints = func(raw []byte) error { return ueConfigConstraints(usage, raw, id, svc.cfg.Domain) }
 	default:
 		return doc, false
 	}
@@ -308,6 +310,7 @@ func (svc *service) cmsAdministrator(writer http.ResponseWriter, request *http.R
 		return claims, false
 	}
 	scope := map[string]string{mcpttProfileAUID: scopePTTConfig, mcpttUEConfigAUID: scopePTTConfig,
+		mcvideoUEConfigAUID: scopeVideoConfig, mcdataUEConfigAUID: scopeDataConfig,
 		mcvideoProfileAUID: scopeVideoConfig, mcdataProfileAUID: scopeDataConfig}[auid]
 	if scope == "" {
 		scope = serviceConfigScopes[auid]
@@ -351,9 +354,9 @@ func (svc *service) putCMSDocument(auid string) http.HandlerFunc {
 				return
 			}
 		}
-		if auid == mcpttUEConfigAUID {
-			// TS 24.484 clause 8.2.2.6, second rule.
-			if _, known := svc.siteUser("mcptt_id", id); !known {
+		if usage, ok := ueConfigUsages[auid]; ok {
+			// TS 24.484 clauses 8.2.2.6, 9.2.2.6 and 10.2.2.6, second rule.
+			if _, known := svc.siteUser(usage.idKey, id); !known {
 				writeXCAPError(writer, constraintFailure("invalid XUI"))
 				return
 			}

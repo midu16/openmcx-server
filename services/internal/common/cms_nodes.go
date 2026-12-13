@@ -41,6 +41,10 @@ func cmsDocumentType(auid string) (string, *documentSchema) {
 		return locationConfigMIME, locationConfigSchema
 	case mcpttUEConfigAUID:
 		return mcpttUEConfigMIME, mcpttUEConfigSchema
+	case mcvideoUEConfigAUID:
+		return mcvideoUEConfigMIME, mcvideoUEConfigSchema
+	case mcdataUEConfigAUID:
+		return mcdataUEConfigMIME, mcdataUEConfigSchema
 	case "org.3gpp.mcptt.service-config":
 		return "application/vnd.3gpp.mcptt-service-config+xml", mcpttServiceConfigSchema
 	case "org.3gpp.mcvideo.service-config":

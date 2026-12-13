@@ -8,8 +8,8 @@ the CMS and the GMS), as verdict.json files (verdicts.py): test cases CMS.9 and 
 
 The capture (Ethernet framing, e.g. tcpdump -i eth0 in the network namespace of mcptt-server) holds the start of the
 MCVideo and MCData servers and of a client, then a change of both service configurations. In a protected lab it also
-holds the NOTIFYs with group key transport payloads (GKTP). With the request logs of the CMS and the GMS (log level
-debug) and the servers' addresses, the documents the MCS servers fetch are judged too.
+holds the NOTIFYs with group key transport payloads (GKTP). With the request log of the CMS (log level
+debug) and the servers' addresses, the service configurations the MCS servers fetch are judged too.
 
 Specifications: TS 24.484 V19.6.0 clause 6.3.13, TS 24.481 V19.3.0 clause 6.3.13, RFC 5875, RFC 6665.
 """
@@ -31,7 +31,6 @@ TITLES = {
     'CMS.10': 'The MCS servers retrieve their service configuration documents (6.3.3.2.3)',
     'GMS.7': 'The MCS servers and the clients subscribe to group documents (6.3.13)',
     'GMS.8': 'The group key transport payloads in a NOTIFY (7.7)',
-    'GMS.9': 'The MCS servers retrieve group documents (6.3.3.2.3)',
 }
 GKTP = '{urn:3gpp:ns:mcpttGKTP:1.0}'
 
@@ -64,18 +63,14 @@ def group_keys(check, messages):
 
 # ------------------------------------------------------------------------------
 def retrievals(check, args):
-    """The documents the MCS servers fetched, from the request logs: by XCAP or by another interface."""
+    """The documents the MCS servers fetched, from the request log: by XCAP (CMS.10)."""
     line = re.compile(r' HTTP GET (\S+) \| (\d+) \| .* \| ([\d.]+):\d+$')
-    seen = {kind: [m.groups() for m in map(line.search, path.read_text().splitlines()) if m] for kind, path in (('cms', args.cms_log), ('gms', args.gms_log))}
+    seen = [m.groups() for m in map(line.search, args.cms_log.read_text().splitlines()) if m]
     for name, address in (server.split('=') for server in args.server):
-        mine = {kind: [(path, code) for path, code, peer in rows if peer == address] for kind, rows in seen.items()}
+        mine = [(path, code) for path, code, peer in seen if peer == address]
         document = f'/xcap-root/org.3gpp.{name}.service-config/'
-        good = any(path.startswith(document) and code == '200' for path, code in mine['cms'])
-        check('CMS.10', name, 'HTTP GET of its service configuration, by "auid"', 'TS 24.484 6.3.3.2.3 p1; req 24.484:5.3/p1/-4', good, document, sorted({p for p, _ in mine['cms']}))
-        private = sorted({p for p, _ in mine['gms'] if p.startswith('/internal/group')})
-        good = any(p.startswith('/xcap-root/org.openmobilealliance.groups/') for p, _ in mine['gms'])
-        result = good if good or private else 'unchecked'
-        check('GMS.9', name, 'HTTP GET of a group document with its XCAP URI', 'TS 24.481 6.3.3.2.3 p1; req 24.481:5.2A/p1/-4', result, '/xcap-root/org.openmobilealliance.groups/', sorted({p for p, _ in mine['gms']}))
+        good = any(path.startswith(document) and code == '200' for path, code in mine)
+        check('CMS.10', name, 'HTTP GET of its service configuration, by "auid"', 'TS 24.484 6.3.3.2.3 p1; req 24.484:5.3/p1/-4', good, document, sorted({p for p, _ in mine}))
 
 
 # ------------------------------------------------------------------------------
@@ -86,7 +81,6 @@ def main():
     parser.add_argument('--service', default='sip:mcptt@mcx.test', help='the PSI of the CMS and GMS subscription proxy')
     parser.add_argument('--verdicts', type=Path, action='append', required=True, help='directories: of the CMS run, of the GMS run')
     parser.add_argument('--cms-log', type=Path, help='the request log of the CMS (log level debug)')
-    parser.add_argument('--gms-log', type=Path, help='the request log of the GMS')
     parser.add_argument('--server', action='append', default=[], help='an MCS server and its address, e.g. mcdata=172.31.0.16')
     parser.add_argument('--dut', default='OpenMCX')
     args = parser.parse_args()

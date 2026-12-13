@@ -826,6 +826,56 @@ UeConfiguration parse_ue_configuration(std::string_view xml) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.3 and 10.2.2.3: in <common>, each call or service element has its limits (a positiveInteger)
+// and its list of group priorities.
+ServiceUeConfiguration parse_service_ue_configuration(std::string_view xml) {
+  struct Service {
+    const char *name, *ns, *root, *entry, *group;
+  };
+  static constexpr Service services[] = {
+      {"mcvideo", "urn:3gpp:mcvideo:mcvideoUEConfig:1.0", "mcvideo-UE-configuration", "MCVIDEO-Group-Priority",
+       "MCVIDEO-Group-ID"},
+      {"mcdata", "urn:3gpp:mcdata:mcdataUEConfig:1.0", "mcdata-UE-configuration", "MCData-Group-Priority",
+       "MCData-Group-ID"}};
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  const auto service = std::find_if(std::begin(services), std::end(services),
+                                    [&](const Service &one) { return is(root, one.root, one.ns); });
+  if (service == std::end(services)) invalid("wrong MCVideo or MCData UE configuration root");
+  const auto *ns = service->ns;
+  ServiceUeConfiguration out;
+  out.service = service->name;
+  const auto local_name = [](const xmlNode *node) { return std::string(reinterpret_cast<const char *>(node->name)); };
+  const auto ours = [&](const xmlNode *node) {
+    return node->type == XML_ELEMENT_NODE && node->ns && xmlStrEqual(node->ns->href, BAD_CAST ns);
+  };
+  if (const auto common = unique_child(root, "common", ns, false))
+    for (auto part = common->children; part; part = part->next) {
+      if (!ours(part)) continue;
+      for (auto item = part->children; item; item = item->next) {
+        if (!ours(item)) continue;
+        const auto name = local_name(item);
+        if (name.starts_with("Max-")) {
+          const auto value = static_cast<unsigned>(number(scalar(item), 0xFFFFFFFFu));
+          if (!value) invalid("a limit of the UE configuration is 0");
+          out.limits[name] = value;
+          continue;
+        }
+        for (auto entry = item->children; entry; entry = entry->next)
+          if (is(entry, service->entry, ns))
+            out.priorities[name][std::string(scalar(unique_child(entry, service->group, ns)))] = static_cast<unsigned>(
+                number(scalar(unique_child(entry, "group-priority-hierarchy", ns)), 0xFFFFFFFFu));
+      }
+    }
+  if (const auto on = unique_child(root, "on-network", ns, false))
+    if (const auto preferred = unique_child(on, "IPv6Preferred", ns, false)) {
+      const auto value = scalar(preferred);
+      out.ipv6_preferred = value == "true" || value == "1";
+    }
+  return out;
+}
+
+//------------------------------------------------------------------------------
 McDataFileAvailability parse_mcdata_file_availability(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());

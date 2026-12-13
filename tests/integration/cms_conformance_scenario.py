@@ -39,7 +39,10 @@ TITLES = {
     'CMS.8': 'Subscription to configuration documents (6.3.13)',
 }
 # The Linux client's own requests are a run of their own, cmc-... beside cms-...: the client is tested there.
-CLIENT_TITLES = {'CMC.1': 'The client fetches elements and attributes of configuration documents (6.3.8.2.2, 6.3.11.2.2)'}
+CLIENT_TITLES = {
+    'CMC.1': 'The client fetches elements and attributes of configuration documents (6.3.8.2.2, 6.3.11.2.2)',
+    'CMC.2': 'The client reads and follows its UE configuration documents (x.2.1A, x.2.2.7, x.2.2.12)',
+}
 # TS 24.484 x.2.1: what a document contains: item, parent (elements by local name from the root), child or @attribute.
 TIMERS = 'T1-end-of-rtp-media T3-stop-talking-grace T7-floor-idle T8-floor-revoke T11-end-of-RTP-dual '
 TIMERS += 'T12-stop-talking-dual T15-conversation T16-map-group-to-bearer T17-unmap-group-to-bearer T20-floor-granted '
@@ -93,6 +96,8 @@ def profile_rows(name):
     return rows
 
 
+# The rows of clauses 9.2.2.1 and 10.2.2.1 the MCVideo and MCData UE configurations share.
+UE_ROWS = [('p2 1)', '', '@domain'), ('p2 4)', '', 'common'), ('p2 5)', '', 'on-network'), ('p4 1)', 'on-network', 'IPv6Preferred')]
 STRUCTURE = {
     'mcptt.user-profile': profile_rows('MCPTT')
     + [
@@ -161,6 +166,34 @@ STRUCTURE = {
         ('p3 2)c)', 'common/MCPTT-Group-Call', 'Prioritized-MCPTT-Group'),
         ('p3 2)c)i)', 'common/MCPTT-Group-Call/Prioritized-MCPTT-Group', 'MCPTT-Group-Priority'),
         ('p4 1)', 'on-network', 'IPv6Preferred'),
+    ],
+    # The names of the schemas (9.2.2.3, 10.2.2.3): "MCVIDEO" where the text has "MCVideo", "Reception" for "Receptions".
+    'mcvideo.ue-config': UE_ROWS
+    + [
+        ('p3 1)a)', 'common/MCVIDEO-Private-Call', 'Max-Simul-Call-Nc10'),
+        ('p3 2)a)', 'common/MCVIDEO-Group-Call', 'Max-Simul-Call-Nc4'),
+        ('p3 2)b)', 'common/MCVIDEO-Group-Call', 'Max-Simul-Trans-Nc5'),
+        ('p3 2)c)', 'common/MCVIDEO-Group-Call', 'Prioritized-MCVIDEO-Group'),
+        ('p3 2)c)i)', 'common/MCVIDEO-Group-Call/Prioritized-MCVIDEO-Group', 'MCVIDEO-Group-Priority'),
+    ],
+    'mcdata.ue-config': UE_ROWS
+    + [
+        ('p3 1)a)', 'common/short-data-service', 'Max-Simul-SDS-Txns-Nc4'),
+        ('p3 1)b)', 'common/short-data-service', 'SDS-Presentation-Priority'),
+        ('p3 1)b)i)', 'common/short-data-service/SDS-Presentation-Priority', 'MCData-Group-Priority'),
+        ('p3 1)b)i)A)', './/SDS-Presentation-Priority/MCData-Group-Priority', 'MCData-Group-ID'),
+        ('p3 1)b)i)B)', './/SDS-Presentation-Priority/MCData-Group-Priority', 'group-priority-hierarchy'),
+        ('p3 2)a)', 'common/file-distribution', 'Max-Simul-FD-Txns-Nc4'),
+        ('p3 2)b)', 'common/file-distribution', 'FD-Presentation-Priority'),
+        ('p3 2)b)i)', 'common/file-distribution/FD-Presentation-Priority', 'MCData-Group-Priority'),
+        ('p3+2 3)a)', 'common/conversation-management', 'Conversation-Presentation-Priority'),
+        ('p3+2 3)a)i)', 'common/conversation-management/Conversation-Presentation-Priority', 'MCData-Group-Priority'),
+        ('p3+2+2 4)a)', 'common/transmission-control', 'Max-Simul-Data-Transmissions-Nc4'),
+        ('p3+2+2 4)b)', 'common/transmission-control', 'Max-Data-Transmissions-In-Group-Nc5'),
+        ('p3+2+2 4)c)', 'common/transmission-control', 'Data-Presentation-Priority'),
+        ('p3+2+2 4)c)i)', 'common/transmission-control/Data-Presentation-Priority', 'MCData-Group-Priority'),
+        ('p3+2+2+2 5)a)', 'common/reception-control', 'Max-Simul-Data-Reception-Nc4'),
+        ('p3+2+2+2 5)b)', 'common/reception-control', 'Max-Data-Receptions-In-Group-Nc5'),
     ],
     'mcs.location-user-config': [('p2 1)', '', '@domain'), ('p2 2)', '', 'mc-service-id')],
 }
@@ -300,9 +333,11 @@ class Run:
             check(f'{key}: Content-Type', f'{clause}.5 p1', reply['headers'].get('content-type', '').split(';')[0] == doc['mime'], doc['mime'], reply['headers'].get('content-type'))
             want = self.namespace(key)
             got = space and space.group(1)
-            # 8.2.2.4 says urn:3gpp:ns:mcpttUEConfig:1.0 and the schema of 8.2.2.3 urn:3gpp:mcptt:mcpttUEConfig:1.0.
-            other = key == 'mcptt.ue-config' and got == 'urn:3gpp:mcptt:mcpttUEConfig:1.0'
-            note = 'the namespace of the schema of 8.2.2.3, which differs from 8.2.2.4 (spec defect)' if other else ''
+            # 8.2.2.4 says urn:3gpp:ns:mcpttUEConfig:1.0 and the schema of 8.2.2.3 urn:3gpp:mcptt:mcpttUEConfig:1.0; the
+            # MCVideo and MCData clauses likewise.
+            service = key.split('.', 1)[0]
+            other = key.endswith('.ue-config') and got == f'urn:3gpp:{service}:{service}UEConfig:1.0'
+            note = f'the namespace of the schema of {doc["clause"]}.3, which differs from {doc["clause"]}.4 (spec defect)' if other else ''
             check(f'{key}: default document namespace', f'{clause}.4 p1', 'unchecked' if other else got == want, want, got, note=note)
             etag = reply['headers'].get('etag', '')
             again = self.send([('GET', doc['urls']['client-a'], None, None, {'If-None-Match': etag})])[0]
@@ -315,7 +350,7 @@ class Run:
                     self.out.check('CMS.2', key, f'{key}: {what}', f'{clause}.1 {item}', result, 'present', 'present' if lacking == 0 else f'missing in {lacking}')
             if key.endswith('ue-config'):
                 name = reply['body'].find(doc['urls']['client-a'].rsplit('/', 1)[-1].replace('%3A', ':')) >= 0
-                check(f'{key}: the UE ID of the document name is in <UE-id>', f'{TS}{key_owner(doc["clause"])}', name, 'the UE ID', name)
+                check(f'{key}: the UE ID of the document name is in <UE-id>', f'{TS}{key_owner(doc["clause"])}' + (' p1' if doc['clause'] != '7.2.2' else ''), name, 'the UE ID', name)
 
         # Names of the service configuration documents (8.4.2.8, 9.4.2.8, 10.4.2.8).
         for service, (clause, _) in SERVICES.items():
@@ -337,7 +372,7 @@ class Run:
             'mcptt.user-profile': 'urn:3gpp:mcptt:user-profile:1.0',
             'mcvideo.user-profile': 'urn:3gpp:ns:mcvideo:user-profile:1.0',
             'mcdata.user-profile': 'urn:3gpp:ns:mcdata:user-profile:1.0',
-            'mcptt.ue-config': 'urn:3gpp:ns:mcpttUEConfig:1.0',
+            f'{service}.ue-config': f'urn:3gpp:ns:{service}UEConfig:1.0',
             'mcs.location-user-config': 'urn:3gpp:mcs:location-user-config:1.0',
         }.get(key, f'urn:3gpp:ns:{service}ServiceConfig:1.0' if kind == 'service-config' else '')
 
@@ -702,7 +737,7 @@ class Run:
 
     # ------------------------------------------------------------------------------
     def ue_configs(self):
-        """CMS.7: the rules of the UE configuration documents; only the MCPTT one can be PUT."""
+        """CMS.7: the rules of the UE configuration documents; the UE initial configuration cannot be PUT."""
         last = {'7.2.2.6': 40, '8.2.2.6': 19, '9.2.2.6': 19, '10.2.2.6': 17}
         for key, clause in (('mcptt.ue-init-config', '7.2.2'), ('mcptt.ue-config', '8.2.2'), ('mcvideo.ue-config', '9.2.2'), ('mcdata.ue-config', '10.2.2')):
             doc = self.docs[key]
@@ -715,6 +750,10 @@ class Run:
                     self.out.check('CMS.7', key, f'{key}: rule of paragraph {number}', f'{TS}{clause}.6 p{number}', 'unchecked', '', '', 'the CMS takes no PUT of this document')
             elif key == 'mcptt.ue-config':
                 self.mcptt_ue_rules(key, doc['originals']['client-b'])
+                self.put_back(key, 'client-b')
+            else:
+                self.put_back(key) if 'client-a' in doc.get('originals', {}) else self.send([('DELETE', doc['urls']['client-a'])])
+                self.service_ue_rules(key, doc['originals']['client-b'])
                 self.put_back(key, 'client-b')
 
     # ------------------------------------------------------------------------------
@@ -745,6 +784,78 @@ class Run:
                 self.out.check('CMS.7', key, f'{key}: {label}', f'{TS}{ref} {item}', 'unchecked', '', '', 'the document served has no such element to change')
             else:
                 self.refused('CMS.7', key, label, f'{ref} {item}', changed, url=url, role='client-b')
+
+    # ------------------------------------------------------------------------------
+    def service_ue_rules(self, key, body):
+        """CMS.7: the paragraphs of clauses 9.2.2.6 and 10.2.2.6 that can be checked with one changed value each."""
+        service = key.split('.', 1)[0]
+        video = service == 'mcvideo'
+        ref, ident = f'{SERVICES[service][0]}.2.2.6', f'{service}-UE-id'
+        bare = re.sub(rf'<{ident}>.*?</{ident}>', '', body, flags=re.S)
+        with_id = lambda inner: bare.replace('<common>', f'<{ident}>{inner}</{ident}><common>', 1)
+        imei = lambda inner: with_id(f'<IMEI-range>{inner}</IMEI-range>')
+        value = lambda name, new: re.sub(rf'<{name}>[^<]*</{name}>', f'<{name}>{new}</{name}>', body, count=1)
+        url = self.docs[key]['urls']['client-b']
+        cases = [
+            ('p2', 'an XUI that is none of a user', body, url.replace(quote(self.ids['client-b'][service], safe=''), 'sip:nobody@unknown.example')),
+            ('p6', 'neither <common> nor <on-network>', re.sub(r'<common>.*</on-network>', '', body, flags=re.S), None),
+            ('p7', 'a domain that is not a domain name', body.replace(f'domain="{self.domain}"', 'domain="not..a-domain-"'), None),
+            ('p8', 'an unknown domain', body.replace(f'domain="{self.domain}"', 'domain="unknown.example"'), None),
+            ('p9', 'an <Instance-ID-URN> that is no instance ID', with_id('<Instance-ID-URN>urn:gsma:imei:12</Instance-ID-URN>'), None),
+            ('p10', 'a <TAC> of 7 digits', imei('<TAC>1234567</TAC>'), None),
+            ('p11', 'an <SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR>12345</SNR>'), None),
+            ('p12', 'a <Low-SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR-range><Low-SNR>12345</Low-SNR><High-SNR>123456</High-SNR></SNR-range>'), None),
+            ('p12', 'a <High-SNR> of 5 digits', imei('<TAC>12345678</TAC><SNR-range><Low-SNR>123456</Low-SNR><High-SNR>12345</High-SNR></SNR-range>'), None),
+        ]
+        cases += [
+            ('p13', '<Max-Simul-Call-Nc10> 0', value('Max-Simul-Call-Nc10', 0), None),
+            ('p14', '<Max-Simul-Call-Nc4> 0', value('Max-Simul-Call-Nc4', 0), None),
+            ('p14', '<Max-Simul-Trans-Nc5> 0', value('Max-Simul-Trans-Nc5', 0), None),
+            ('p15', 'an <MCVIDEO-Group-ID> that is no URI', value('MCVIDEO-Group-ID', 'not a uri'), None),
+            ('p19', '<IPv6Preferred> "maybe"', value('IPv6Preferred', 'maybe'), None),
+        ] if video else [
+            ('p13', 'an <MCData-Group-ID> that is no URI', value('MCData-Group-ID', 'not a uri'), None),
+            ('p14', 'a <group-priority-hierarchy> of 256', value('group-priority-hierarchy', 256), None),
+            ('p17', '<IPv6Preferred> "maybe"', value('IPv6Preferred', 'maybe'), None),
+        ]
+        for item, label, changed, other in cases:
+            self.refused('CMS.7', key, label, f'{ref} {item}', changed, url=other, role='client-b')
+        range_, mime = imei('<TAC>12345678</TAC><SNR>123456</SNR><SNR-range><Low-SNR>000001</Low-SNR><High-SNR>000009</High-SNR></SNR-range>'), self.docs[key]['mime']
+        reply = self.send([('PUT', url, mime, range_)])[0]
+        self.out.check('CMS.7', key, f'{key}: <common> and <on-network>, with a range of IMEIs, is accepted', f'{TS}{ref} p5 2); {TS}{ref} p3', reply['status'] in (200, 201), 200, show(reply))
+        for item, element in (('p6 1)', 'TAC'), ('p7 1)', 'Low-SNR'), ('p7 2)', 'High-SNR')):
+            without = re.sub(rf'<{element}>[^<]*</{element}>', '', range_, count=1)
+            reply = self.send([('PUT', url, mime, without)])[0]
+            self.out.check('CMS.7', key, f'{key}: a range of IMEIs without <{element}> is refused', f'{TS}{ref[:-1]}1 {item}', reply['status'] == 409, 409, show(reply))
+
+    # ------------------------------------------------------------------------------
+    def client_ue_configurations(self):
+        """CMC.2: client-b's own UE configuration documents: the URI, the values in use, and a change notified."""
+        for service, (clause, _) in SERVICES.items():
+            key, clause = f'{service}.ue-config', f'{TS}{clause}.2'
+            check = lambda name, ref, *rest: self.client_out.check('CMC.2', key, f'{key}: {name}', ref, *rest)
+            label = 'ue_configuration' if service == 'mcptt' else f'{service}_ue_configuration'
+            state = lambda: self.status('client-b').get(label) or {}
+            settings = lambda: state().get('settings') or {}
+            url, mime = self.docs[key]['urls']['client-b'], self.docs[key]['mime']
+            want = unquote(url.split('/xcap-root/', 1)[-1])
+            check('the client reads the document at its URI', f'{clause}.1A p2; {clause}.1A p1', unquote(state().get('document', '')) == want and state().get('status') == 200, want, f'{state().get("document")} {state().get("status")}')
+            body = self.docs[key]['originals']['client-b']
+            element, new = {'mcptt': ('Max-Simul-Trans-N5', 4), 'mcvideo': ('Max-Simul-Trans-Nc5', 4), 'mcdata': ('Max-Simul-SDS-Txns-Nc4', 4)}[service]
+            changed = re.sub(rf'<{element}>[^<]*<', f'<{element}>{new}<', body)
+            changed = re.sub(r'(<IPv6Preferred>)[^<]*', r'\1true', changed)
+            put = self.send([('PUT', url, mime, changed)])[0]
+            got = lambda: settings().get('max_transmissions') if service == 'mcptt' else (settings().get('limits') or {}).get(element)
+            took = self.until(lambda: got() == new, 30)
+            check('a change of the document is notified and the client takes the new values', f'{clause}.2.12 p1', put['status'] in (200, 201) and took is not None, new, got())
+            preferred = settings().get('ipv6_preferred')
+            # The host has IPv4 only: with <IPv6Preferred> "true" the client still gets the next NOTIFY and reads the document.
+            self.put_back(key, 'client-b')
+            back = self.until(lambda: got() not in (None, new) and settings().get('ipv6_preferred') is False, 30)
+            hosts = json.loads(subprocess.run(['docker', 'inspect', '-f', '{{json .NetworkSettings.Networks}}', *subprocess.run(self.cli + ['ps', '-q', 'client-b'], capture_output=True, text=True, timeout=60).stdout.split()], capture_output=True, text=True, timeout=60).stdout)
+            only = all(net['IPAddress'] and not net.get('GlobalIPv6Address') for net in hosts.values())
+            result = 'unchecked' if not only or preferred is not True else back is not None
+            check('with IPv6 preferred the client of an IPv4-only host goes on over IPv4', f'{clause}.2.7 p13 2)b)', result, 'the next change is taken', f'IPv6Preferred {preferred}; next change after {back} s')
 
     # ------------------------------------------------------------------------------
     def subscriptions(self):
@@ -795,7 +906,7 @@ def main():
     args.verdicts = args.verdicts or args.artifacts / 'cms-verdicts'
     run = Run(args)
     broken = None
-    for part in (run.retrieval, run.operations, run.client_nodes, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.subscriptions):
+    for part in (run.retrieval, run.operations, run.client_nodes, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.client_ue_configurations, run.subscriptions):
         try:
             part()
         except Exception as error:  # the other parts still run

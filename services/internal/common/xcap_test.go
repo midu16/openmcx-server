@@ -5,10 +5,10 @@
 package common
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -183,14 +183,8 @@ func TestGroupDocumentXCAPWrites(test *testing.T) {
 		test.Fatalf("element create status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	etag := rr.Header().Get("ETag")
-	internal := httptest.NewRequest("GET", "/internal/group?id="+url.QueryEscape("sip:squad@mcx.test"), nil)
-	internal.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	irr := httptest.NewRecorder()
-	handler.ServeHTTP(irr, internal)
-	var group map[string]any
-	_ = json.Unmarshal(irr.Body.Bytes(), &group)
-	if irr.Code != http.StatusOK || len(group["members"].([]any)) != 2 || group["document_version"].(float64) != 2 {
-		test.Fatalf("internal view status=%d body=%s", irr.Code, irr.Body.String())
+	if group, irr := groupAsServer(handler, cfg, "sip:squad@mcx.test"); irr.Code != http.StatusOK || len(group.Members) != 2 || irr.Header().Get("ETag") != etag {
+		test.Fatalf("an MCS server's view status=%d body=%s", irr.Code, irr.Body.String())
 	}
 	// TS 24.481 clause 6.3.11.3: attribute fetch by a member.
 	if rr = send("GET", global+"/~~/"+url.PathEscape(`group/list-service/@uri`), bob, "", ""); rr.Code != http.StatusOK || rr.Body.String() != "sip:squad@mcx.test" {
@@ -247,11 +241,8 @@ func TestProvisionedGroupManagedByPolicy(test *testing.T) {
 	}
 	// The change survives a restart of the GMS.
 	handler = roleHandler(test, RoleGMS, cfg, key, dir)
-	internal := httptest.NewRequest("GET", "/internal/group?id="+url.QueryEscape("sip:team@mcx.test"), nil)
-	internal.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	rr = httptest.NewRecorder()
-	handler.ServeHTTP(rr, internal)
-	if !strings.Contains(rr.Body.String(), `"members":["sip:bob@mcx.test"]`) || !strings.Contains(rr.Body.String(), `"document_version":1`) {
+	group, rr := groupAsServer(handler, cfg, "sip:team@mcx.test")
+	if !slices.Equal(group.Members, []string{"sip:bob@mcx.test"}) {
 		test.Fatalf("after restart: %s", rr.Body.String())
 	}
 }

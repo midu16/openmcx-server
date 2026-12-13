@@ -75,7 +75,7 @@ using Doc = std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)>;
 
 //------------------------------------------------------------------------------
 // Helper: refuses an empty, oversized or binary (NUL-carrying) protocol body.
-void bounded(std::string_view body);
+void bounded(std::string_view body, std::size_t limit = max_body);
 
 //------------------------------------------------------------------------------
 // TS 24.282 annex E.1 and annex E.2: refuses an empty or oversized body. A multipart envelope may carry binary
@@ -92,7 +92,7 @@ std::string lower(std::string value);
 
 //------------------------------------------------------------------------------
 // Helper: parses a bounded XML document without network access, DTD or entities.
-Doc document(std::string_view xml);
+Doc document(std::string_view xml, std::size_t limit = max_body);
 
 //------------------------------------------------------------------------------
 // Helper: whether the node is the element of the given name in the given namespace.
@@ -217,6 +217,9 @@ inline constexpr const char *common_policy_ns = "urn:ietf:params:xml:ns:common-p
 inline constexpr const char *poc_ns = "urn:oma:xml:poc:list-service";
 
 inline constexpr const char *mcpttgi_ns = "urn:3gpp:ns:mcpttGroupInfo:1.0";
+
+// TS 24.481 clause 7.2.2: the namespace of <supported-services> (OMA XDM extensions).
+inline constexpr const char *xdm_extensions_ns = "urn:oma:xml:xdm:extensions";
 
 //------------------------------------------------------------------------------
 // RFC 8839 (ice_sdp.cpp): the ICE attributes seen while an SDP is read.

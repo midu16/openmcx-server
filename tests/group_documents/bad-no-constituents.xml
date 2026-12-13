@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ls:group xmlns:ls="urn:oma:xml:poc:list-service" xmlns:cp="urn:ietf:params:xml:ns:common-policy"
+  xmlns:oxe="urn:oma:xml:xdm:extensions" xmlns:gi="urn:3gpp:ns:mcpttGroupInfo:1.0">
+  <ls:list-service uri="sip:other@mcx.test">
+<gi:on-network-temporary/>
+  </ls:list-service>
+</ls:group>

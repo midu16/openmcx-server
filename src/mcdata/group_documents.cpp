@@ -12,7 +12,7 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 6.3.3: the group document from the GMS; nullopt when the group does not exist. With
+// TS 24.282 clause 6.3.3 with TS 24.481 clause 6.3.3.2.3: the group document from the GMS; nullopt when the group does not exist. With
 // mcdata.group_subscription_uri, the documents read are kept and subscribed to
 // (TS 24.481 clause 6.3.13.2.2), and a notified change drops the kept copy.
 std::optional<Json> DataServer::group_document(const std::string &group) {
@@ -36,13 +36,10 @@ std::optional<Json> DataServer::fetch_group_document(const std::string &group) {
       ++group_docs_["hits"];
       return kept->second;
     }
-  const auto &common = cfg_.at("common");
   const auto reply =
-      http_.request("GET", common.at("gms").get<std::string>() + "/internal/group?id=" + url_encode(group), {}, {},
-                    common.at("client_id"), common.at("secret"));
+      group_document_response(http_, cfg_.at("common"), cfg_.at("mcdata").at("service_uri"), group);
   if (reply.status == 404) return std::nullopt;
-  if (reply.status != 200) throw std::runtime_error("group document unavailable");
-  auto document = reply.json();
+  auto document = group_from(reply);
   if (subscribing) {
     ++group_docs_["reads"];
     if (subscribed)

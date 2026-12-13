@@ -483,6 +483,21 @@ struct UeConfiguration {
 UeConfiguration parse_ue_configuration(std::string_view xml);
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.7 and 10.2.2.7: the settings of an MCVideo or MCData UE configuration document.
+struct ServiceUeConfiguration {
+  // "mcvideo" or "mcdata", by the root element.
+  std::string service;
+  // The limits of <common> by element name ("Max-Simul-Trans-Nc5", "Max-Simul-SDS-Txns-Nc4", ...).
+  std::map<std::string, unsigned> limits;
+  // The <group-priority-hierarchy> of each group by the list that has it ("Prioritized-MCVIDEO-Group",
+  // "SDS-Presentation-Priority", ...).
+  std::map<std::string, std::map<std::string, unsigned>> priorities;
+  bool ipv6_preferred = false;
+};
+
+ServiceUeConfiguration parse_service_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 10.4.2.1 items e) and f) (MCData) with clause 10.4.2.6: <file-availability>, in seconds; without
 // <max-file-availability> "there is no limit imposed on file availability time" (no value). default_s has no value in a
 // document without <on-network>.

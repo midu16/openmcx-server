@@ -71,7 +71,7 @@ type publicUser struct {
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.10.2: the GMS routes of the group documents addressed by a group ID (retrieval, TS 24.481
 // clause 6.3.3.3; retrieval excluding members, clause 6.3.16.3; element, attribute and namespace fetch, clause
-// 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3), the group key routes and the internal group routes.
+// 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3), the group key routes and the internal temporary group route.
 func (svc *service) routesGMS(mux *http.ServeMux) {
 	svc.routesGroupKeys(mux)
 	mux.HandleFunc("GET /xcap-root/org.openmobilealliance.groups/global/byGroupID/{group}", svc.getGroupDocument)
@@ -85,7 +85,6 @@ func (svc *service) routesGMS(mux *http.ServeMux) {
 		}
 		svc.xcapGet(writer, request, target)
 	})
-	mux.HandleFunc("GET /internal/group", svc.getInternalGroup)
 	mux.HandleFunc("GET /internal/temporary-groups", svc.getInternalTemporaryGroups)
 }
 
@@ -101,10 +100,11 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
 	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
 	// TS 24.484 clauses 6.3.2.3, 6.3.4.3 and 6.3.5.3: documents stored and deleted by an administrator.
-	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID} {
+	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID, mcvideoUEConfigAUID, mcdataUEConfigAUID} {
 		documents.HandleFunc("PUT /xcap-root/"+auid+"/users/{xui}/{document}", svc.putCMSDocument(auid))
 	}
-	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID} {
+	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID,
+		mcvideoUEConfigAUID, mcdataUEConfigAUID} {
 		documents.HandleFunc("DELETE /xcap-root/"+auid+"/users/{xui}/{document}", svc.deleteCMSDocument(auid))
 	}
 	documents.HandleFunc("DELETE /xcap-root/{auid}/global/{document}", svc.deleteServiceConfig)
@@ -119,8 +119,10 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 	documents.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
 	documents.HandleFunc("PUT /xcap-root/{auid}/global/{document}", svc.putServiceConfig)
 	documents.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
-	// TS 24.484 clause 8.2.1A: the MCPTT UE configuration document of a user's UE.
-	documents.HandleFunc("GET /xcap-root/"+mcpttUEConfigAUID+"/users/{mcpttID}/{document}", svc.getMCPTTUEConfig)
+	// TS 24.484 clauses 8.2.1A, 9.2.1A and 10.2.1A: the UE configuration documents of a user's UE.
+	for auid := range ueConfigUsages {
+		documents.HandleFunc("GET /xcap-root/"+auid+"/users/{xui}/{document}", svc.getUEConfig(auid))
+	}
 	// TS 24.484 clause 6.3.13.3.2.2 step e: the entity tags of the documents of a configuration subscription.
 	mux.HandleFunc("GET /internal/configuration-document", svc.getInternalConfigurationDocument)
 }
@@ -311,9 +313,10 @@ func (svc *service) postUsersTree(writer http.ResponseWriter, request *http.Requ
 
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 6.3.3.3 and clause 6.3.16.3: the GMS serves a group document, with or without its member list,
-// reduced by the authorization policy of TS 24.481 clause 7.2.12.1.
+// reduced by the authorization policy of TS 24.481 clause 7.2.12.1; an MCS server of the authorized MCS server list
+// reads all of it.
 func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http.Request, id string, withList bool) {
-	claims, ok := svc.authenticateBearer(writer, request)
+	claims, server, ok := svc.groupReader(writer, request)
 	if !ok {
 		return
 	}
@@ -324,7 +327,7 @@ func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http
 	}
 	// The owner and the managers of a document read all of it (TS 24.481 clause 7.2.12.1).
 	doc, stored := svc.documentOf(group.ID)
-	manages := stored && svc.mayManage(claims.MCPTTID, doc)
+	manages := stored && (server || svc.mayManage(claims.MCPTTID, doc))
 	if manages && withList {
 		writeDocument(writer, request, doc.XML, groupDocumentMIME)
 		return
@@ -642,6 +645,37 @@ func (svc *service) internalAuthorized(request *http.Request) bool {
 }
 
 // ------------------------------------------------------------------------------
+// TS 24.482 annex A.2.1.3: the header field with which an HTTP client in a network entity names itself.
+const assertedIdentityHeader = "X-3GPP-Asserted-Identity"
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 6.2.5.1: the authorized MCS server list of the GMS: the public service identities of this system's
+// MCPTT, MCVideo and MCData servers.
+func (cfg Config) authorizedMCSServers() []string {
+	servers := []string{cfg.ServiceURI, cfg.MCVideoService.ServiceURI, cfg.MCDataService.ServiceURI}
+	return slices.DeleteFunc(servers, func(uri string) bool { return uri == "" })
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.482 annex A.2.3: the sender of a request for a group document: the user of its bearer access token, else the
+// MCS server its X-3GPP-Asserted-Identity header field names (server). Any client of the GMS could send that header
+// field: it is taken only with the credentials of this system's servers, and for an identity of the authorized MCS
+// server list; otherwise the answer is 403.
+func (svc *service) groupReader(writer http.ResponseWriter, request *http.Request) (claims TokenClaims, server, ok bool) {
+	asserted := request.Header.Values(assertedIdentityHeader)
+	if _, bearer := bearerToken(request.Header.Get("Authorization")); bearer || len(asserted) == 0 {
+		claims, ok = svc.authenticateBearer(writer, request)
+		return claims, false, ok
+	}
+	identity := strings.Trim(strings.TrimSpace(asserted[0]), `"`)
+	if len(asserted) > 1 || !svc.internalAuthorized(request) || !slices.Contains(svc.cfg.authorizedMCSServers(), identity) {
+		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "not_an_authorized_mcs_server"})
+		return TokenClaims{}, false, false
+	}
+	return TokenClaims{}, true, true
+}
+
+// ------------------------------------------------------------------------------
 // Helper: answers 401 to a request of the internal interface without the server client credentials.
 func (svc *service) requireInternal(writer http.ResponseWriter, request *http.Request) bool {
 	if svc.internalAuthorized(request) {
@@ -650,39 +684,6 @@ func (svc *service) requireInternal(writer http.ResponseWriter, request *http.Re
 	writer.Header().Set("WWW-Authenticate", `Basic realm="mcx-internal"`)
 	writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	return false
-}
-
-// ------------------------------------------------------------------------------
-// Helper: the internal interface serves a group with its document version and entity tag to the MC service servers.
-func (svc *service) getInternalGroup(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
-		return
-	}
-	id := request.URL.Query().Get("id")
-	group, ok := svc.group(id)
-	if !ok {
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
-		return
-	}
-	// The document version lets the servers and the subscription front notice changes.
-	raw, err := json.Marshal(group)
-	var out map[string]any
-	if err == nil {
-		err = json.Unmarshal(raw, &out)
-	}
-	if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-	out["document_version"] = svc.groupVersion(id)
-	// The entity tag of the complete document (RFC 4825 section 8.5), as xcap-diff carries it (TS 24.481 clause
-	// 6.3.13.3.3).
-	if svc.groupDocs != nil {
-		if doc, ok := svc.documentOf(id); ok {
-			out["document_etag"] = documentETag(doc.XML)
-		}
-	}
-	writeJSON(writer, http.StatusOK, out)
 }
 
 // ------------------------------------------------------------------------------
