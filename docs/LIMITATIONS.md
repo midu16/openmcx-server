@@ -750,8 +750,8 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
     the protected call.
 - **Parts of a document.** An element, an attribute or the namespace bindings of a document are read, stored and deleted
   with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
-  document, which then has no comments and other namespace prefixes. An attribute with a prefix (`xml:lang`) cannot be
-  named; its element can. A new element whose place the request leaves open goes where the schema allows it.
+  document, which then has no comments and other namespace prefixes. A new element whose place the request
+  leaves open goes where the schema allows it.
 - **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the
   MCVideo and MCData part, and the private `<configuration>` element only adds what they cannot say:
   - An `<entry>` stands for an MCPTT member. A member of the group's MCVideo or MCData part only has no `<entry>`, and is

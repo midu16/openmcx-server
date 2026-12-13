@@ -538,6 +538,9 @@ type Group struct {
 	AudioCutIn bool `json:"audio_cut_in,omitempty"`
 	// <multi-talker-control> "true" with its settings (TS 24.481 clause 7.2.4.2); nil: not a multi-talker group.
 	MultiTalker *GroupMultiTalker `json:"multi_talker,omitempty"`
+	// <on-network-group-priority> (TS 24.481 clause 7.2.8): 0 to 255, a higher value a higher priority; nil: none given,
+	// the lowest. It is kept, and passed on from a temporary group to its constituent groups; no server applies it.
+	GroupPriority *uint8 `json:"group_priority,omitempty"`
 	// <on-network-disabled> (TS 24.481 clause 7.2.4.2): the group takes no calls (TS 24.379 clause 6.3.5.2 step 5a,
 	// warning 115).
 	Disabled       bool           `json:"disabled,omitempty"`
@@ -610,8 +613,10 @@ type TemporaryRegroup struct {
 	TGI          string   `json:"temporary_group_id"`
 	Requestor    string   `json:"requestor"`
 	Constituents []string `json:"constituents"`
-	ProtectMedia *bool    `json:"protect_media,omitempty"`
-	ProtectFloor *bool    `json:"protect_floor,omitempty"`
+	// <on-network-group-priority> of the temporary group, if it has one (TS 24.481 clause 7.2.11.1).
+	GroupPriority *uint8 `json:"group_priority,omitempty"`
+	ProtectMedia  *bool  `json:"protect_media,omitempty"`
+	ProtectFloor  *bool  `json:"protect_floor,omitempty"`
 }
 
 type Endpoints struct {

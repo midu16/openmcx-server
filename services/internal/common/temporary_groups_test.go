@@ -38,7 +38,7 @@ func TestTemporaryGroup(test *testing.T) {
 		}
 		body := `<?xml version="1.0"?><document xmlns="urn:3gpp:ns:mcpttGMOP:1.0"><request><group-regroup-creation>` +
 			`<group xmlns="urn:oma:xml:poc:list-service" xmlns:mcpttgi="urn:3gpp:ns:mcpttGroupInfo:1.0"><list-service uri="` + tgi + `">` +
-			`<mcpttgi:protect-media>true</mcpttgi:protect-media>` +
+			`<mcpttgi:on-network-group-priority>0</mcpttgi:on-network-group-priority><mcpttgi:protect-media>true</mcpttgi:protect-media>` +
 			`<mcpttgi:on-network-temporary><mcpttgi:constituent-MCPTT-group-IDs>` + ids +
 			`</mcpttgi:constituent-MCPTT-group-IDs></mcpttgi:on-network-temporary></list-service></group>` +
 			`</group-regroup-creation></request></document>`
@@ -84,6 +84,35 @@ func TestTemporaryGroup(test *testing.T) {
 	if mark := internal(ownGMS, "sip:ops@mcx.test").RegroupedBy; mark == nil || mark.TGI != "sip:temp-1@mcx.test" {
 		test.Fatalf("second constituent mark %#v", mark)
 	}
+	// TS 24.481 clause 7.2.11.1: the marks have the priority of the temporary group, and follow a change of it, also to
+	// none.
+	priorities := func(want string) {
+		test.Helper()
+		for _, id := range []string{"sip:temp-1@mcx.test", "sip:team@mcx.test", "sip:ops@mcx.test"} {
+			group := internal(ownGMS, id)
+			priority := group.GroupPriority
+			if group.RegroupedBy != nil {
+				priority = group.RegroupedBy.GroupPriority
+			}
+			if got, _ := json.Marshal(priority); string(got) != want {
+				test.Errorf("%s: priority %s, not %s", id, got, want)
+			}
+		}
+	}
+	priorities("0")
+	element := groupsAUID + "/users/" + url.PathEscape("sip:alice@mcx.test") + "/temp-1/~~/group/list-service/g:on-network-group-priority?xmlns(g=" + mcpttgiNS + ")"
+	request := bearerRequest(http.MethodPut, element, alice, strings.NewReader(`<on-network-group-priority xmlns="`+mcpttgiNS+`">200</on-network-group-priority>`))
+	request.Header.Set("Content-Type", "application/xcap-el+xml")
+	rr = httptest.NewRecorder()
+	if ownGMS.ServeHTTP(rr, request); rr.Code != http.StatusOK {
+		test.Fatalf("change of the priority: %d %s", rr.Code, rr.Body.String())
+	}
+	priorities("200")
+	rr = httptest.NewRecorder()
+	if ownGMS.ServeHTTP(rr, bearerRequest(http.MethodDelete, element, alice, nil)); rr.Code != http.StatusOK {
+		test.Fatalf("removal of the priority: %d %s", rr.Code, rr.Body.String())
+	}
+	priorities("null")
 	// A group is combined into one temporary group at a time.
 	if rr := form(alice, "sip:temp-2@mcx.test", "sip:team@mcx.test"); rr.Code != http.StatusForbidden {
 		test.Fatalf("a regrouped constituent: %d %s", rr.Code, rr.Body.String())
@@ -103,7 +132,7 @@ func TestTemporaryGroup(test *testing.T) {
 	if internal(ownGMS, "sip:team@mcx.test").RegroupedBy != nil || internal(ownGMS, "sip:ops@mcx.test").RegroupedBy != nil {
 		test.Fatal("a mark outlived the temporary group")
 	}
-	request := httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape("sip:temp-1@mcx.test"), nil)
+	request = httptest.NewRequest(http.MethodGet, "/internal/group?id="+url.QueryEscape("sip:temp-1@mcx.test"), nil)
 	request.SetBasicAuth(cfgA.ServerClientID, cfgA.ServerSecret)
 	rr = httptest.NewRecorder()
 	ownGMS.ServeHTTP(rr, request)

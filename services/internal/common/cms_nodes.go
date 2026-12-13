@@ -264,10 +264,10 @@ func cmsSelector(raw []byte, selector, query string) (*xmlNode, nodeSelector, er
 // Helper: whether a node selector selects something.
 func nodeSelected(root *xmlNode, sel nodeSelector) bool {
 	found := sel.locate(root)
-	if sel.attribute == "" {
+	if sel.attribute.Local == "" {
 		return len(found) > 0
 	}
-	return slices.ContainsFunc(found, func(node *xmlNode) bool { _, ok := node.attr(sel.attribute); return ok })
+	return slices.ContainsFunc(found, func(node *xmlNode) bool { _, ok := node.attrNamed(sel.attribute); return ok })
 }
 
 // ------------------------------------------------------------------------------
@@ -279,7 +279,7 @@ func fetchCMSNode(writer http.ResponseWriter, root *xmlNode, sel nodeSelector, e
 		writeXCAPError(writer, err)
 		return
 	}
-	if sel.attribute != "" {
+	if sel.attribute.Local != "" {
 		body = []byte(escapeAttr(string(body)))
 	}
 	writer.Header().Set("ETag", etag)
@@ -293,7 +293,7 @@ func fetchCMSNode(writer http.ResponseWriter, root *xmlNode, sel nodeSelector, e
 // TS 24.484 clauses 6.3.6.3 and 6.3.9.3 with RFC 4825 section 8.2: creates or replaces an element or an attribute in
 // the tree; created reports whether it is new.
 func putCMSNode(root *xmlNode, sel nodeSelector, body []byte, contentType string, schema *documentSchema) (created bool, err error) {
-	if sel.attribute != "" {
+	if sel.attribute.Local != "" {
 		if mediaType(contentType) != xcapAttributeMIME {
 			return false, xcapFail(http.StatusUnsupportedMediaType, "", "unsupported_media_type")
 		}

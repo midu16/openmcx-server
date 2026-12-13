@@ -139,7 +139,11 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 	}
 	doc := &storedGroupDocument{ID: id, Owner: owner, Document: name, XML: raw, Version: version}
 	svc.groupDocs.groups[id] = doc
-	if err := svc.saveDocumentLocked(doc); err != nil {
+	err = svc.saveDocumentLocked(doc)
+	if err == nil {
+		err = svc.updateRegroupMarksLocked(group)
+	}
+	if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage unavailable"})
 		return
 	}

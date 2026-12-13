@@ -15,6 +15,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -52,12 +53,50 @@ func gmopCreationResponse(etag string) []byte {
 }
 
 // ------------------------------------------------------------------------------
-// Helper: whether two <on-network-regrouped> marks name the same temporary group, requestor and constituents.
-func sameRegroupMark(left, right *TemporaryRegroup) bool {
-	if left == nil || right == nil {
-		return left == right
+// Helper: whether two <on-network-regrouped> marks are the same, or both absent.
+func sameRegroupMark(left, right *TemporaryRegroup) bool { return reflect.DeepEqual(left, right) }
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.14.3.1 step d: the <on-network-regrouped> mark of a temporary group's constituent groups, with
+// the priority and the protection of the temporary group.
+func regroupMark(temporary Group, requestor string) *TemporaryRegroup {
+	return &TemporaryRegroup{TGI: temporary.ID, Requestor: requestor, Constituents: temporary.TemporaryConstituents,
+		GroupPriority: temporary.GroupPriority, ProtectMedia: &temporary.ProtectMedia, ProtectFloor: &temporary.ProtectFloor}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.11.1: the priority and the protection in the marks of the constituent groups are those of the
+// temporary group's document, so a change of that document changes them. The caller holds groupDocs.mu.
+func (svc *service) updateRegroupMarksLocked(temporary Group) error {
+	for _, id := range temporary.TemporaryConstituents {
+		stored := svc.groupDocs.groups[id]
+		if stored == nil || stored.Deleted {
+			continue
+		}
+		group, err := parseGroupDocument(stored.XML)
+		if err != nil {
+			return err
+		}
+		if group.RegroupedBy == nil || group.RegroupedBy.TGI != temporary.ID {
+			continue
+		}
+		mark := regroupMark(temporary, group.RegroupedBy.Requestor)
+		if reflect.DeepEqual(mark, group.RegroupedBy) {
+			continue
+		}
+		group.RegroupedBy = mark
+		raw, err := svc.cfg.groupDocument(group, true)
+		if err != nil {
+			return err
+		}
+		doc := *stored
+		doc.XML, doc.Version = raw, stored.Version+1
+		if err := svc.saveDocumentLocked(&doc); err != nil {
+			return err
+		}
+		svc.groupDocs.groups[id] = &doc
 	}
-	return left.TGI == right.TGI && left.Requestor == right.Requestor && slices.Equal(left.Constituents, right.Constituents)
+	return nil
 }
 
 // ------------------------------------------------------------------------------
@@ -255,8 +294,7 @@ func (svc *service) createTemporaryGroup(writer http.ResponseWriter, request *ht
 		writeXCAPError(writer, &xcapError{Status: http.StatusConflict, Element: "uniqueness-failure", Alt: []string{alt}})
 		return
 	}
-	mark := &TemporaryRegroup{TGI: group.ID, Requestor: claims.MCPTTID, Constituents: group.TemporaryConstituents,
-		ProtectMedia: &group.ProtectMedia, ProtectFloor: &group.ProtectFloor}
+	mark := regroupMark(group, claims.MCPTTID)
 	// Step d: every constituent group is checked.
 	steps := []map[string]any{}
 	for _, id := range group.TemporaryConstituents {

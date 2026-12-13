@@ -327,6 +327,14 @@ class Run(Base):
             self.check(case, 'formation', f'{name}: the constituent groups', '7.2.2 p27 c); =6.3.14.3.1/p4/a)1)C)i)-3', both, reply, good=sorted(n.text for n in mark.iter('constituent-MCPTT-group-ID')) == sorted(both))
             self.check(case, 'formation', f'{name}: <protect-media>', '=6.3.14.3.1/p4/a)1)C)i)-5', ('false',), reply, good=mark.findtext('protect-media') == 'false')
             self.check(case, 'formation', f'{name}: the group priority', '=6.3.14.3.1/p4/a)1)C)i)-4', (5,), reply, good=mark.findtext('on-network-group-priority') == '5')
+        # The marks follow a change of the temporary group's document.
+        element = url + '/~~/group/list-service/g:on-network-group-priority?xmlns(g=urn:3gpp:ns:mcpttGroupInfo:1.0)'
+        put, north = self.send([('PUT', element, 'application/xcap-el+xml', '<on-network-group-priority xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0">9</on-network-group-priority>'),
+                                ('GET', self.by_id(self.north))])
+        south = self.send([('GET', self.by_id(self.south))], 'client-c')[0]
+        for name, reply in (('north', north), ('south', south)):
+            good = put['status'] == 200 and reply['status'] == 200 and tree_of(reply['body']).findtext('list-service/on-network-regrouped/on-network-group-priority') == '9'
+            self.check(case, 'formation', f'{name}: a changed group priority', '7.2.11.1', (9,), reply, good=good, note=f'the PUT: {put["status"]}')
         twice = self.send([('POST', url + '2', GMOP, ask(self.temporary.replace('-temp@', '-temp2@'), (self.north,)))])[0]
         self.check(case, 'formation', 'a group already combined', '6.3.14.3.2 p2 a); 6.3.14.3.1 p3', (403,), twice)
         for name, target, ref in (('a regrouped group is not deleted', self.by_id(self.north), '7.2.12.1 p9'),

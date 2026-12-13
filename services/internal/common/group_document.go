@@ -64,6 +64,7 @@ type listServiceXML struct {
 	// <cp:ruleset>: <on-network-allow-getting-member-list> for the members (TS 24.481 clause 7.2.12.1).
 	Ruleset           *rulesetXML          `xml:"urn:ietf:params:xml:ns:common-policy ruleset"`
 	SupportedServices supportedServicesXML `xml:"urn:oma:xml:xdm:extensions supported-services"`
+	GroupPriority     *uint8               `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-group-priority"`
 	InviteMembers     *bool                `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-invite-members,omitempty"`
 	MaxDuration       string               `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-maximum-duration,omitempty"`
 	// TS 24.481 clause 7.2.8: the group call hang timer (T4 of TS 24.380 clause 11.1.3, T1 of TS 24.581 clause 11.1.3) and
@@ -168,26 +169,27 @@ type constituentsXML struct {
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2 and clause 7.2.4.2: the <on-network-regrouped> element.
 type regroupedXML struct {
-	XMLName      xml.Name        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-regrouped"`
-	TGI          string          `xml:"temporary-MCPTT-group-ID,attr"`
-	Requestor    string          `xml:"temporary-MCPTT-group-requestor,attr"`
-	Constituents constituentsXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 constituent-MCPTT-group-IDs"`
-	ProtectMedia *bool           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-media"`
-	ProtectFloor *bool           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-floor-control-signalling"`
+	XMLName       xml.Name        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-regrouped"`
+	TGI           string          `xml:"temporary-MCPTT-group-ID,attr"`
+	Requestor     string          `xml:"temporary-MCPTT-group-requestor,attr"`
+	Constituents  constituentsXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 constituent-MCPTT-group-IDs"`
+	GroupPriority *uint8          `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-group-priority"`
+	ProtectMedia  *bool           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-media"`
+	ProtectFloor  *bool           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-floor-control-signalling"`
 }
 
 // ------------------------------------------------------------------------------
 // Helper: the regroup mark an <on-network-regrouped> element carries.
 func (regrouped regroupedXML) mark() *TemporaryRegroup {
 	return &TemporaryRegroup{TGI: regrouped.TGI, Requestor: regrouped.Requestor, Constituents: regrouped.Constituents.IDs,
-		ProtectMedia: regrouped.ProtectMedia, ProtectFloor: regrouped.ProtectFloor}
+		GroupPriority: regrouped.GroupPriority, ProtectMedia: regrouped.ProtectMedia, ProtectFloor: regrouped.ProtectFloor}
 }
 
 // ------------------------------------------------------------------------------
 // Helper: the <on-network-regrouped> element of a regroup mark.
 func regroupedElement(mark *TemporaryRegroup) regroupedXML {
 	return regroupedXML{TGI: mark.TGI, Requestor: mark.Requestor, Constituents: constituentsXML{IDs: mark.Constituents},
-		ProtectMedia: mark.ProtectMedia, ProtectFloor: mark.ProtectFloor}
+		GroupPriority: mark.GroupPriority, ProtectMedia: mark.ProtectMedia, ProtectFloor: mark.ProtectFloor}
 }
 
 // ------------------------------------------------------------------------------
@@ -501,7 +503,7 @@ func membersWithoutEntry(members []string, list *groupListXML, id func(groupEntr
 // TS 24.481 clause 7.2.2: groupDocument renders a group, already reduced to what the requester may
 // read, as the group document. withList false leaves out <list> (TS 24.481 clause 6.3.16.3).
 func (cfg Config) groupDocument(group Group, withList bool) ([]byte, error) {
-	ls := listServiceXML{URI: group.ID, ProtectMedia: &group.ProtectMedia, ProtectFloor: &group.ProtectFloor,
+	ls := listServiceXML{URI: group.ID, GroupPriority: group.GroupPriority, ProtectMedia: &group.ProtectMedia, ProtectFloor: &group.ProtectFloor,
 		PreconfiguredUseOnly: group.PreconfiguredUseOnly, AudioCutIn: group.AudioCutIn,
 		PermittedArea: groupAreaOf(group.PermittedArea), MandatoryArea: groupAreaOf(group.MandatoryArea)}
 	if group.MultiTalker != nil {
@@ -870,7 +872,7 @@ func parseGroupDocument(raw []byte) (Group, error) {
 	if ls.URI == "" {
 		return Group{}, errors.New("group document without a list-service uri")
 	}
-	group := Group{ID: ls.URI, ProtectMedia: protected(ls.ProtectMedia, ls.MCVideoProtectMedia, ls.MCDataProtectMedia),
+	group := Group{ID: ls.URI, GroupPriority: ls.GroupPriority, ProtectMedia: protected(ls.ProtectMedia, ls.MCVideoProtectMedia, ls.MCDataProtectMedia),
 		ProtectFloor:         protected(ls.ProtectFloor, ls.MCVideoProtectTx, ls.MCDataProtectTx),
 		PreconfiguredUseOnly: ls.PreconfiguredUseOnly, AudioCutIn: ls.AudioCutIn, Members: []string{},
 		PermittedArea: geoAreasOf(ls.PermittedArea), MandatoryArea: geoAreasOf(ls.MandatoryArea)}

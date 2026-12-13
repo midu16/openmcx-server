@@ -142,6 +142,41 @@ func TestGMSGroupDocumentExcludingMembers(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.16.3: the same request at the document's address in the users tree: the owner, who is no member,
+// and a member get it without <list>; another user 403, an address without a document 404.
+func TestGroupDocumentExcludingMembersInUsersTree(test *testing.T) {
+	cfg, key := testConfig(), testKey(test)
+	cfg.Users[0].GroupManagement = &GroupManagementPolicy{Create: true}
+	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
+	send := func(user, method, document, contentType, body string) *httptest.ResponseRecorder {
+		request := bearerRequest(method, groupsAUID+"/users/"+url.PathEscape("sip:alice@mcx.test")+"/"+document,
+			tokenFor(test, cfg, key, user, testNow, cfg.ServerClientID), strings.NewReader(body))
+		request.Header.Set("Content-Type", contentType)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, request)
+		return rr
+	}
+	for name, member := range map[string]string{"one": "sip:bob@mcx.test", "two": "sip:erin@mcx.test"} {
+		document := `<group xmlns="urn:oma:xml:poc:list-service"><list-service uri="sip:` + name + `@mcx.test"><list><entry uri="` + member + `"/></list>` +
+			`<oxe:supported-services xmlns:oxe="urn:oma:xml:xdm:extensions"><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcptt"/></oxe:supported-services></list-service></group>`
+		if rr := send("alice", http.MethodPut, name, groupDocumentMIME, document); rr.Code != http.StatusCreated {
+			test.Fatalf("creation: %d %s", rr.Code, rr.Body.String())
+		}
+	}
+	ask := `<document xmlns="urn:3gpp:ns:mcpttGMOP:1.0"><request><get-excluding-memberlist/></request></document>`
+	for _, testCase := range []struct {
+		user, document string
+		status         int
+	}{{"alice", "one", 200}, {"bob", "one", 200}, {"bob", "two", 403}, {"alice", "none", 404}} {
+		rr := send(testCase.user, http.MethodPost, testCase.document, gmopMIME, ask)
+		if rr.Code != testCase.status || (rr.Code == 200 && (strings.Contains(rr.Body.String(), "sip:bob@") ||
+			!strings.Contains(rr.Body.String(), `uri="sip:one@mcx.test"`) || !strings.HasPrefix(rr.Header().Get("Content-Type"), groupDocumentMIME))) {
+			test.Errorf("%s at %s: %d %s", testCase.user, testCase.document, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2: an uploaded MCData group document without the project extension keeps its MCData elements
 // and the transmit right of its <is-list-member> rule.
 func TestUploadedMCDataGroup(test *testing.T) {

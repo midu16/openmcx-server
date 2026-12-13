@@ -10,6 +10,7 @@
 package common
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -257,7 +258,7 @@ func bearerDenied(writer http.ResponseWriter, withToken bool) {
 // TS 24.481 clause 6.3.3.3: the GMS answers a retrieval of a group document addressed by its group ID (TS 24.481
 // clause 7.2.10.2), reduced to what the authenticated identity may read (TS 24.481 clause 7.2.12.1).
 func (svc *service) getGroupDocument(writer http.ResponseWriter, request *http.Request) {
-	svc.serveGroupDocument(writer, request, true)
+	svc.serveGroupDocument(writer, request, request.PathValue("group"), true)
 }
 
 // ------------------------------------------------------------------------------
@@ -278,24 +279,53 @@ func (svc *service) postGroupDocument(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported_gmop_request"})
 		return
 	}
-	svc.serveGroupDocument(writer, request, false)
+	svc.serveGroupDocument(writer, request, request.PathValue("group"), false)
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 6.3.14.3.1 and 6.3.16.3: an HTTP POST with a GMOP document at an address in the users tree: the
+// retrieval of the group document there without its members, else the forming of a temporary group.
+func (svc *service) postUsersTree(writer http.ResponseWriter, request *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 64<<10))
+	if err != nil {
+		writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "too_large"})
+		return
+	}
+	request.Body = io.NopCloser(bytes.NewReader(raw))
+	exclude, err := gmopGetExcludingMemberList(raw)
+	if err != nil || !exclude || !strings.EqualFold(mediaType(request.Header.Get("Content-Type")), gmopMIME) {
+		svc.createTemporaryGroup(writer, request)
+		return
+	}
+	target, err := svc.usersTarget(request)
+	if err != nil {
+		writeXCAPError(writer, err)
+		return
+	}
+	id := "" // no such document
+	if target.doc != nil && target.selector == "" {
+		id = target.doc.ID
+	}
+	svc.serveGroupDocument(writer, request, id, false)
 }
 
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 6.3.3.3 and clause 6.3.16.3: the GMS serves a group document, with or without its member list,
 // reduced by the authorization policy of TS 24.481 clause 7.2.12.1.
-func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http.Request, withList bool) {
+func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http.Request, id string, withList bool) {
 	claims, ok := svc.authenticateBearer(writer, request)
 	if !ok {
 		return
 	}
-	group, ok := svc.group(request.PathValue("group"))
+	group, ok := svc.group(id)
 	if !ok {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	// The owner and the managers of a document read all of it (TS 24.481 clause 7.2.12.1).
-	if doc, stored := svc.documentOf(group.ID); stored && svc.mayManage(claims.MCPTTID, doc) && withList {
+	doc, stored := svc.documentOf(group.ID)
+	manages := stored && svc.mayManage(claims.MCPTTID, doc)
+	if manages && withList {
 		writeDocument(writer, request, doc.XML, groupDocumentMIME)
 		return
 	}
@@ -311,6 +341,9 @@ func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http
 			own := svc.otherServiceIDs(claims.MCPTTID)
 			readable = onlyMembers(expanded, func(id string) bool { return id == claims.MCPTTID || (id != "" && slices.Contains(own, id)) })
 		}
+	}
+	if manages {
+		readable, ok = group, true
 	}
 	if !ok {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})

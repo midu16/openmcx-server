@@ -78,6 +78,57 @@ func TestXCAPSelectorsAndOperations(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
+// RFC 4825 sections 6.3 and 6.4: attributes of a namespace, by a prefix of the query or "xml": fetched, replaced,
+// created, deleted and used in a predicate; the one without namespace and the same name is another attribute.
+func TestXCAPAttributesWithPrefix(test *testing.T) {
+	root, err := parseXMLTree([]byte(`<a xmlns="urn:a" xmlns:n="urn:n" xmlns:o="urn:a" new="0" n:new="1" o:same="2"><b xml:lang="en"/><b n:id="7"/></a>`))
+	if err != nil {
+		test.Fatal(err)
+	}
+	selector := func(text string) nodeSelector {
+		test.Helper()
+		parsed, err := parseNodeSelector(text, map[string]string{"x": "urn:n", "d": "urn:a"}, "urn:a")
+		if err != nil {
+			test.Fatalf("%s: %v", text, err)
+		}
+		return parsed
+	}
+	get := func(text string) string {
+		_, body, err := xcapFetch(root, selector(text))
+		if err != nil {
+			return err.Error()
+		}
+		return string(body)
+	}
+	for text, want := range map[string]string{`a/@new`: "0", `a/@x:new`: "1", `a/@d:same`: "2", `a/b[1]/@xml:lang`: "en", `a/b[@x:id="7"]/@x:id`: "7"} {
+		if got := get(text); got != want {
+			test.Errorf("%s: %q, not %q", text, got, want)
+		}
+	}
+	if created, err := xcapPut(root, selector(`a/@x:new`), []byte("3")); err != nil || created {
+		test.Errorf("replaced: %v %v", created, err)
+	}
+	if created, err := xcapPut(root, selector(`a/b[1]/@x:more`), []byte("4")); err != nil || !created {
+		test.Errorf("created: %v %v", created, err)
+	}
+	// What is written reads back the same, the attribute in the namespace of the root too.
+	if root, err = parseXMLTree(root.serialize()); err != nil {
+		test.Fatal(err)
+	}
+	if get(`a/@x:new`) != "3" || get(`a/b[1]/@x:more`) != "4" || get(`a/@d:same`) != "2" || get(`a/@new`) != "0" {
+		test.Errorf("after the changes: %s", root.serialize())
+	}
+	if err := xcapDelete(root, selector(`a/@x:new`)); err != nil || get(`a/@new`) != "0" || get(`a/@x:new`) == "3" {
+		test.Errorf("deleted: %v %s", err, root.serialize())
+	}
+	for _, text := range []string{`a/@u:new`, `a/b[@u:id="7"]`, `a/@`, `a/@x:`, `a/@x:y:z`} {
+		if _, err := parseNodeSelector(text, map[string]string{"x": "urn:n"}, "urn:a"); err == nil || err.(*xcapError).Status != 400 {
+			test.Errorf("%s: %v", text, err)
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
 // The XCAP writes of the GMS on group documents: creation in the creator's own users tree and its refusal without
 // the right (TS 24.481 clause 6.3.2.3 steps b and c, with the <uniqueness-failure> and <alt-value> of step c),
 // element creation (clause 6.3.6.3) seen by the servers, attribute fetch by a member (clause 6.3.11.3), the

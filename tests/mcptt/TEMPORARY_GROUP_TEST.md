@@ -28,6 +28,7 @@ Back to the [MCPTT test index](../MCPTT_TEST.md).
 | The members learn of a temporary group through the regroup notice of TS 24.379 §16.2.4.1. The notice names the temporary group as its own preconfigured group. The client then reads the temporary group's document from the GMS. | TS 24.481 lets a GMC learn of it from its subscription to a constituent group's document. The notice reuses the path of the preconfigured regroup, which the client already follows. |
 | A group is combined into one temporary group at a time. | The schema allows several `<on-network-regrouped>` elements, but TS 24.379 §16.2.4.1 step 2a refuses a group already regrouped. |
 | A temporary group whose document names no priorities takes the priority policy of its first constituent group that has one. | `<on-network-group-priority>` is optional in the temporary group's document, and the members' clients send their provisioned Resource-Priority. |
+| The priority (`<on-network-group-priority>`) and protection of a temporary group are in the `<on-network-regrouped>` mark of each constituent group, and a change of the temporary group's document changes the marks (TS 24.481 §6.3.14.3.1, §7.2.11.1). No server applies the priority value. | The specifications define no procedure that uses it. |
 | The node selector uses the `mcpttgi` prefix without an `xmlns()` query. | The HTTP proxies relay the path only. The owning GMS matches the selector by its element name and attribute. |
 
 ### Client commands
