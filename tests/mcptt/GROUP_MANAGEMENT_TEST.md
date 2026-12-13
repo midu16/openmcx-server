@@ -151,6 +151,10 @@ while that service restarts. CFG-03 and CFG-04 revoke a right by setting its `<c
 
 ### Service configuration (SC-01 to SC-05)
 
+The `stored-settings` lab (`--private-call --priority --protected --mcdata --mcvideo --group-management`) runs
+`stored_settings_scenario.py`: ST-01 to ST-10 store a document with one setting changed and measure its effect on a call
+(the list is in the script's header).
+
 The `service-config` lab (`--private-call --mcdata --mcvideo --group-management`) runs `service_config_scenario.py`:
 the servers follow their service configuration documents (TS 24.484 V19.6.0 §6.3.13.2.3, §6.3.3.2.3) while client-a,
 the administrator, replaces them (§6.3.4.3).

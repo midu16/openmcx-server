@@ -675,6 +675,14 @@ LABS = [
         ['service_config_scenario'],
         ['common', 'mcdata', 'mcptt', 'mcvideo'],
     ),
+    # TS 24.484 and TS 24.481: the settings of the stored documents change what the servers and the client do.
+    lab(
+        'stored-settings',
+        'single',
+        ['--private-call', '--priority', *KEYS, '--mcdata', '--mcvideo', '--group-management'],
+        ['stored_settings_scenario'],
+        ['common', 'mcdata', 'mcptt', 'mcvideo'],
+    ),
     # TS 24.481 clause 6.3.13.2.2: the MCData server subscribing to group documents.
     lab(
         'group-management-mcdata',

@@ -553,6 +553,12 @@ the server's `mcvideo` configuration block. Floor Ack retransmission of the serv
 8.2.13) is per leg in `FloorAckRetry`, run by `retry_floor_messages`; `floor_ack: false` in the `mcptt` block turns
 the acknowledgement request off.
 
+The call values of the service configuration document (hang times, maximum durations, emergency limits, priority levels,
+MCVideo T2, T3, T4, C2 and C4) are `call_settings` of the polled values (`parse_service_call_settings`,
+`McServer::call_settings`); a value of the document stands before the server's own configuration, and a group document's
+before both. The elements nothing applies are listed in `settings_effect.go`: add an element there, or remove it when a
+function starts to apply it. `stored_settings_scenario.py` (lab `stored-settings`) measures the effect of each setting.
+
 Call-level timers are not in the arbitrator: T4 (Inactivity) and the maximum call duration (TNG3, or the private call
 timer) are in `McServer::supervise_call_timers` (`src/server/server.cpp`), with `inactivity_timeout_ms` and
 `maximum_duration_ms` of the call policy.

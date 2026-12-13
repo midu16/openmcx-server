@@ -704,7 +704,7 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   (`<selected-user-profile-index>`) is stored and does not change the rights the servers apply, so there is nothing to
   mark with `<Pre-selected-indication>` (TS 24.484 §8.3.2.6, §9.3.2.6; TS 24.379 §7.3.3 steps 11 and 12).
 - **Values the CMS fills in.** A user profile has every mandatory element of TS 24.484 §8.3.2.1, §9.3.2.1 and
-  §10.3.2.1. Where the configuration has no value: `<MaxAffiliationsN2>` 4294967295 is no limit, a private recipient
+  §10.3.2.1. Where the configuration has no value: `<MaxAffiliationsN2>` and `<MaxSimultaneousCallsN6>` 4294967295 are no limit, a private recipient
   "UsePreConfigured" with an empty `<uri-entry>` is no recipient, and the `<alias-entry>` is the user name. With MCX
   Admin the `<FileDistribution>` list names only the user, not the users who may release anyone's distribution. An
   uploaded document is served as it was uploaded, without additions.
@@ -723,9 +723,31 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
     `<allow-to-share-location-information>` may name users. In a stored MCData profile the right to cancel a group
     emergency and the users who may release any distribution (`<FileDistribution>`) are not applied: they stay as
     configured.
-  - In a stored MCVideo profile an element no server applies (`<allow-private-call-media-protection>`,
-    `<allow-recommend-to-affiliate-other-users>` and others) has no effect, and `<MCVideoGroupInfo>` does not change the
-    groups: the group documents decide the members. `<allow-private-call-participation>` counts only when it is "false".
+  - In a stored MCVideo profile `<MCVideoGroupInfo>` does not change the groups: the group documents decide the
+    members. `<allow-private-call-participation>` counts only when it is "false".
+- **Settings that are stored and change nothing.** They are accepted, as other vendors' documents have them and some
+  schemas require them, and the CMS or the GMS names those that a change adds in the event `settings_without_effect`:
+  - Features that are not there: `<allow-presence-status>`, `<allow-request-presence>`,
+    `<allow-query-availability-for-private-calls>`, `<allow-enable-disable-user>`, `<allow-enable-disable-UE>`.
+  - No procedure of the service specifications uses them: `<allow-imminent-peril-change>`,
+    `<allow-transmit-during-override>`, `<allow-listen-both-overriding-and-overridden>`,
+    `<RelativePresentationPriority>`, the `<broadcast-group>` hierarchy levels and the groups' `level-within-…`,
+    `<time-warning>`, `<hang-time-warning>`, `<max-user-request-time>`, the groups' `…on-network-group-priority` and
+    `<preferred-voice-encodings>` (every endpoint here uses AMR-WB).
+  - `<allow-create-group-broadcast-group>` and `<allow-create-user-broadcast-group>`: the GMS does not read the
+    profiles; a user's `group_management.create` is the right to create any group.
+  - Timers of functions that are not there: T11 and T12 (dual floor), and the MCVideo reception timers and counters
+    T6, C6, C7, T11, C11, `<reception-hang-time>` and `<on-network-reception-hang-timer>`.
+  - Not named in the event: the off-network parts, the MBMS timers, and T55, T56, C55 and C56.
+- **Limits of the settings that are applied.**
+  - `<MaxSimultaneousCallsN6>` counts the group calls a participating function serves for the user; emergency and
+    imminent peril calls are exempt. The Linux client takes part in one call at a time and never reaches a limit above
+    it. **A user profile stored with an earlier version can carry the value 1 the CMS then wrote everywhere; it is now
+    the limit.**
+  - The emergency limits: without `<private-cancel-timeout>` the emergency state of a private call has no time limit;
+    without a group timeout and `<group-time-limit>` a group's one ends after 5 minutes, as before.
+  - A protected call of this system protects the media and the floor control, so a profile that denies either refuses
+    the protected call.
 - **Parts of a document.** An element, an attribute or the namespace bindings of a document are read, stored and deleted
   with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
   document, which then has no comments and other namespace prefixes. An attribute with a prefix (`xml:lang`) cannot be
