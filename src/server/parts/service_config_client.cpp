@@ -25,6 +25,15 @@ std::string service_config_auid(const ServiceProfile &svc) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: "service-config.xml", "mcvideo-service-config.xml" and
+// "mcdata-service-config.xml".
+std::string service_config_document_name(std::string_view auid) {
+  if (auid == "org.3gpp.mcvideo.service-config") return "mcvideo-service-config.xml";
+  if (auid == "org.3gpp.mcdata.service-config") return "mcdata-service-config.xml";
+  return "service-config.xml";
+}
+
+//------------------------------------------------------------------------------
 Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
   // The document's namespace is the service's (parse_service_floor_control and parse_mcdata_file_availability check
   // it for MCPTT and MCData; MCVideo by its server protection element below).
@@ -65,7 +74,7 @@ std::string service_config_subscription_uri(const std::string &cms_psi, const Se
 
 //------------------------------------------------------------------------------
 bool xcap_diff_names_service_config(std::string_view body, const ServiceProfile &svc) {
-  const auto wanted = service_config_auid(svc) + "/global/" + service_config_document_name;
+  const auto wanted = service_config_auid(svc) + "/global/" + service_config_document_name(service_config_auid(svc));
   for (auto at = body.find("<document"); at != std::string_view::npos; at = body.find("<document", at + 1)) {
     const auto end = body.find('>', at);
     const auto element = body.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
@@ -186,7 +195,7 @@ void ServiceConfigClient::retrieve(std::uint64_t now) {
   const bool known = !values_.is_null();
   const auto &common = cfg_.at("common");
   const auto uri = common.at("cms").get<std::string>() + "/xcap-root/" + service_config_auid(svc_) + "/global/" +
-                   service_config_document_name;
+                   service_config_document_name(service_config_auid(svc_));
   ++retrievals_;
   try {
     std::map<std::string, std::string> headers{{"Accept", "application/vnd.3gpp." + std::string(svc_.name) +

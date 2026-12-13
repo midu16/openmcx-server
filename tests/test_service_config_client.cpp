@@ -183,7 +183,7 @@ void NotifyNamesTheDocument() {
            documents + "</xcap-diff>";
   };
   assert(xcap_diff_names_service_config(
-      diff("<document sel=\"org.3gpp.mcvideo.service-config/global/service-config.xml\" new-etag=\"a\"/>"),
+      diff("<document sel=\"org.3gpp.mcvideo.service-config/global/mcvideo-service-config.xml\" new-etag=\"a\"/>"),
       mcvideo_service));
   assert(xcap_diff_names_service_config(
       diff("<document new-etag=\"b\" sel=\"/org.3gpp.mcptt.service-config/global/service%2Dconfig.xml\"/>"),
@@ -193,7 +193,7 @@ void NotifyNamesTheDocument() {
   assert(!xcap_diff_names_service_config(
       diff("<document sel=\"org.3gpp.mcdata.user-profile/users/sip:a@x/service-config.xml\"/>"), mcdata_service));
   assert(!xcap_diff_names_service_config(
-      diff("<document sel=\"xorg.3gpp.mcdata.service-config/global/service-config.xml\"/>"), mcdata_service));
+      diff("<document sel=\"xorg.3gpp.mcdata.service-config/global/mcdata-service-config.xml\"/>"), mcdata_service));
   assert(!xcap_diff_names_service_config(diff(""), mcdata_service));
 }
 } // namespace

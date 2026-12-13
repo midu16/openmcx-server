@@ -118,10 +118,13 @@ func trimMixed(node *xmlNode) {
 	}
 }
 
+// The namespace of the prefix "xml" (xml:lang).
+const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
+
 // ------------------------------------------------------------------------------
 // Helper: serialize writes the tree with one prefix per namespace, declared on the root.
 func (node *xmlNode) serialize() []byte {
-	prefixes := map[string]string{node.Name.Space: ""}
+	prefixes := map[string]string{xmlNamespace: "xml", node.Name.Space: ""}
 	var collect func(*xmlNode)
 	collect = func(element *xmlNode) {
 		for _, space := range append([]string{element.Name.Space}, attrSpaces(element)...) {
@@ -142,6 +145,9 @@ func (node *xmlNode) serialize() []byte {
 		buffer.WriteString("<" + name)
 		if root {
 			for _, binding := range sortedPrefixes(prefixes) {
+				if binding.space == xmlNamespace {
+					continue // bound by definition, never to another prefix (Namespaces in XML 1.0 section 3)
+				}
 				if binding.prefix == "" {
 					buffer.WriteString(` xmlns="` + escapeAttr(binding.space) + `"`)
 				} else {

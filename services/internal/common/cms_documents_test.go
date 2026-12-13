@@ -190,7 +190,7 @@ func TestCMSDeletedDocumentsAreIndependent(test *testing.T) {
 func TestCMSDeleteServiceConfiguration(test *testing.T) {
 	run := newCMSTest(test, testConfig())
 	for auid := range serviceConfigScopes {
-		path := auid + "/global/service-config.xml"
+		path := auid + "/global/" + serviceConfigName(auid)
 		mime := "application/vnd." + strings.ReplaceAll(strings.TrimPrefix(auid, "org."), ".service-config", "-service-config+xml")
 		document := run.want(200, "GET", path, run.alice, "", "")
 		if body := run.want(409, "DELETE", path, run.bob, "", ""); !strings.Contains(body, "constraint-failure") {

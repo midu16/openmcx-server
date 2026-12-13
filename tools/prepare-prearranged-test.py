@@ -534,6 +534,8 @@ def add_group_management(fixture):
             user['config_management'] = True
         if user['mcptt_id'] == ids['client-b']:
             user.setdefault('group_management', {})['manage'] = [group]
+            # Changes the <alias-entry> elements of its own profiles (TS 24.484 clauses 8.3.2.11, 9.3.2.11, 10.3.2.11).
+            user['alias_management'] = True
     site_file.write_text(json.dumps(site, indent=2) + '\n')
 
 

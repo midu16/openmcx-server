@@ -66,7 +66,7 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 	if !ok || !requireScope(writer, claims, scopeVideoConfig) {
 		return
 	}
-	if !svc.configManager(claims.MCPTTID) {
+	if !svc.mayStoreDocument(request, claims) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}

@@ -92,7 +92,7 @@ func (svc *service) routesGMS(mux *http.ServeMux) {
 // MCData user profile documents (application unique IDs) and the internal user routes.
 func (svc *service) routesCMS(mux *http.ServeMux) {
 	documents := http.NewServeMux()
-	mux.HandleFunc("/xcap-root/", svc.checkCMSDocumentURI(documents))
+	mux.HandleFunc("/xcap-root/", svc.checkCMSDocumentURI(svc.cmsNodes(documents)))
 	// The AUID "org.3gpp.mcptt.user-profile" (TS 24.484 clause 8.3.2.2) and the document
 	// mcptt-user-profile-<index>.xml (clause 8.3.1A).
 	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
@@ -400,7 +400,7 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	id := request.PathValue("mcpttID")
-	if !svc.configManager(claims.MCPTTID) {
+	if !svc.mayStoreDocument(request, claims) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}

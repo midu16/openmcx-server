@@ -109,7 +109,7 @@ SipResponse McServer::server_config_subscribe(const SipMessage &message, const s
     response.status_code = 404;
     return response;
   }
-  return config_subscribe(message, identity, {ConfigDocument{*auid, {}, "service-config.xml"}});
+  return config_subscribe(message, identity, {ConfigDocument{*auid, {}, service_config_document_name(*auid)}});
 }
 
 //------------------------------------------------------------------------------

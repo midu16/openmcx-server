@@ -29,7 +29,7 @@ namespace mcx {
 // TS 24.484 clauses 8.4.2.2, 9.4.2.2 and 10.4.2.2: the AUID of the service's service configuration document, and
 // clause 8.4.2.8 (9.4.2.8, 10.4.2.8): its name in the global tree of the XCAP root.
 std::string service_config_auid(const ServiceProfile &svc);
-inline constexpr const char *service_config_document_name = "service-config.xml";
+std::string service_config_document_name(std::string_view auid);
 
 //------------------------------------------------------------------------------
 // The values of a service configuration document of the service that the server applies, as JSON:
@@ -48,7 +48,7 @@ std::string service_config_subscription_uri(const std::string &cms_psi, const Se
 
 //------------------------------------------------------------------------------
 // RFC 5875 section 4: whether an xcap-diff document names the service's configuration document (a <document> whose
-// "sel" is <auid>/global/service-config.xml).
+// "sel" is <auid>/global/<service_config_document_name>).
 bool xcap_diff_names_service_config(std::string_view body, const ServiceProfile &svc);
 
 //------------------------------------------------------------------------------
@@ -57,7 +57,7 @@ bool xcap_diff_names_service_config(std::string_view body, const ServiceProfile 
 // P-Asserted-Service and in the Contact's g.3gpp.icsi-ref), refreshes the subscription in its dialog and retrieves the
 // document when a NOTIFY names it; without, or while no subscription stands, it retrieves the document every
 // <service>.configuration_poll_ms (5 s). Each retrieval is an XCAP GET of <common.cms>/xcap-root/<auid>/global/
-// service-config.xml with the server's credentials, conditional on the entity tag of the last one (RFC 4825 section
+// <service_config_document_name> with the server's credentials, conditional on the entity tag of the last one (RFC 4825 section
 // 7.11). Until the first document, the retrieval and the subscription are retried every 2 s; a failed one keeps the
 // last known values and is retried.
 class ServiceConfigClient {

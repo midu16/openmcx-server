@@ -273,7 +273,7 @@ func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter,
 		if user, ok := svc.siteUser("mcptt_id", xui); ok && status == http.StatusOK {
 			name = profileDocumentName(user.profileIndex())
 		}
-	case xui == "" && name == serviceConfigDocument:
+	case xui == "" && serviceConfigReadName(auid, name):
 		if document, _, _, ok := svc.serviceConfigDocument(auid); ok {
 			raw, status = document, http.StatusOK
 		}

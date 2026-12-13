@@ -726,6 +726,18 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   - In a stored MCVideo profile an element no server applies (`<allow-private-call-media-protection>`,
     `<allow-recommend-to-affiliate-other-users>` and others) has no effect, and `<MCVideoGroupInfo>` does not change the
     groups: the group documents decide the members. `<allow-private-call-participation>` counts only when it is "false".
+- **Parts of a document.** An element, an attribute or the namespace bindings of a document are read, stored and deleted
+  with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
+  document, which then has no comments and other namespace prefixes. An attribute with a prefix (`xml:lang`) cannot be
+  named; its element can. A new element whose place the request leaves open goes where the schema allows it.
+- **A user's own aliases.** §8.3.2.11, §9.3.2.11 and §10.3.2.11 let the user change the `<alias-entry>` elements of its
+  profile if the Access Permissions document of OMA XDM has `<allow-any-operation-own-data>`. There is no such document
+  here: the user's `alias_management` in the configuration is that rule (default: not allowed). The stored aliases are
+  lost, like any stored profile, when the user's configuration changes.
+- **Names of the service configuration documents.** They are `service-config.xml`, `mcvideo-service-config.xml` and
+  `mcdata-service-config.xml` (§8.4.2.8, §9.4.2.8, §10.4.2.8). The CMS also answers a GET of `service-config.xml` for
+  MCVideo and MCData, which earlier servers and clients, and the Android client, ask for. Servers and Linux clients of
+  this version need a CMS of this version: update the CMS first.
 - **Service configuration at the servers.** The MCVideo and MCData servers subscribe to their service configuration
   documents and retrieve them as TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3 specify; these deviations remain:
   - The MCPTT server is the SIP front of the CMS (it answers the servers' subscriptions, clause 6.3.13.3.2.4), so it

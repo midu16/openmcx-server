@@ -128,7 +128,7 @@ def main():
     generated = args.compose.resolve().parent / 'generated'
     cfg = json.loads((generated / 'client-a.json').read_text())
     cms = cfg['endpoints']['cms']
-    urls = {service: f'{cms}/org.3gpp.{service}.service-config/global/service-config.xml' for service in SERVICES}
+    urls = {service: f'{cms}/org.3gpp.{service}.service-config/global/{"" if service == "mcptt" else service + "-"}service-config.xml' for service in SERVICES}
     mimes = {service: f'application/vnd.3gpp.{service}-service-config+xml' for service in SERVICES}
     checks, observations = [], {}
     result = dict(scenario='service-config', passed=False, checks=checks, observations=observations)

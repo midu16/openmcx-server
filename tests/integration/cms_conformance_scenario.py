@@ -19,7 +19,7 @@ import re
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from verdicts import Verdicts
 from xcap_probe import xcap
@@ -47,6 +47,12 @@ R14 = XSD.read_text().split('name="tc-timers-counters-R14Type"', 1)[1].split('</
 # the dash of clause 5.2 that asks for a procedure, by the clause of the procedure
 ROLES = {'6.2.4.1': 3, '6.3.1.2': 4, '6.3.2.3': 5, '6.3.3.3': 6, '6.3.4.3': 7, '6.3.5.3': 8, '6.3.6.3': 9, '6.3.7.3': 10}
 ROLES |= {'6.3.8.3': 11, '6.3.9.3': 12, '6.3.10.3': 13, '6.3.11.3': 14, '6.3.12.3': 15, '6.3.13.3.2.2': 16}
+
+
+# ------------------------------------------------------------------------------
+def service_config_name(service):
+    """The name of the service configuration document (8.4.2.8, 9.4.2.8, 10.4.2.8)."""
+    return 'service-config.xml' if service == 'mcptt' else f'{service}-service-config.xml'
 
 
 # ------------------------------------------------------------------------------
@@ -240,7 +246,7 @@ class Run:
                 out.setdefault(f'{service}.ue-config', dict(clause=f'{clause}.2.2', urls={}))['urls'][role] = (
                     f'{base}.ue-config/users/{xui}/{quote(ue[0], safe="")}'
                 )
-            out[f'{service}.service-config'] = dict(clause=f'{clause}.4.2', urls={'client-a': f'{base}.service-config/global/service-config.xml'})
+            out[f'{service}.service-config'] = dict(clause=f'{clause}.4.2', urls={'client-a': f'{base}.service-config/global/{service_config_name(service)}'})
         xui = quote(self.ids['client-a']['mcptt'], safe='')
         out['mcs.location-user-config'] = dict(clause='7.4.2', urls={'client-a': f'{self.cms}/org.3gpp.mcs.location-user-config/users/{xui}/location-user-config-1.xml'})
         device = quote((self.site['users'][0].get('ues') or ['urn:uuid:277e3711-2baa-49d0-afc5-d941ad318056'])[0], safe='')
@@ -288,7 +294,7 @@ class Run:
 
         # Names of the service configuration documents (8.4.2.8, 9.4.2.8, 10.4.2.8).
         for service, (clause, _) in SERVICES.items():
-            name = 'service-config.xml' if service == 'mcptt' else f'{service}-service-config.xml'
+            name = service_config_name(service)
             reply = self.send([('GET', f'{self.cms}/org.3gpp.{service}.service-config/global/{name}')])[0]
             self.out.check('CMS.1', 'document names', f'{service}: the service configuration document is {name}', f'{TS}{clause}.4.2.8 p1', reply['status'] == 200, 200, show(reply))
             name = f'{service}-user-profile-1.xml'
@@ -398,9 +404,12 @@ class Run:
         if attribute is None:
             holder, attribute = f'{path}/{quote(element)}', next(iter(root.find(element).attrib))
         text = re.search(rf'<{re.escape(element)}[ >].*?</{re.escape(element)}>', body, re.S)
-        xml = text.group(0).replace(f'<{element}', f'<{element} xmlns="{self.namespace(key)}"', 1) if text else f'<{element}/>'
+        space = re.match(r'\{([^}]*)\}', ET.fromstring(body).tag).group(1)  # the document's (see retrieval)
+        xml = text.group(0).replace(f'<{element}', f'<{element} xmlns="{space}"', 1) if text else f'<{element}/>'
         value = (root if holder == path else root.find(element)).attrib[attribute]
-        node, attr = f'{at}{path}/{quote(element)}', f'{at}{holder}/@{attribute}'
+        # A node selector selects one element (RFC 4825 section 6.3): the first of several.
+        several = quote('[1]') if len(root.findall(element)) > 1 else ''
+        node, attr = f'{at}{path}/{quote(element)}{several}', f'{at}{holder}/@{attribute}'
         for name, ref, want, request, kind in (
             (f'GET of the element <{element}>', '6.3.8.3 p1', (200,), ('GET', node), 'application/xcap-el+xml'),
             (f'GET of the attribute {attribute}', '6.3.11.3 p1', (200,), ('GET', attr), 'application/xcap-att+xml'),
@@ -411,13 +420,63 @@ class Run:
             reply = self.send([request])[0]
             good = reply['status'] in want and (kind is None or reply['headers'].get('content-type', '').split(';')[0] == kind)
             check(name, ref, want, reply, case='CMS.4', good=good)
-        # Deletion of an optional node; RFC 4825 answers 409 when the document would no longer conform.
-        optional = {'user-profile': 'ProfileName', 'service-config': f'service-configuration-params/{"on-network" if "mcptt" not in key else "on-network/transmit-time"}'}.get(key.split('.', 1)[1])
-        if optional:
-            reply = self.send([('DELETE', f'{at}{path}/{optional}')])[0]
-            check(f'DELETE of the element <{optional}>', '6.3.7.3 p1', (200,), reply, case='CMS.4')
+        # Deletion of an element the document can do without: 409 is right for the others (RFC 4825 section 8.4).
+        optional, reply, after = None, None, None
+        for optional in self.single_elements(body):
+            target = at + optional
+            reply = self.send([('DELETE', target)])[0]
+            if reply['status'] != 409:
+                after = self.send([('GET', target)])[0]
+                break
+        if reply:
+            good = reply['status'] == 200 and after and after['status'] == 404
+            check(f'DELETE of the element {unquote(optional.split("?")[0])}', '6.3.7.3 p1', (200,), reply, case='CMS.4', good=good)
         reply = self.send([('DELETE', attr)])[0]
         check(f'DELETE of the attribute {attribute}', '6.3.10.3 p1', (200, 409), reply, case='CMS.4', note='a mandatory attribute: 409 is right (RFC 4825 section 8.2.5)')
+
+    # ------------------------------------------------------------------------------
+    @staticmethod
+    def single_elements(body):
+        """The node selectors, with the query that binds their prefixes, of the elements whose path selects one."""
+        root = ET.fromstring(body)
+        own, prefixes, selectors = root.tag.split('}')[0] + '}', {}, []
+
+        def step(tag):
+            space, name = tag[1:].split('}')
+            return name if tag.startswith(own) else f'{prefixes.setdefault(space, f"p{len(prefixes)}")}:{name}'
+
+        def walk(node, path):
+            for child in node:
+                if len(node.findall(child.tag)) == 1:
+                    selectors.append(f'{path}/{step(child.tag)}')
+                    walk(child, selectors[-1])
+
+        walk(root, step(root.tag))
+        query = ''.join(f'xmlns({prefix}={space})' for space, prefix in prefixes.items())
+        return [quote(selector) + (f'?{quote(query)}' if query else '') for selector in selectors]
+
+    # ------------------------------------------------------------------------------
+    def own_aliases(self):
+        """CMS.4: the user of a profile, no administrator, changes its <alias-entry> elements (x.3.2.11 1)) and nothing else."""
+        for service, (clause, _) in SERVICES.items():
+            key, root = f'{service}.user-profile', f'{service}-user-profile'
+            url = self.docs[key]['urls'].get('client-b')
+            entry = f'{url}/~~/{root}/Common/UserAlias/alias-entry' + quote('[@index="9"]')
+            kind = 'application/xcap-el+xml'
+            made, changed, read, gone, other = self.send(
+                [
+                    ('PUT', entry, kind, '<alias-entry index="9">Falcon</alias-entry>'),
+                    ('PUT', entry, kind, '<alias-entry index="9">Night Falcon</alias-entry>'),
+                    ('GET', entry),
+                    ('DELETE', entry),
+                    ('PUT', f'{url}/~~/{root}/ProfileName', kind, '<ProfileName>other</ProfileName>'),
+                ],
+                role='client-b',
+            )
+            good = (made['status'], changed['status'], gone['status']) == (201, 200, 200) and '>Night Falcon<' in read['body']
+            got = '; '.join(show(reply) for reply in (made, changed, read, gone))
+            self.out.check('CMS.4', key, f'{key}: the user creates, changes and deletes its own <alias-entry>', f'{TS}{clause}.3.2.11 p1 1)', good, '201; 200; 200; 200', got)
+            self.out.check('CMS.4', key, f'{key}: the user changes no other element', f'{TS}{clause}.3.2.11 p1', other['status'] == 403, 403, show(other))
 
     # ------------------------------------------------------------------------------
     def refused(self, case, key, name, ref, body, url=None, error='constraint-failure', role='client-a', note=''):
@@ -664,7 +723,7 @@ def main():
     args.verdicts = args.verdicts or args.artifacts / 'cms-verdicts'
     run = Run(args)
     broken = None
-    for part in (run.retrieval, run.operations, run.profiles, run.service_configs, run.ue_configs, run.subscriptions):
+    for part in (run.retrieval, run.operations, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.subscriptions):
         try:
             part()
         except Exception as error:  # the other parts still run

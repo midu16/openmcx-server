@@ -296,7 +296,7 @@ func (svc *service) cmsAdministrator(writer http.ResponseWriter, request *http.R
 	if scope != "" && !requireScope(writer, claims, scope) {
 		return claims, false
 	}
-	if !svc.configManager(claims.MCPTTID) {
+	if !svc.mayStoreDocument(request, claims) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return claims, false
 	}
@@ -423,11 +423,11 @@ func (svc *service) deleteServiceConfig(writer http.ResponseWriter, request *htt
 	if !ok {
 		return
 	}
-	if _, known := serviceConfigScopes[auid]; !known || request.PathValue("document") != serviceConfigDocument {
+	if _, known := serviceConfigScopes[auid]; !known || request.PathValue("document") != serviceConfigName(auid) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
-	doc := cmsDocument{key: cmsDocumentKey(auid, "global", serviceConfigDocument), generated: true}
+	doc := cmsDocument{key: cmsDocumentKey(auid, "global", serviceConfigName(auid)), generated: true}
 	doc.current, _, _, _ = svc.serviceConfigDocument(auid)
 	svc.serviceConfigMu.RLock()
 	_, doc.stored = svc.serviceConfigDocs[auid]

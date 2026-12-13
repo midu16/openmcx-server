@@ -12,7 +12,7 @@ Checks, for each --server PSI:
     6.3.13.2.3 a)); the server's PSI in the P-Asserted-Identity (item b); the MCPTT ICSI in a P-Asserted-Service header
     field (item c) and in the g.3gpp.icsi-ref media feature tag of the Contact (item d);
   - the SUBSCRIBE answered 200 (clause 6.3.13.3.2.4: the MCPTT server acts as notifier);
-  - NOTIFYs of that subscription (RFC 5875) naming <auid>/global/service-config.xml, all answered 200; with
+  - NOTIFYs of that subscription (RFC 5875) naming <auid>/global/<document name>, all answered 200; with
     --changes N, at least N + 1 distinct entity tags notified (the full state, then each change).
 
 Self-contained (no tshark); reuses the SIP reassembly of verify_private_call.py.
@@ -75,7 +75,7 @@ def main():
     for server in args.server:
         service = server.split(':', 1)[1].split('@')[0]
         wanted = f'org.3gpp.{service}.service-config'
-        document = f'{wanted}/global/service-config.xml'
+        document = f'{wanted}/global/{"" if service == "mcptt" else service + "-"}service-config.xml'
         subscriptions, faults = {}, []
         for message in messages:
             if not (

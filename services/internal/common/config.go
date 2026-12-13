@@ -200,6 +200,9 @@ type User struct {
 	// An MC service administrator's right to update other users' configuration
 	// management documents (TS 24.484 clause 6.3.4, "authorized" by local policy).
 	ConfigManagement bool `json:"config_management,omitempty"`
+	// The user may change the <alias-entry> elements of its own user profile documents (TS 24.484 clauses 8.3.2.11,
+	// 9.3.2.11 and 10.3.2.11: the <allow-any-operation-own-data> rule).
+	AliasManagement bool `json:"alias_management,omitempty"`
 	// "user-profile-index" of the user's profile (TS 24.484 clause 8.3.2.1); 1 when absent.
 	ProfileIndex int `json:"profile_index,omitempty"`
 	// The instance IDs (TS 23.003 clause 13.8) of the user's MCPTT UEs, each with its MCPTT UE configuration

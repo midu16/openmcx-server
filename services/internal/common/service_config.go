@@ -610,15 +610,34 @@ var serviceConfigScopes = map[string]string{"org.3gpp.mcptt.service-config": sco
 	"org.3gpp.mcvideo.service-config": scopeVideoConfig, "org.3gpp.mcdata.service-config": scopeDataConfig}
 
 // ------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: the name of the service configuration document of an AUID.
+func serviceConfigName(auid string) string {
+	switch auid {
+	case "org.3gpp.mcvideo.service-config":
+		return "mcvideo-service-config.xml"
+	case "org.3gpp.mcdata.service-config":
+		return "mcdata-service-config.xml"
+	}
+	return serviceConfigDocument
+}
+
+// ------------------------------------------------------------------------------
+// Helper: whether a service configuration document is read under this name: its own, or "service-config.xml", which
+// this system used for all three services and earlier clients still ask for. It is stored and deleted under its own.
+func serviceConfigReadName(auid, name string) bool {
+	return name == serviceConfigName(auid) || name == serviceConfigDocument
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.8, 8.4.2.9 and 6.3.3.3: getServiceConfig: every authenticated MC service user reads the
-// service configuration document at CMSXCAPROOTURI/<AUID>/global/service-config.xml, under the configuration
+// service configuration document at CMSXCAPROOTURI/<AUID>/global/<name> (serviceConfigName), under the configuration
 // management scope of the document's MC service (TS 33.180 clause 5.1.3.1); so does an MC service server (clause
 // 6.3.3.2.3, "an MCS Server"), authenticated by the servers' client credentials (clause 6.2.4.1: the CMS's authorized
 // MCS servers, HTTP Basic as on the internal interface).
 func (svc *service) getServiceConfig(writer http.ResponseWriter, request *http.Request) {
 	if svc.internalAuthorized(request) {
 		raw, mime, _, ok := svc.serviceConfigDocument(request.PathValue("auid"))
-		if !ok || request.PathValue("document") != serviceConfigDocument {
+		if !ok || !serviceConfigReadName(request.PathValue("auid"), request.PathValue("document")) {
 			writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 			return
 		}
@@ -633,7 +652,7 @@ func (svc *service) getServiceConfig(writer http.ResponseWriter, request *http.R
 		return
 	}
 	raw, mime, _, ok := svc.serviceConfigDocument(request.PathValue("auid"))
-	if !ok || request.PathValue("document") != serviceConfigDocument {
+	if !ok || !serviceConfigReadName(request.PathValue("auid"), request.PathValue("document")) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
@@ -674,7 +693,7 @@ func (svc *service) putServiceConfig(writer http.ResponseWriter, request *http.R
 	}
 	auid := request.PathValue("auid")
 	scope, known := serviceConfigScopes[auid]
-	if !known || request.PathValue("document") != serviceConfigDocument {
+	if !known || request.PathValue("document") != serviceConfigName(auid) {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
