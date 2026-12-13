@@ -193,6 +193,15 @@ class Run(Base):
             services = {s.get('enabler'): s for s in root.findall('list-service/supported-services/service')}
             video = any(ICSI + 'mcvideo' in (key or '') for key in services)
             data = [key for key in services if key and '.mcdata' in key]
+            # A user's <entry> has the ID of that user in each part of the group the user is a member of, and no other.
+            users = {ids['mcptt']: ids for ids in self.ids.values()}
+
+            def right_ids(service, element):
+                """Whether every <entry> names its user's ID of the service exactly when the user is a member there."""
+                members = (group.get(service) or {}).get('members') or []
+                want = {uri: ids[service] if ids[service] in members else None for uri, ids in users.items()}
+                got = {e.get('uri'): e.find(element).get('uri') if e.find(element) is not None else None for e in entries}
+                return all(uri in want and want[uri] == value for uri, value in got.items())
             rows = [
                 ('p2 a)', '<list-service> has "uri"', listed.get('uri') == group['id']),
                 ('p2 e)', '<list-service> has <supported-services>', listed.find('supported-services') is not None),
@@ -203,12 +212,12 @@ class Run(Base):
                 ('p23 a)', 'its <group-media> has <mcptt-speech>', root.find('.//group-media/mcptt-speech') is not None),
             ]
             if video and entries:
-                rows += [('p10 b)', 'each <entry> has <mcvideo-mcvideo-id>', all(e.find('mcvideo-mcvideo-id') is not None for e in entries)),
+                rows += [('p10 b)', 'each <entry> of an MCVideo member has its <mcvideo-mcvideo-id>', right_ids('mcvideo', 'mcvideo-mcvideo-id')),
                          ('p21 b)', 'the MCVideo <service> has <group-media>', services[ICSI + 'mcvideo'].find('group-media') is not None),
                          ('p24 a)', 'its <group-media> has <mcvideo-video-media>', root.find('.//group-media/mcvideo-video-media') is not None),
                          ('p37 a)', '<mcvideo-mcvideo-id> has "uri"', all(n.get('uri') for n in root.iter('mcvideo-mcvideo-id')))]
             if data and entries:
-                rows += [('p11 c)', 'each <entry> has <mcdata-mcdata-id>', all(e.find('mcdata-mcdata-id') is not None for e in entries)),
+                rows += [('p11 c)', 'each <entry> of an MCData member has its <mcdata-mcdata-id>', right_ids('mcdata', 'mcdata-mcdata-id')),
                          ('p22 a)', 'the MCData <service> has an enabler of SDS, FD or ES', any(k.rsplit('.', 1)[-1] in ('sds', 'fd', 'es') for k in data)),
                          ('p38 a)', '<mcdata-mcdata-id> has "uri"', all(n.get('uri') for n in root.iter('mcdata-mcdata-id')))]
             for item, name, good in rows:

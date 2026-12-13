@@ -752,6 +752,16 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
   document, which then has no comments and other namespace prefixes. An attribute with a prefix (`xml:lang`) cannot be
   named; its element can. A new element whose place the request leaves open goes where the schema allows it.
+- **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the
+  MCVideo and MCData part, and the private `<configuration>` element only adds what they cannot say:
+  - An `<entry>` stands for an MCPTT member. A member of the group's MCVideo or MCData part only has no `<entry>`, and is
+    named in `<configuration>` alone. An MCPTT member who is not in one of those parts has an `<entry>` without that ID.
+  - The GMS finds a member's MCVideo and MCData IDs in its user directory. Of a member it does not know, for example of
+    another system, they are in `<configuration>` alone.
+  - A change of an `<entry>` by another client takes effect, its MCVideo and MCData IDs included. For the other MCVideo
+    and MCData settings `<configuration>` still has precedence where it is in the document.
+  - The owner and the managers read a stored document as it was stored: one an earlier version of the GMS wrote has the
+    new elements once the group is saved again. The first save with this version counts as a change of the group.
 - **A user's own aliases.** §8.3.2.11, §9.3.2.11 and §10.3.2.11 let the user change the `<alias-entry>` elements of its
   profile if the Access Permissions document of OMA XDM has `<allow-any-operation-own-data>`. There is no such document
   here: the user's `alias_management` in the configuration is that rule (default: not allowed). The stored aliases are

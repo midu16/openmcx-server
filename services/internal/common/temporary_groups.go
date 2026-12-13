@@ -90,7 +90,7 @@ func (svc *service) changeGroup(id string, change func(group *Group) (status int
 	if !found || status != http.StatusOK || !changed {
 		return status
 	}
-	raw, err := groupDocument(group, true)
+	raw, err := svc.cfg.groupDocument(group, true)
 	if err != nil {
 		return http.StatusInternalServerError
 	}
@@ -284,7 +284,7 @@ func (svc *service) createTemporaryGroup(writer http.ResponseWriter, request *ht
 		placed = append(placed, id)
 	}
 	result["steps"] = steps
-	document, err := groupDocument(group, true)
+	document, err := svc.cfg.groupDocument(group, true)
 	if err == nil {
 		svc.groupDocs.mu.Lock()
 		doc := &storedGroupDocument{ID: group.ID, Owner: claims.MCPTTID, Document: target.name, XML: document, Version: 1}

@@ -316,7 +316,7 @@ func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
-	raw, err := groupDocument(readable, withList)
+	raw, err := svc.cfg.groupDocument(readable, withList)
 	if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return

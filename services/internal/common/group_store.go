@@ -143,7 +143,7 @@ func (svc *service) documentOf(id string) (*storedGroupDocument, bool) {
 	if !ok {
 		return nil, false
 	}
-	raw, err := groupDocument(group, true)
+	raw, err := svc.cfg.groupDocument(group, true)
 	if err != nil {
 		return nil, false
 	}
@@ -299,7 +299,7 @@ func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, t
 			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		if raw, err = groupDocument(readable, true); err != nil {
+		if raw, err = svc.cfg.groupDocument(readable, true); err != nil {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
 		}

@@ -62,7 +62,7 @@ func TestGroupTimers(test *testing.T) {
 	if !reflect.DeepEqual(group.MCVideo.CallPolicy, call) || !reflect.DeepEqual(group.MCVideo.PriorityPolicy, priority) {
 		test.Errorf("MCVideo: %v %v", group.MCVideo.CallPolicy, group.MCVideo.PriorityPolicy)
 	}
-	written, err := groupDocument(group, true)
+	written, err := (Config{}).groupDocument(group, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestGroupTimers(test *testing.T) {
 		test.Errorf("the written document is not schema-valid: %v", err)
 	}
 	group.CallPolicy["inactivity_timeout_ms"] = 7000.0
-	written, _ = groupDocument(group, true)
+	written, _ = (Config{}).groupDocument(group, true)
 	changed := strings.Replace(string(written), ">PT7S<", ">PT9S<", 1)
 	if again, err := parseGroupDocument([]byte(changed)); err != nil || again.CallPolicy["inactivity_timeout_ms"] != 7000.0 {
 		test.Errorf("the extension's value: %v %v", again.CallPolicy, err)
