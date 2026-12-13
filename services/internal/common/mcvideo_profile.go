@@ -167,7 +167,10 @@ type mcvideoOnNetworkExtXML struct {
 // TS 24.484 clause 9.3.2.1 (project extension): the element of this implementation's own namespace.
 type mcvideoProfileExtension struct {
 	EmergencyRecipients *profileRecipients `xml:"emergency-private-call-recipients,omitempty"`
-	NotCallable         bool               `xml:"not-callable,omitempty"`
+	// Several recipients of a private emergency alert, where the schema has one; added when the document is served
+	// (profile_mandatory.go).
+	AlertRecipients *profileRecipients `xml:"private-emergency-alert-recipients,omitempty"`
+	NotCallable     bool               `xml:"not-callable,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -399,31 +402,45 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		}
 		return rights.AdhocCall
 	}
+	group := func() *GroupCallPolicy {
+		if rights.GroupCall == nil {
+			rights.GroupCall = &GroupCallPolicy{}
+		}
+		return rights.GroupCall
+	}
 	setters := map[string]func(){
-		"allow-private-call":                                          func() { private().Allow = true },
-		"allow-automatic-commencement":                                func() { private().AutomaticCommencement = true },
-		"allow-manual-commencement":                                   func() { private().ManualCommencement = true },
-		"allow-force-auto-answer":                                     func() { private().ForceAutoAnswer = true },
-		"allow-private-call-to-any-user":                              func() { private().AnyTarget = true },
-		"allow-emergency-private-call":                                func() { private().Emergency = true },
-		"allow-cancel-private-emergency-call":                         func() { private().EmergencyCancel = true },
-		"allow-to-receive-private-call-from-any-user":                 func() { private().IncomingAny = true },
-		"allow-request-remote-initiated-ambient-viewing":              func() { private().AmbientRemote = true },
-		"allow-request-locally-initiated-ambient-viewing":             func() { private().AmbientLocal = true },
-		"allow-adhoc-group-call":                                      func() { adhoc().Allow = true },
+		"allow-private-call":                              func() { private().Allow = true },
+		"allow-automatic-commencement":                    func() { private().AutomaticCommencement = true },
+		"allow-manual-commencement":                       func() { private().ManualCommencement = true },
+		"allow-force-auto-answer":                         func() { private().ForceAutoAnswer = true },
+		"allow-private-call-to-any-user":                  func() { private().AnyTarget = true },
+		"allow-emergency-private-call":                    func() { private().Emergency = true },
+		"allow-cancel-private-emergency-call":             func() { private().EmergencyCancel = true },
+		"allow-to-receive-private-call-from-any-user":     func() { private().IncomingAny = true },
+		"allow-request-remote-initiated-ambient-viewing":  func() { private().AmbientRemote = true },
+		"allow-request-locally-initiated-ambient-viewing": func() { private().AmbientLocal = true },
+		"allow-adhoc-group-call":                          func() { adhoc().Allow = true },
+		"allow-adhoc-group-call-participation":            func() { adhoc().Participation = true },
+		"allow-emergency-group-call":                      func() { group().Emergency = true },
+		"allow-cancel-group-emergency":                    func() { group().EmergencyCancel = true },
+		"allow-imminent-peril-call":                       func() { group().Imminent = true },
+		"allow-cancel-imminent-peril":                     func() { group().ImminentCancel = true },
+		// One element each for group and private emergency alerts (TS 24.281 clause 6.3.3.1.12).
+		"allow-activate-emergency-alert":                              func() { private().Alert, group().Alert = true, true },
+		"allow-cancel-emergency-alert":                                func() { private().AlertCancel, group().AlertCancel = true, true },
 		"allow-emergency-adhoc-group-call":                            func() { adhoc().Emergency = true },
 		"allow-imminent-peril-adhoc-group-call":                       func() { adhoc().Imminent = true },
 		"allow-to-modify-adhoc-group-call-participants-info":          func() { adhoc().Modify = true },
 		"allow-activate-adhoc-group-emergency-alert":                  func() { adhoc().Alert = true },
 		"allow-cancel-adhoc-group-emergency-alert":                    func() { adhoc().AlertCancel = true },
 		"allow-to-recv-adhoc-group-emergency-alert-participants-info": func() { adhoc().AlertParticipants = true },
-		"allow-regroup":                                               func() { rights.Regroup = true },
-		"allow-revoke-transmit":                                       func() { rights.AllowRevokeTransmit = true },
-		"allow-takeover-functional-alias-other-user":                  func() { rights.FunctionalAliasTakeover = true },
-		"allow-functional-alias-binding-with-group":                   func() { rights.FunctionalAliasBinding = true },
-		"allow-query-functional-alias-other-user":                     func() { rights.FunctionalAliasQuery = true },
-		"allow-request-affiliated-groups":                             func() { rights.RequestAffiliatedGroups = true },
-		"allow-request-to-affiliate-other-users":                      func() { rights.AffiliateOthers = true },
+		"allow-regroup":                              func() { rights.Regroup = true },
+		"allow-revoke-transmit":                      func() { rights.AllowRevokeTransmit = true },
+		"allow-takeover-functional-alias-other-user": func() { rights.FunctionalAliasTakeover = true },
+		"allow-functional-alias-binding-with-group":  func() { rights.FunctionalAliasBinding = true },
+		"allow-query-functional-alias-other-user":    func() { rights.FunctionalAliasQuery = true },
+		"allow-request-affiliated-groups":            func() { rights.RequestAffiliatedGroups = true },
+		"allow-request-to-affiliate-other-users":     func() { rights.AffiliateOthers = true },
 	}
 	own := map[string]func(){
 		"allow-remote-transmit":        func() { rights.AllowRemoteTransmit = true },
@@ -439,6 +456,23 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		if set, ok := own[name]; ok {
 			set()
 		}
+	}
+	// TS 24.484 clause 9.3.2.7: "false" is "not authorised to participate in private calls". TS 24.281 gives an absent
+	// element no meaning, and the documents generated here leave it out.
+	if doc.Ruleset.denied(mcvideoProfileNS, "allow-private-call-participation") {
+		no := false
+		private().Callable = &no
+	}
+	dedicated := func(entry profileEntry, set func(string)) {
+		if entry.EntryInfo == "DedicatedGroup" && entry.URI != "" {
+			set(entry.URI)
+		}
+	}
+	dedicated(doc.Common.GroupCall.Emergency.Entry, func(id string) { group().EmergencyGroup = id })
+	dedicated(doc.Common.GroupCall.Imminent.Entry, func(id string) { group().ImminentGroup = id })
+	dedicated(doc.Common.GroupCall.Alert.Entry, func(id string) { group().AlertGroup = id })
+	if doc.Common.GroupCall.Priority != 0 {
+		group().Priority = doc.Common.GroupCall.Priority
 	}
 	if call := doc.Common.PrivateCall; call != nil {
 		for _, entry := range call.List.OnNetwork {
@@ -476,6 +510,10 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		if rc := ext.EmergencyRecipients; rc != nil {
 			private().EmergencyAny = rc.EntryInfo == "LocallyDetermined"
 			private().EmergencyRecipients = rc.URIs
+		}
+		if rc := ext.AlertRecipients; rc != nil {
+			private().AlertAny = rc.EntryInfo == "LocallyDetermined"
+			private().AlertRecipients = rc.URIs
 		}
 		if ext.NotCallable {
 			no := false

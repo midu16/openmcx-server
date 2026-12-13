@@ -110,6 +110,16 @@ func (doc mcvideoProfileXML) completed(user User) mcvideoProfileXML {
 	if on := doc.OnNetwork; on != nil {
 		on.MaxAffiliationsN2 = cmp.Or(on.MaxAffiliationsN2, profileNoLimit)
 		if on.PrivateAlert == nil {
+			// The schema has one recipient: several are in this implementation's extension.
+			if rights, err := mcvideoRightsOf(user); err == nil && rights.PrivateCall != nil && rights.PrivateCall.Alert &&
+				len(rights.PrivateCall.AlertRecipients) > 1 {
+				ext := mcvideoProfileExtension{}
+				if doc.Extension != nil {
+					ext = *doc.Extension
+				}
+				ext.AlertRecipients = recipients(false, rights.PrivateCall.AlertRecipients)
+				doc.Extension = &ext
+			}
 			on.PrivateAlert = &profileAlert{Entry: noRecipientEntry()}
 		}
 	}

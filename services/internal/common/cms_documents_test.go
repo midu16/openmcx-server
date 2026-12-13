@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -419,5 +420,81 @@ func TestCMSDocumentNotStored(test *testing.T) {
 	var doc mcdataProfileXML
 	if status != http.StatusOK || xml.Unmarshal(raw, &doc) != nil || !svc.effectiveUser(user).MCData.TransmitData {
 		test.Fatalf("status %d", status)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clauses 6.3.4.3 and 9.3.2.1: the rights of a stored MCVideo user profile document are the servers'; one
+// read and stored unchanged changes none of them; a later change of the configuration supersedes it.
+func TestCMSStoredMCVideoProfile(test *testing.T) {
+	cfg := mcvideoConfig(testConfig())
+	id, team := "sip:alice.mcvideo@mcx.test", cfg.Groups[0].ID
+	cfg.Users[0].MCVideo["private_call"] = PrivateCallPolicy{Allow: true, ManualCommencement: true, FirstToAnswer: true,
+		Targets:   []string{"sip:bob.mcvideo@mcx.test", "sip:carol.mcvideo@mcx.test"},
+		TargetKMS: map[string]string{"sip:carol.mcvideo@mcx.test": "https://kms.other.test"}, IncomingAny: true,
+		Emergency: true, EmergencyRecipients: []string{"sip:bob.mcvideo@mcx.test", "sip:carol.mcvideo@mcx.test"},
+		EmergencyCancel: true, Alert: true, AlertCancel: true, AmbientLocal: true,
+		AlertRecipients: []string{"sip:bob.mcvideo@mcx.test", "sip:carol.mcvideo@mcx.test"}}
+	cfg.Users[0].MCVideo["group_call"] = GroupCallPolicy{Emergency: true, EmergencyGroup: team, EmergencyCancel: true,
+		Imminent: true, ImminentGroup: team, ImminentCancel: true, Alert: true, AlertGroup: team, AlertCancel: true,
+		NonAcknowledgedUsers: true, Priority: 7}
+	cfg.Users[0].MCVideo["adhoc_call"] = AdhocCallPolicy{Allow: true, Participation: true, Alert: true}
+	cfg.Users[0].MCVideo["affiliation_rules"] = map[string]any{team: map[string]any{}}
+	cfg.Users[0].MCVideo["allow_remote_transmit"] = true
+	run := newCMSTest(test, cfg)
+	path := "org.3gpp.mcvideo.user-profile/users/" + id + "/mcvideo-user-profile-1.xml"
+	before := run.internal("mcvideo_id", id)
+	document := run.want(200, "GET", path, run.alice, "", "")
+	run.want(200, "PUT", path, run.bob, document, mcvideoProfileMIME)
+	if after := run.internal("mcvideo_id", id); !reflect.DeepEqual(before, after) {
+		test.Fatalf("the document stored unchanged changes the rights:\n%v\n%v", before["mcvideo"], after["mcvideo"])
+	}
+	carol := "<PrivateCallOnNetwork>" + strings.SplitN(strings.SplitN(document, "<PrivateCallOnNetwork>", 3)[2], "</PrivateCallOnNetwork>", 2)[0] +
+		"</PrivateCallOnNetwork>"
+	changed := strings.Replace(document, carol, "", 1)
+	withdrawn := []string{"allow-private-call", "allow-emergency-group-call", "allow-activate-emergency-alert",
+		"allow-adhoc-group-call", "allow-revoke-transmit", "allow-video-push-to-server"}
+	for _, name := range withdrawn {
+		element := regexp.MustCompile(`(<` + name + `[ >][^<]*?)true<`)
+		if !element.MatchString(changed) {
+			test.Fatalf("no %s in %s", name, changed)
+		}
+		changed = element.ReplaceAllString(changed, "${1}false<")
+	}
+	changed = strings.Replace(changed, "<MaxAffiliationsN2>2<", "<MaxAffiliationsN2>1<", 1)
+	run.want(403, "PUT", path, run.alice, changed, mcvideoProfileMIME)
+	run.want(200, "PUT", path, run.bob, changed, mcvideoProfileMIME)
+	run.restart()
+	user := run.internal("mcvideo_id", id)
+	for _, keys := range [][]string{{"private_call", "allow"}, {"private_call", "alert"}, {"group_call", "emergency"},
+		{"group_call", "alert"}, {"adhoc_call", "allow"}, {"allow_revoke_transmit"}, {"allow_video_push_to_server"}} {
+		if at(user, append([]string{"mcvideo"}, keys...)...) == true {
+			test.Errorf("%v is still granted", keys)
+		}
+	}
+	for _, keys := range [][]string{{"private_call", "emergency"}, {"private_call", "first_to_answer"}, {"group_call", "imminent"},
+		{"group_call", "non_acknowledged_users"}, {"adhoc_call", "participation"}, {"allow_remote_transmit"},
+		{"regroup"}, {"location", "request"}} {
+		if at(user, append([]string{"mcvideo"}, keys...)...) != true {
+			test.Errorf("%v is lost", keys)
+		}
+	}
+	if targets := at(user, "mcvideo", "private_call", "targets").([]any); len(targets) != 1 || at(user, "mcvideo", "max_affiliations") != 1.0 {
+		test.Errorf("targets or limit: %v", user["mcvideo"])
+	}
+	// TS 24.484 clause 9.3.2.7: "false" for the participation in private calls.
+	right := `<allow-regroup xmlns="` + mcvideoProfileNS + `">true</allow-regroup>`
+	for value, want := range map[string]any{"false": false, "true": nil} {
+		body := strings.Replace(document, right, right+strings.NewReplacer("allow-regroup", "allow-private-call-participation",
+			">true<", ">"+value+"<").Replace(right), 1)
+		run.want(200, "PUT", path, run.bob, body, mcvideoProfileMIME)
+		if got := at(run.internal("mcvideo_id", id), "mcvideo", "private_call", "callable"); got != want {
+			test.Errorf("participation %s: callable %v want %v", value, got, want)
+		}
+	}
+	run.cfg.Users[0].MCVideo["max_affiliations"] = 5
+	run.restart()
+	if user = run.internal("mcvideo_id", id); at(user, "mcvideo", "max_affiliations") != 5.0 || at(user, "mcvideo", "private_call", "allow") != true {
+		test.Errorf("a later change of the configuration does not supersede the document: %v", user["mcvideo"])
 	}
 }

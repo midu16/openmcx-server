@@ -717,13 +717,15 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   - An MCPTT UE configuration goes back to the one generated from the master document (§8.2.1A), and a service
     configuration to the one of the configuration, as a service without one serves nobody. One that was not stored is
     not deletable (409). The master document itself (`DEFAULT-MCPTT-UE.xml`) changes only in the configuration.
-  - A stored document is the user's MCData rights or location rights at the servers. They have one location right for
-    all users and groups, so a location document gives the right to request locations only with all three request
-    actions, and an action under a condition gives nothing, except that `<allow-to-share-location-information>` may name
-    users. In a stored MCData profile the right to cancel a group emergency and the users who may release any
-    distribution (`<FileDistribution>`) are not applied: they stay as configured.
-  - **A stored MCVideo user profile is served, but the MCVideo server applies the configured rights, not the stored
-    ones** (a deleted one is applied).
+  - A stored document is the user's rights of that service, or location rights, at the servers. They have one location
+    right for all users and groups, so a location document gives the right to request locations only with all three
+    request actions, and an action under a condition gives nothing, except that
+    `<allow-to-share-location-information>` may name users. In a stored MCData profile the right to cancel a group
+    emergency and the users who may release any distribution (`<FileDistribution>`) are not applied: they stay as
+    configured.
+  - In a stored MCVideo profile an element no server applies (`<allow-private-call-media-protection>`,
+    `<allow-recommend-to-affiliate-other-users>` and others) has no effect, and `<MCVideoGroupInfo>` does not change the
+    groups: the group documents decide the members. `<allow-private-call-participation>` counts only when it is "false".
 - **Service configuration at the servers.** The MCVideo and MCData servers subscribe to their service configuration
   documents and retrieve them as TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3 specify; these deviations remain:
   - The MCPTT server is the SIP front of the CMS (it answers the servers' subscriptions, clause 6.3.13.3.2.4), so it

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -599,6 +600,23 @@ func (rs *profileRuleset) granted(space, extNS string) map[string]bool {
 		walk(rule.Actions.Items)
 	}
 	return out
+}
+
+// ------------------------------------------------------------------------------
+// Helper: whether an <actions> element of the rules, or of their <anyExt> (both in space), is "false", and none is
+// "true".
+func (rs *profileRuleset) denied(space, name string) bool {
+	if rs == nil || rs.granted(space, space)[name] {
+		return false
+	}
+	var find func([]profileElement) bool
+	find = func(items []profileElement) bool {
+		return slices.ContainsFunc(items, func(element profileElement) bool {
+			return element.XMLName.Space == space &&
+				(element.XMLName.Local == name || element.XMLName.Local == "anyExt" && find(element.Children))
+		})
+	}
+	return slices.ContainsFunc(rs.Rules, func(rule profileRule) bool { return find(rule.Actions.Items) })
 }
 
 // ------------------------------------------------------------------------------

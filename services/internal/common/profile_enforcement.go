@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -189,8 +190,9 @@ func (svc *service) uploadedProfile(user User) ([]byte, bool) {
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clauses 6.3.4.3 and 6.3.5.3: effectiveUser is the user as the servers enforce it: with the rights of the
-// MCPTT and MCData user profile documents and of the location document an administrator stored, and without those of a
-// deleted document. The MCData document comes last: it decides the MCData rights, which the MCPTT one carries too.
+// MCPTT, MCVideo and MCData user profile documents and of the location document an administrator stored, and without
+// those of a deleted document. The MCData document comes last: it decides the MCData rights, which the MCPTT one
+// carries too.
 func (svc *service) effectiveUser(user User) User {
 	configured := user
 	if svc.mcpttProfileDeleted(configured) {
@@ -208,6 +210,12 @@ func (svc *service) effectiveUser(user User) User {
 		user.MCVideo = map[string]any{"private_call": map[string]any{"callable": false}}
 		if location, ok := configured.MCVideo["location"]; ok { // the location document's rights, not the profile's
 			user.MCVideo["location"] = location
+		}
+	} else if doc, ok := svc.storedMCVideoProfile(configured); ok {
+		if record, err := applyMCVideoProfile(configured.MCVideo, doc, svc.cfg.Endpoints.KMS); err != nil {
+			svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		} else {
+			user.MCVideo = record
 		}
 	}
 	if record, ok := svc.storedMCDataProfile(configured); ok {
@@ -343,6 +351,86 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 		}
 	}
 	return &policy
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.4.3: storedMCVideoProfile is the MCVideo user profile document an administrator stored for the
+// user, while it is the latest change of the profile.
+func (svc *service) storedMCVideoProfile(user User) (doc mcvideoProfileXML, ok bool) {
+	svc.mu.Lock()
+	_, stored := svc.mcvideoProfileDocs[user.MCVideoID]
+	svc.mu.Unlock()
+	if !stored || user.MCVideoID == "" {
+		return doc, false
+	}
+	generated, _, err := svc.generatedMCVideoProfile(user)
+	if err != nil {
+		return doc, false // the configured profile's error, reported at the start
+	}
+	raw, ok := svc.uploadedMCVideoProfile(user, generated)
+	if !ok {
+		return doc, false
+	}
+	if err := xml.Unmarshal(raw, &doc); err != nil { // checked when it was stored
+		svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		return mcvideoProfileXML{}, true
+	}
+	return doc, true
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 9.3.2.1: applyMCVideoProfile returns the "mcvideo" record with what the MCVideo user profile
+// document says; kms is the system's. An element absent from the document grants nothing. The parts of the record the
+// document of this system has no element for stay as configured: the affiliation rules (applied by the client), the
+// call types MCVideo does not have, the location rights (effectiveUser) and any other setting.
+func applyMCVideoProfile(configured map[string]any, doc mcvideoProfileXML, kms string) (map[string]any, error) {
+	before, err := mcvideoRightsOf(User{MCVideo: configured})
+	if err != nil {
+		return nil, err
+	}
+	rights := doc.rights()
+	rights.AffiliationRules = before.AffiliationRules
+	if old := before.PrivateCall; old != nil {
+		if rights.PrivateCall == nil {
+			rights.PrivateCall = &PrivateCallPolicy{}
+		}
+		call := rights.PrivateCall
+		call.FirstToAnswer, call.Callback, call.CallbackCancel = old.FirstToAnswer, old.Callback, old.CallbackCancel
+		call.RemoteInit, call.Transfer, call.ForwardManual = old.RemoteInit, old.Transfer, old.ForwardManual
+		call.AllowForwarding, call.ForwardingOn, call.ForwardingCondition = old.AllowForwarding, old.ForwardingOn, old.ForwardingCondition
+		call.ForwardingTarget, call.ForwardToFunctionalAlias = old.ForwardingTarget, old.ForwardToFunctionalAlias
+		call.NoAnswerTimeout = old.NoAnswerTimeout
+	}
+	if old := before.GroupCall; old != nil && (old.RemoteInit || old.NonAcknowledgedUsers) {
+		if rights.GroupCall == nil {
+			rights.GroupCall = &GroupCallPolicy{}
+		}
+		rights.GroupCall.RemoteInit, rights.GroupCall.NonAcknowledgedUsers = old.RemoteInit, old.NonAcknowledgedUsers
+	}
+	if list := doc.Common.PrivateCall; list != nil {
+		for _, entry := range list.List.OnNetwork {
+			if target := entry.KMS.Entry.URI; target != "" && target != kms {
+				if rights.PrivateCall.TargetKMS == nil {
+					rights.PrivateCall.TargetKMS = map[string]string{}
+				}
+				rights.PrivateCall.TargetKMS[entry.URI.URI] = target
+			}
+		}
+	}
+	record := maps.Clone(configured)
+	if record == nil {
+		record = map[string]any{}
+	}
+	governed := reflect.TypeFor[mcvideoRights]()
+	for i := range governed.NumField() {
+		key, _, _ := strings.Cut(governed.Field(i).Tag.Get("json"), ",")
+		delete(record, key)
+	}
+	raw, err := json.Marshal(rights)
+	if err == nil {
+		err = json.Unmarshal(raw, &record)
+	}
+	return record, err
 }
 
 // ------------------------------------------------------------------------------
