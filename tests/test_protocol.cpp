@@ -1347,12 +1347,17 @@ int main() {
   // TS 24.282 clause 11.1 5), 10): the SDS elements of an MCData group document.
   {
     const auto none = parse_mcdata_group_sds(group_doc + group_end);
-    check(!none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only, "no SDS elements");
+    check(none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only,
+          "SDS allowed when <mcdata-allow-short-data-service> is absent (TS 24.481 clause 7.2.8)");
+    check(!none.allow_sds_session, "no SDS session when it is absent (TS 24.282 clause 11.1 10))");
+    const auto no_sds = parse_mcdata_group_sds(
+        group_doc + "<gi:mcdata-allow-short-data-service>false</gi:mcdata-allow-short-data-service>" + group_end);
+    check(!no_sds.allow_sds && !no_sds.allow_sds_session, "SDS and SDS session not allowed when it is false");
     const auto set = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-short-data-service>true</gi:mcdata-allow-short-data-service>"
                     "<gi:mcdata-on-network-max-data-size-for-SDS>20</gi:mcdata-on-network-max-data-size-for-SDS>" +
         group_end);
-    check(set.allow_sds && set.max_sds_bytes == 20u, "MCData group SDS elements");
+    check(set.allow_sds && set.allow_sds_session && set.max_sds_bytes == 20u, "MCData group SDS elements");
     check(none.allow_fd && !none.max_fd_bytes, "FD allowed when <mcdata-allow-file-distribution> is absent");
     const auto fd = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-file-distribution>false</gi:mcdata-allow-file-distribution>"

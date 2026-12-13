@@ -102,6 +102,9 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =gr
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =service-config
 ```
 
+The `group-management` lab has a KMS: `group-create` writes no protection elements, and a group without them is protected
+(TS 24.481 §7.2.8), so the MCPTT server needs keys to serve it.
+
 `--group-management` gives these rights:
 
 | System | User | Rights |

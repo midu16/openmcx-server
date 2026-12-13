@@ -613,10 +613,11 @@ LABS = [
         ['mcptt', 'regroup', 'split'],
     ),
     # RFC 4825 section 8.2.5 with TS 24.481 clause 7.2.4 and TS 24.484 clause 8.3.2.3: schema validation of the documents.
+    # With a KMS: the clients' group documents have no protection elements, so these groups are protected (clause 7.2.8).
     lab(
         'group-management',
         'single',
-        ['--group-management'],
+        ['--group-management'] + KEYS,
         ['group_management_scenario', 'xcap_schema_scenario'],
         ['mcptt', 'common'],
     ),

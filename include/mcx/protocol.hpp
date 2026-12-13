@@ -540,10 +540,13 @@ GroupFloorSettings parse_group_floor_settings(std::string_view xml);
 
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2 with TS 24.282 clause 11.1 5), 10) and 9.2.2.2.1 3)a): the SDS elements of an MCData group
-// document's <list-service>: <mcdata-allow-short-data-service> (false when absent), <mcdata-on-network-max-data-size-
-// for-SDS> (no limit when absent) and <preconfigured-group-use-only>.
+// document's <list-service>: <mcdata-allow-short-data-service>, <mcdata-on-network-max-data-size-for-SDS> (no limit
+// when absent) and <preconfigured-group-use-only>.
 struct McdataGroupSds {
-  bool allow_sds = false;
+  // <mcdata-allow-short-data-service>: "true" when absent (TS 24.481 clause 7.2.8; TS 24.282 clause 9.1 refuses an SDS
+  // when it is "false"). An SDS session needs the element present and "true" (TS 24.282 clause 11.1 10)).
+  bool allow_sds = true;
+  bool allow_sds_session = false;
   std::optional<std::uint64_t> max_sds_bytes;
   bool preconfigured_use_only = false;
   // FD (TS 24.282 clause 10.1, 11.1 step 6): <mcdata-allow-file-distribution> (an absent element allows, as TS 24.282

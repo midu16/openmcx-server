@@ -870,7 +870,8 @@ McdataGroupSds parse_mcdata_group_sds(std::string_view xml) {
   auto doc = document(xml);
   auto list_service = group_list_service(doc.get());
   McdataGroupSds out;
-  out.allow_sds = group_flag(list_service, "mcdata-allow-short-data-service");
+  if (unique_child(list_service, "mcdata-allow-short-data-service", mcpttgi_ns, false))
+    out.allow_sds = out.allow_sds_session = group_flag(list_service, "mcdata-allow-short-data-service");
   out.preconfigured_use_only = group_flag(list_service, "preconfigured-group-use-only");
   if (auto max = unique_child(list_service, "mcdata-on-network-max-data-size-for-SDS", mcpttgi_ns, false))
     out.max_sds_bytes = number(scalar(max), 0xFFFFFFFFull);
