@@ -114,12 +114,12 @@ func TestMCVideoProfileFunctionalAliasLocation(test *testing.T) {
 	corner := "<Corner><Longitude>" + strconv.Itoa(int(encodeLongitude(9.999))) + "</Longitude><Latitude>" +
 		strconv.Itoa(int(encodeLatitude(45.0005))) + "</Latitude></Corner>"
 	for _, want := range []string{
-		"<entry><uri-entry>sip:located.alias@mcx.test</uri-entry><anyExt><LocationCriteriaForActivation><EnterSpecificArea><PolygonArea>" + corner,
+		"<entry index=\"0\"><uri-entry>sip:located.alias@mcx.test</uri-entry><anyExt><LocationCriteriaForActivation><EnterSpecificArea><PolygonArea>" + corner,
 		"</LocationCriteriaForActivation><LocationCriteriaForDeactivation><ExitSpecificArea><PolygonArea>" + corner,
 		"<EllipsoidArcArea><Center><Longitude>" + strconv.Itoa(int(encodeLongitude(-70.25))) + "</Longitude><Latitude>" +
 			strconv.Itoa(int(encodeLatitude(-33.5))) + "</Latitude></Center><Radius>300</Radius><OffsetAngle>0</OffsetAngle><IncludedAngle>179</IncludedAngle>",
 		"<manual-deactivation-not-allowed-if-location-criteria-met>true</manual-deactivation-not-allowed-if-location-criteria-met></anyExt></entry>",
-		"<entry><uri-entry>sip:plain.alias@mcx.test</uri-entry></entry>"} {
+		"<entry index=\"1\"><uri-entry>sip:plain.alias@mcx.test</uri-entry></entry>"} {
 		if !strings.Contains(body, want) {
 			test.Fatalf("profile lacks %s:\n%s", want, body)
 		}

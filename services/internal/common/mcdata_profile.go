@@ -61,14 +61,29 @@ type mcdataProfileXML struct {
 // TS 24.484 clause 10.3.2.1 item 8: the <Common> element.
 type mcdataCommon struct {
 	Index        string            `xml:"index,attr"`
-	UserAlias    struct{}          `xml:"UserAlias"`
+	UserAlias    *profileUserAlias `xml:"UserAlias,omitempty"` // profile_mandatory.go
 	UserID       profileEntry      `xml:"MCDataUserID"`
 	Organization string            `xml:"MissionCriticalOrganization"`
-	FileDist     struct{}          `xml:"FileDistribution"`
+	FileDist     mcdataFileDist    `xml:"FileDistribution"`
 	TxRx         mcdataTxRxControl `xml:"TxRxControl"`
 	GroupAlert   profileAlert      `xml:"GroupEmergencyAlert"`
 	OneToOne     *mcdataOneToOne   `xml:"One-to-One-Communication,omitempty"`
 	AnyExt       *locationURIExt   `xml:"anyExt,omitempty"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1 item 8 g: the <FileDistribution> element, with the users who may cancel a distribution
+// (added when the document is served, profile_mandatory.go).
+type mcdataFileDist struct {
+	Cancel []mcdataCancelEntry `xml:"FD-Cancel-List-Entry"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1 item 8 g i: one <FD-Cancel-List-Entry>: the MCData ID and its KMS.
+type mcdataCancelEntry struct {
+	Index string       `xml:"index,attr"`
+	ID    profileEntry `xml:"MCData-ID"`
+	KMS   profileEntry `xml:"MCData-ID-KMSURI"`
 }
 
 // ------------------------------------------------------------------------------
@@ -387,7 +402,7 @@ func (svc *service) mcdataProfileDocument(id string) ([]byte, int, int) {
 		return nil, 0, http.StatusNotFound
 	}
 	// With the rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
-	doc := svc.mcdataProfileXML(svc.effectiveUser(user))
+	doc := svc.mcdataProfileXML(svc.effectiveUser(user)).completed(svc, user)
 	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
@@ -427,7 +442,7 @@ func (svc *service) checkMCDataProfileDocuments() error {
 		if user.MCDataID == "" {
 			continue
 		}
-		raw, err := xml.Marshal(svc.mcdataProfileXML(user))
+		raw, err := xml.Marshal(svc.mcdataProfileXML(user).completed(svc, user))
 		if err == nil {
 			err = schemaError(mcdataProfileSchema.validate(raw))
 		}

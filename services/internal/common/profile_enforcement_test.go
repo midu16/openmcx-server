@@ -140,9 +140,9 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 		test.Fatalf("profile at its 3GPP document name: %d", rr.Code)
 	}
 	// Only the AUID and document name of TS 24.484 clauses 8.3.2.2 and 8.3.1A.
-	for _, other := range []string{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1),
-		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1)} {
-		if got := send(handler, http.MethodGet, other, ""); got.Code != http.StatusNotFound {
+	for other, want := range map[string]int{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1): http.StatusNotFound,
+		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1): http.StatusConflict} {
+		if got := send(handler, http.MethodGet, other, ""); got.Code != want {
 			test.Fatalf("%s: %d", other, got.Code)
 		}
 	}

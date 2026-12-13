@@ -174,9 +174,9 @@ func TestMCVideoPrivateEmergencyAlert(test *testing.T) {
 		want   string
 	}{
 		{map[string]any{"allow": true, "alert": true, "alert_any": true},
-			`<PrivateEmergencyAlert><entry entry-info="LocallyDetermined"><uri-entry></uri-entry></entry></PrivateEmergencyAlert>`},
+			`<PrivateEmergencyAlert><entry entry-info="LocallyDetermined" index="0"><uri-entry></uri-entry></entry></PrivateEmergencyAlert>`},
 		{map[string]any{"allow": true, "alert": true, "alert_recipients": []any{"sip:bob.mcvideo@mcx.test"}},
-			`<PrivateEmergencyAlert><entry entry-info="UsePreConfigured"><uri-entry>sip:bob.mcvideo@mcx.test</uri-entry></entry></PrivateEmergencyAlert>`},
+			`<PrivateEmergencyAlert><entry entry-info="UsePreConfigured" index="0"><uri-entry>sip:bob.mcvideo@mcx.test</uri-entry></entry></PrivateEmergencyAlert>`},
 	} {
 		cfg := mcvideoConfig(testConfig())
 		cfg.Users[0].MCVideo["private_call"] = testCase.policy

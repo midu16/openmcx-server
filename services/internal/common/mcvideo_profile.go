@@ -38,8 +38,8 @@ import (
 //     TS 24.484 clause 9.3.2.1 item 11 b lists directly and the later ones in its <anyExt>.
 //
 // What the schema cannot express goes in this implementation's namespace, as for
-// the MCPTT profile: the emergency private call recipients (the schema's single
-// <MCVideoPrivateRecipient> requires a ProSe user entry), a user who cannot be
+// the MCPTT profile: several emergency private call recipients (the schema has a
+// single <MCVideoPrivateRecipient>, profile_mandatory.go), a user who cannot be
 // called, and the rights of TS 24.281 that TS 24.484 has no element for (starting
 // a remote transmission, video push to and pull from the server).
 const (
@@ -64,7 +64,9 @@ type mcvideoProfileXML struct {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 9.3.2.1 item 8: the <Common> element.
 type mcvideoCommon struct {
-	Index       string              `xml:"index,attr"`
+	Index string `xml:"index,attr"`
+	// Added when the document is served (profile_mandatory.go).
+	UserAlias   *profileUserAlias   `xml:"UserAlias,omitempty"`
 	UserID      profileEntry        `xml:"MCVideoUserID"`
 	PrivateCall *mcvideoPrivateCall `xml:"PrivateCall,omitempty"`
 	GroupCall   mcvideoGroupCall    `xml:"MCVideo-group-call"`
@@ -94,6 +96,20 @@ type mcvideoGroupInitiation struct {
 // TS 24.484 clause 9.3.2.1 item 8 d: the <PrivateCall> element of <Common>.
 type mcvideoPrivateCall struct {
 	List mcvideoPrivateCallList `xml:"PrivateCallList"`
+	// Item 8 d ii): added when the document is served (profile_mandatory.go).
+	Emergency *mcvideoPrivateEmergency `xml:"EmergencyCall,omitempty"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 9.3.2.3 (EmergencyCallType, MCVideoPrivateRecipientEntryType): the emergency private call's
+// recipient, as profilePrivateEmergency; its zero <User-Info-ID> names no ProSe user.
+type mcvideoPrivateEmergency struct {
+	Recipient struct {
+		Entry profileEntry `xml:"entry"`
+		ProSe struct {
+			UserInfoID string `xml:"User-Info-ID"`
+		} `xml:"ProSeUserID-entry"`
+	} `xml:"MCVideoPrivateRecipient"`
 }
 
 // ------------------------------------------------------------------------------
@@ -428,9 +444,17 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		for _, entry := range call.List.OnNetwork {
 			private().Targets = append(private().Targets, entry.URI.URI)
 		}
+		// The extension below takes precedence: the schema has one recipient.
+		if emergency := call.Emergency; emergency != nil {
+			if entry := emergency.Recipient.Entry; entry.EntryInfo == "LocallyDetermined" {
+				private().EmergencyAny = true
+			} else if entry.EntryInfo == "UsePreConfigured" && entry.URI != "" {
+				private().EmergencyRecipients = []string{entry.URI}
+			}
+		}
 	}
 	if on := doc.OnNetwork; on != nil {
-		rights.MaxAffiliations = on.MaxAffiliationsN2
+		rights.MaxAffiliations = affiliationLimit(on.MaxAffiliationsN2)
 		if on.RemoteSelection != nil {
 			for _, entry := range on.RemoteSelection.Entries {
 				rights.RemoteGroupSelection = append(rights.RemoteGroupSelection, entry.URI)
@@ -450,11 +474,8 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 	}
 	if ext := doc.Extension; ext != nil {
 		if rc := ext.EmergencyRecipients; rc != nil {
-			if rc.EntryInfo == "LocallyDetermined" {
-				private().EmergencyAny = true
-			} else {
-				private().EmergencyRecipients = rc.URIs
-			}
+			private().EmergencyAny = rc.EntryInfo == "LocallyDetermined"
+			private().EmergencyRecipients = rc.URIs
 		}
 		if ext.NotCallable {
 			no := false
@@ -524,7 +545,15 @@ func (svc *service) mcvideoProfileDocument(id string) ([]byte, int, int) {
 	if stored, updated := svc.uploadedMCVideoProfile(user, generated); updated {
 		return stored, index, http.StatusOK
 	}
-	return generated, index, http.StatusOK
+	doc, err := svc.mcvideoProfileXML(user)
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError
+	}
+	raw, err := xml.Marshal(doc.completed(user))
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError
+	}
+	return append([]byte(xml.Header), raw...), index, http.StatusOK
 }
 
 // ------------------------------------------------------------------------------
@@ -562,7 +591,7 @@ func (svc *service) checkMCVideoProfileDocuments() error {
 		doc, err := svc.mcvideoProfileXML(user)
 		var raw []byte
 		if err == nil {
-			raw, err = xml.Marshal(doc)
+			raw, err = xml.Marshal(doc.completed(user))
 		}
 		if err == nil {
 			err = schemaError(mcvideoProfileSchema.validate(raw))

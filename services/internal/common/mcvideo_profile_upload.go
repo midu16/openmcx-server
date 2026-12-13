@@ -70,6 +70,10 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
+	if err := profileNameConstraint(request.PathValue("document"), "mcvideo-user-profile-"); err != nil {
+		writeXCAPError(writer, err)
+		return
+	}
 	id := request.PathValue("mcvideoID")
 	current, index, status := svc.mcvideoProfileDocument(id)
 	if status == http.StatusOK && request.PathValue("document") != mcvideoProfileDocumentName(index) {

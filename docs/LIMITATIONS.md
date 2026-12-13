@@ -699,6 +699,15 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **Documents.** The GMS and CMS validate every group and profile document they accept against the full 3GPP and OMA
   schemas, but enforce a documented subset: the `<ruleset>` actions and lists of the user profiles and the group
   elements the services act on.
+- **One user profile document per user and service.** The CMS keeps one MCPTT, one MCVideo and one MCData user profile
+  document for a user; a PUT at another profile index is answered 404. The index a client selects
+  (`<selected-user-profile-index>`) is stored and does not change the rights the servers apply, so there is nothing to
+  mark with `<Pre-selected-indication>` (TS 24.484 §8.3.2.6, §9.3.2.6; TS 24.379 §7.3.3 steps 11 and 12).
+- **Values the CMS fills in.** A user profile has every mandatory element of TS 24.484 §8.3.2.1, §9.3.2.1 and
+  §10.3.2.1. Where the configuration has no value: `<MaxAffiliationsN2>` 4294967295 is no limit, a private recipient
+  "UsePreConfigured" with an empty `<uri-entry>` is no recipient, and the `<alias-entry>` is the user name. With MCX
+  Admin the `<FileDistribution>` list names only the user, not the users who may release anyone's distribution. An
+  uploaded document is served as it was uploaded, without additions.
 - **Service configuration at the servers.** The MCVideo and MCData servers subscribe to their service configuration
   documents and retrieve them as TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3 specify; these deviations remain:
   - The MCPTT server is the SIP front of the CMS (it answers the servers' subscriptions, clause 6.3.13.3.2.4), so it

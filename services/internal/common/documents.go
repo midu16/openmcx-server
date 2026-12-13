@@ -91,23 +91,25 @@ func (svc *service) routesGMS(mux *http.ServeMux) {
 // the location user configuration data documents, the MCPTT UE configuration documents and the MCPTT, MCVideo and
 // MCData user profile documents (application unique IDs) and the internal user routes.
 func (svc *service) routesCMS(mux *http.ServeMux) {
+	documents := http.NewServeMux()
+	mux.HandleFunc("/xcap-root/", svc.checkCMSDocumentURI(documents))
 	// The AUID "org.3gpp.mcptt.user-profile" (TS 24.484 clause 8.3.2.2) and the document
 	// mcptt-user-profile-<index>.xml (clause 8.3.1A).
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
-	mux.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
+	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
 	mux.HandleFunc("GET /internal/user-profile", svc.getInternalUserProfile)
 	mux.HandleFunc("GET /internal/user", svc.getInternalUser)
 	mux.HandleFunc("GET /internal/functional-alias", svc.getInternalFunctionalAlias)
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.getMCVideoProfile)
-	mux.HandleFunc("PUT /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.putMCVideoProfile)
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcdata.user-profile/users/{mcdataID}/{document}", svc.getMCDataProfile)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.getMCVideoProfile)
+	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.putMCVideoProfile)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcdata.user-profile/users/{mcdataID}/{document}", svc.getMCDataProfile)
 	// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: the global service configuration documents, read by the users
 	// and the servers (clause 6.3.3.3) and replaced by an administrator (clause 6.3.4.3).
-	mux.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
-	mux.HandleFunc("PUT /xcap-root/{auid}/global/{document}", svc.putServiceConfig)
-	mux.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
+	documents.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
+	documents.HandleFunc("PUT /xcap-root/{auid}/global/{document}", svc.putServiceConfig)
+	documents.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
 	// TS 24.484 clause 8.2.1A: the MCPTT UE configuration document of a user's UE.
-	mux.HandleFunc("GET /xcap-root/"+mcpttUEConfigAUID+"/users/{mcpttID}/{document}", svc.getMCPTTUEConfig)
+	documents.HandleFunc("GET /xcap-root/"+mcpttUEConfigAUID+"/users/{mcpttID}/{document}", svc.getMCPTTUEConfig)
 	// TS 24.484 clause 6.3.13.3.2.2 step e: the entity tags of the documents of a configuration subscription.
 	mux.HandleFunc("GET /internal/configuration-document", svc.getInternalConfigurationDocument)
 }
@@ -364,7 +366,7 @@ func (svc *service) userProfileDocument(id string) ([]byte, int) {
 	if stored, updated := svc.uploadedProfile(user); updated {
 		return stored, http.StatusOK
 	}
-	raw, err := xml.Marshal(svc.servedProfileXML(user))
+	raw, err := xml.Marshal(svc.servedProfileXML(user).completed(user))
 	if err != nil {
 		return nil, http.StatusInternalServerError
 	}
@@ -389,6 +391,10 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 	id := request.PathValue("mcpttID")
 	if !svc.configManager(claims.MCPTTID) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	if err := profileNameConstraint(request.PathValue("document"), "mcptt-user-profile-"); err != nil {
+		writeXCAPError(writer, err)
 		return
 	}
 	user, known := svc.siteUser("mcptt_id", id)

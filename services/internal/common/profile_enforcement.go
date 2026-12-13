@@ -117,7 +117,7 @@ func applyProfile(user User, doc profileXML) User {
 	user.AffiliateOthers = rights["allow-request-to-affiliate-other-users"]
 	user.Groups, user.MaxAffiliations, user.RemoteGroupSelection = nil, 0, nil
 	if on := doc.OnNetwork; on != nil {
-		user.MaxAffiliations = on.MaxAffiliationsN2
+		user.MaxAffiliations = affiliationLimit(on.MaxAffiliationsN2)
 		if on.AnyExt != nil && on.AnyExt.RemoteSelection != nil {
 			for _, entry := range on.AnyExt.RemoteSelection.Entries {
 				user.RemoteGroupSelection = append(user.RemoteGroupSelection, entry.URI)

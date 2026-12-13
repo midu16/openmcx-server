@@ -59,7 +59,9 @@ type profileXML struct {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 8: the <Common> element.
 type profileCommon struct {
-	Index       string              `xml:"index,attr"`
+	Index string `xml:"index,attr"`
+	// Added when the document is served (profile_mandatory.go).
+	UserAlias   *profileUserAlias   `xml:"UserAlias,omitempty"`
 	MCPTTUserID profileEntry        `xml:"MCPTTUserID"`
 	PrivateCall *profilePrivateCall `xml:"PrivateCall,omitempty"`
 	GroupCall   profileGroupCall    `xml:"MCPTT-group-call"`
@@ -226,11 +228,13 @@ func (list *privateCallList) uris() []string {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 10: the <OnNetwork> element.
 type profileOnNetwork struct {
-	Index             string               `xml:"index,attr"`
-	GroupInfo         *profileEntryList    `xml:"MCPTTGroupInfo,omitempty"`
-	MaxAffiliationsN2 int                  `xml:"MaxAffiliationsN2,omitempty"`
-	EmergencyAlert    *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
-	AnyExt            *profileOnNetworkExt `xml:"anyExt,omitempty"`
+	Index             string            `xml:"index,attr"`
+	GroupInfo         *profileEntryList `xml:"MCPTTGroupInfo,omitempty"`
+	MaxAffiliationsN2 int               `xml:"MaxAffiliationsN2,omitempty"`
+	// Added when the document is served (profile_mandatory.go).
+	MaxTransmissionsN7 int                  `xml:"MaxSimultaneousTransmissionsN7,omitempty"`
+	EmergencyAlert     *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
+	AnyExt             *profileOnNetworkExt `xml:"anyExt,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -761,9 +765,9 @@ func octets(hexText string) int {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 8.3.2.1 item 8: the user profile document the CMS serves, with the system's
+// TS 24.484 clause 8.3.2.1 item 8: the user profile document of the configuration, with the system's
 // <MissionCriticalOrganization> (item 8g) and the <LocationUserProfileURI> of the user's location user configuration
-// data document (clause 7.4.1.2).
+// data document (clause 7.4.1.2). The CMS serves it with the mandatory elements added (completed, profile_mandatory.go).
 func (svc *service) servedProfileXML(user User) profileXML {
 	doc := userProfileXML(user)
 	// Item 10 g ii: the functional aliases whose <mcptt-user-list> names the user (TS 24.379 clause 9A.2.2.2.3 step
@@ -787,7 +791,7 @@ func (svc *service) servedProfileXML(user User) profileXML {
 // generates from its configuration.
 func (svc *service) checkProfileDocuments() error {
 	for _, user := range svc.cfg.Users {
-		raw, err := xml.Marshal(svc.servedProfileXML(user))
+		raw, err := xml.Marshal(svc.servedProfileXML(user).completed(user))
 		if err == nil {
 			err = schemaError(userProfileSchema.validate(raw))
 		}
