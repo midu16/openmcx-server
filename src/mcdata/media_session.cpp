@@ -792,6 +792,8 @@ std::shared_ptr<DataServer::MediaSession> DataServer::media_invite_leg(const Sip
   leg->adhoc = invite.adhoc;
   leg->aliases = invite.called_aliases;
   leg->started = monotonic_ms();
+  if (!invite.group_request && !invite.adhoc)
+    leg->max_time_ms = limit(profile(user.id).value("mcdata", Json::object()), "max_time_1to1_ms");
   leg->deadline = monotonic_ms() +
                   cfg_.at("mcdata").value("media", Json::object()).value(session ? "idle_ms" : "session_ms", 60000u);
   answer = media_offer(leg, &offer);

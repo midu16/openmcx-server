@@ -448,6 +448,41 @@ struct ServiceFloorControl {
 ServiceFloorControl parse_service_floor_control(std::string_view xml);
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.7 (MCPTT) and 9.4.2.7 (MCVideo): the call values of <on-network>, in milliseconds; absent
+// when the document does not have the element, and the server's own value then stands.
+struct ServiceCallSettings {
+  // MCPTT <private-call>/<hang-time>, MCVideo <private-call-hang-timer>: T4 (TS 24.380 clause 11.1.3), T1 (TS 24.581
+  // clause 11.1.3) of a private call.
+  std::optional<std::uint64_t> private_hang_ms;
+  // MCPTT <private-call>/<max-duration-with-floor-control> and <max-duration-without-floor-control>.
+  std::optional<std::uint64_t> private_max_ms, private_max_without_floor_ms;
+  // MCPTT <emergency-call>/<private-cancel-timeout> and <group-time-limit> (TNG2, TS 24.379 clause 6.3.3.5.2).
+  std::optional<std::uint64_t> private_emergency_ms, group_emergency_ms;
+  // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the <anyExt>.
+  std::optional<std::uint64_t> adhoc_hang_ms, adhoc_max_ms;
+  // MCPTT <num-levels-priority-hierarchy>, 4 to 256 (TS 24.380 clause 14.3.3).
+  std::optional<unsigned> priority_levels;
+  // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4").
+  std::map<std::string, std::uint64_t> transmission_timers;
+};
+
+ServiceCallSettings parse_service_call_settings(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.2.2.7: the settings of an MCPTT UE configuration document the client applies. A limit the document
+// does not have is absent.
+struct UeConfiguration {
+  // <Max-Simul-Call-N10>, <Max-Simul-Call-N4> and <Max-Simul-Trans-N5>.
+  std::optional<unsigned> max_private_calls, max_group_calls, max_transmissions;
+  // <Prioritized-MCPTT-Group>: the <group-priority-hierarchy> of each <MCPTT-Group-ID>, 0 the lowest, 7 the highest.
+  std::map<std::string, unsigned> group_priorities;
+  // <IPv6Preferred>, for a UE with both IPv4 and IPv6.
+  bool ipv6_preferred = false;
+};
+
+UeConfiguration parse_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 10.4.2.1 items e) and f) (MCData) with clause 10.4.2.6: <file-availability>, in seconds; without
 // <max-file-availability> "there is no limit imposed on file availability time" (no value). default_s has no value in a
 // document without <on-network>.

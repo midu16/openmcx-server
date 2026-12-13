@@ -55,9 +55,12 @@ std::string affiliation_command_mime(const ServiceProfile &service);
 // TS 24.484 tables 8.3.2.7-24 and 8.3.2.7-25 (MCVideo: clause 9.3.2.7): whether a user profile (the servers' JSON
 // form: "request_affiliated_groups", "affiliate_others") authorises the user to determine another user's affiliation
 // status (TS 24.379 clause 9.2.2.2.4 step 4); and to send it an affiliation status change request in negotiated mode
-// (clause 9.2.2.2.8 step 3) or to change its affiliations in mandatory mode (clause 9.2.2.2.3 step 4).
+// (clause 9.2.2.2.8 step 3) or to change its affiliations in mandatory mode (clause 9.2.2.2.3 step 4). A request in
+// negotiated mode, which the other user may refuse, is also open to a user with "recommend_affiliation"
+// (<allow-recommend-to-affiliate-other-users>, table 8.3.2.7-26).
 bool may_determine_affiliation(const Json &profile);
 bool may_request_affiliation(const Json &profile);
+bool may_recommend_affiliation(const Json &profile);
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.2.2.4 steps 1 to 5 (TS 24.281 clause 8.2.2.2.4): the answer to a SUBSCRIBE for the

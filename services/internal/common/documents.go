@@ -47,6 +47,8 @@ type publicUser struct {
 	// and 8.3.2.7-25).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
 	AffiliateOthers         bool `json:"affiliate_others,omitempty"`
+	// <allow-recommend-to-affiliate-other-users> (table 8.3.2.7-26).
+	RecommendAffiliation bool `json:"recommend_affiliation,omitempty"`
 	// <allow-regroup> (TS 24.379 clause 16.2.2.2 step 3).
 	Regroup bool `json:"regroup,omitempty"`
 	// <allow-location-info-when-talking> (TS 24.484 clause 8.3.2.7).
@@ -484,6 +486,7 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
 		return
 	}
+	svc.reportSettingsWithoutEffect(mcpttProfileAUID+" "+id, claims.MCPTTID, raw, generated)
 	svc.logEvent("user_profile_updated", map[string]any{"user_id": id, "by": claims.MCPTTID})
 	writer.Header().Set("ETag", documentETag(raw))
 	if created {
@@ -665,7 +668,7 @@ func (svc *service) getInternalUser(writer http.ResponseWriter, request *http.Re
 	}
 	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: user.profileIndex(), MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
 		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
-		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers,
+		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers, RecommendAffiliation: user.RecommendAffiliation,
 		Regroup: user.Regroup, LocationWhenTalking: user.LocationWhenTalking, TriggerRemoteFloorRequest: user.TriggerRemoteFloorRequest, RemoteGroupSelection: user.RemoteGroupSelection, MCDataID: user.MCDataID, MCData: user.MCData, MCVideoID: user.MCVideoID, MCVideo: user.MCVideo, Location: user.Location, Organization: svc.cfg.organization()})
 }
 

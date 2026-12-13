@@ -192,6 +192,7 @@ type mcvideoRights struct {
 	// <allow-request-affiliated-groups> and <allow-request-to-affiliate-other-users> (TS 24.484 clause 9.3.2.7).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
 	AffiliateOthers         bool `json:"affiliate_others,omitempty"`
+	RecommendAffiliation    bool `json:"recommend_affiliation,omitempty"`
 	// <allow-query-functional-alias-other-user> (TS 24.281 clause 20.2.2.2.10 step 1).
 	FunctionalAliasQuery bool `json:"functional_alias_query,omitempty"`
 	// The affiliation rules of the user's MCVideo groups, by group ID, in the form of the MCPTT and MCData ones
@@ -233,7 +234,7 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 	add := func(space string) func(bool, string) {
 		return func(ok bool, name string) {
 			if ok {
-				out = append(out, profileRight{space, name})
+				out = append(out, profileRight{space: space, name: name})
 			}
 		}
 	}
@@ -249,6 +250,9 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 		video(private.IncomingAny, "allow-to-receive-private-call-from-any-user")
 		video(private.AmbientRemote, "allow-request-remote-initiated-ambient-viewing")
 		video(private.AmbientLocal, "allow-request-locally-initiated-ambient-viewing")
+		if private.DenyMediaProtection {
+			out = append(out, profileRight{mcvideoProfileNS, "allow-private-call-media-protection", true})
+		}
 	}
 	alert, alertCancel := false, false
 	if private := rights.PrivateCall; private != nil {
@@ -277,6 +281,7 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 	video(rights.Regroup, "allow-regroup")
 	video(rights.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	video(rights.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	video(rights.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
 	video(rights.AllowRevokeTransmit, "allow-revoke-transmit")
 	video(rights.FunctionalAliasTakeover, "allow-takeover-functional-alias-other-user")
 	video(rights.FunctionalAliasQuery, "allow-query-functional-alias-other-user")
@@ -310,6 +315,7 @@ func (svc *service) mcvideoProfileXML(user User) (mcvideoProfileXML, error) {
 			return mcvideoProfileXML{}, fmt.Errorf("MCVideo group call priority %d out of range", groupCall.Priority)
 		}
 		doc.Common.GroupCall.Priority = groupCall.Priority
+		doc.Common.GroupCall.MaxCallsN6 = max(groupCall.MaxCalls, 1)
 	}
 	doc.Common.AnyExt = &locationURIExt{LocationURI: svc.locationDocumentURI(user.MCVideoID, user.profileIndex())}
 	ext := &mcvideoProfileExtension{}
@@ -441,6 +447,7 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		"allow-query-functional-alias-other-user":    func() { rights.FunctionalAliasQuery = true },
 		"allow-request-affiliated-groups":            func() { rights.RequestAffiliatedGroups = true },
 		"allow-request-to-affiliate-other-users":     func() { rights.AffiliateOthers = true },
+		"allow-recommend-to-affiliate-other-users":   func() { rights.RecommendAffiliation = true },
 	}
 	own := map[string]func(){
 		"allow-remote-transmit":        func() { rights.AllowRemoteTransmit = true },
@@ -462,6 +469,13 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 	if doc.Ruleset.denied(mcvideoProfileNS, "allow-private-call-participation") {
 		no := false
 		private().Callable = &no
+	}
+	// Protection is allowed by default: only "false" denies it.
+	if doc.Ruleset.denied(mcvideoProfileNS, "allow-private-call-media-protection") {
+		private().DenyMediaProtection = true
+	}
+	if limit := profileLimit(doc.Common.GroupCall.MaxCallsN6); limit > 0 {
+		group().MaxCalls = limit
 	}
 	dedicated := func(entry profileEntry, set func(string)) {
 		if entry.EntryInfo == "DedicatedGroup" && entry.URI != "" {
@@ -488,7 +502,7 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		}
 	}
 	if on := doc.OnNetwork; on != nil {
-		rights.MaxAffiliations = affiliationLimit(on.MaxAffiliationsN2)
+		rights.MaxAffiliations = profileLimit(on.MaxAffiliationsN2)
 		if on.RemoteSelection != nil {
 			for _, entry := range on.RemoteSelection.Entries {
 				rights.RemoteGroupSelection = append(rights.RemoteGroupSelection, entry.URI)

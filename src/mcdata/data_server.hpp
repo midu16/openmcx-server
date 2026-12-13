@@ -347,6 +347,8 @@ class DataServer {
     // TS 24.282 clause 13: the originating leg of a session or transfer measures the
     // communication against the transmission time and data limits.
     std::uint64_t started = 0, relayed_bytes = 0;
+    // <MaxTime1To1> of the originator's profile for a one-to-one communication (TS 24.484 clause 10.3.2.7); 0: none.
+    std::uint64_t max_time_ms = 0;
     std::vector<std::pair<std::string, std::string>> pending; // bodies to send once bound
     std::string pending_file;                                 // a file to send once bound
     // A file sent on this leg that its recipient has not answered yet: closing

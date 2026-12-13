@@ -24,6 +24,7 @@ enum class Warning {
   function_not_allowed,                  // code 100 in TS 24.379 and TS 24.281 table 4.4.2-2, with a detailed reason
   service_authorisation_failed,          // code 101 in TS 24.379 and TS 24.281 table 4.4.2-2
   too_many_affiliations,                 // code 102 in TS 24.379 and TS 24.281 table 4.4.2-2
+  max_group_calls,                       // code 103 in TS 24.379 and TS 24.281 table 4.4.2-2
   broadcast_subscription,                // code 105 in TS 24.379 and TS 24.281 table 4.4.2-2
   private_call_not_authorised,           // code 107 in TS 24.379 and TS 24.281 table 4.4.2-2
   declined,                              // code 110 in TS 24.379 and TS 24.281 table 4.4.2-2
@@ -132,6 +133,7 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::function_not_allowed: return {100, "function not allowed due to "};
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
+  case Warning::max_group_calls: return {103, "maximum simultaneous MCPTT group calls reached"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};
@@ -238,6 +240,7 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::function_not_allowed: return {100, "function not allowed due to "};
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
+  case Warning::max_group_calls: return {103, "maximum simultaneous MCVideo group calls reached"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};

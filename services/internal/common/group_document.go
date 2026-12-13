@@ -62,15 +62,20 @@ type listServiceXML struct {
 	URI  string        `xml:"uri,attr"`
 	List *groupListXML `xml:"list"`
 	// <cp:ruleset>: <on-network-allow-getting-member-list> for the members (TS 24.481 clause 7.2.12.1).
-	Ruleset              *rulesetXML          `xml:"urn:ietf:params:xml:ns:common-policy ruleset"`
-	SupportedServices    supportedServicesXML `xml:"urn:oma:xml:xdm:extensions supported-services"`
-	InviteMembers        *bool                `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-invite-members,omitempty"`
-	MaxDuration          string               `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-maximum-duration,omitempty"`
-	MaxParticipants      int                  `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-max-participant-count,omitempty"`
-	PreconfiguredUseOnly bool                 `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 preconfigured-group-use-only,omitempty"`
-	PermittedArea        *groupAreaXML        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 permitted-geographic-area,omitempty"`
-	MandatoryArea        *groupAreaXML        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mandatory-geographic-area,omitempty"`
-	Disabled             *struct{}            `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-disabled,omitempty"`
+	Ruleset           *rulesetXML          `xml:"urn:ietf:params:xml:ns:common-policy ruleset"`
+	SupportedServices supportedServicesXML `xml:"urn:oma:xml:xdm:extensions supported-services"`
+	InviteMembers     *bool                `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-invite-members,omitempty"`
+	MaxDuration       string               `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-maximum-duration,omitempty"`
+	// TS 24.481 clause 7.2.8: the group call hang timer (T4 of TS 24.380 clause 11.1.3, T1 of TS 24.581 clause 11.1.3) and
+	// the time limits of the in-progress emergency and imminent peril states.
+	HangTimer            string        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-hang-timer,omitempty"`
+	EmergencyTimeout     string        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-in-progress-emergency-state-cancellation-timeout,omitempty"`
+	ImminentTimeout      string        `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-in-progress-imminent-peril-state-cancellation-timeout,omitempty"`
+	MaxParticipants      int           `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-max-participant-count,omitempty"`
+	PreconfiguredUseOnly bool          `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 preconfigured-group-use-only,omitempty"`
+	PermittedArea        *groupAreaXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 permitted-geographic-area,omitempty"`
+	MandatoryArea        *groupAreaXML `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 mandatory-geographic-area,omitempty"`
+	Disabled             *struct{}     `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 on-network-disabled,omitempty"`
 	// The protection of the group (protected): <protect-media> and <protect-floor-control-signalling> of an MCPTT group
 	// document, and the elements of an MCVideo and of an MCData one (TS 24.481 clause 7.2.2).
 	ProtectMedia        *bool `xml:"urn:3gpp:ns:mcpttGroupInfo:1.0 protect-media"`
@@ -457,6 +462,9 @@ func groupDocument(group Group, withList bool) ([]byte, error) {
 	if group.MCVideo != nil {
 		ls.SupportedServices.Services = append(ls.SupportedServices.Services, serviceXML{Enabler: mcvideoICSI})
 	}
+	ls.HangTimer = policyDuration(group.CallPolicy, "inactivity_timeout_ms")
+	ls.EmergencyTimeout = policyDuration(group.PriorityPolicy, "emergency_timeout_ms")
+	ls.ImminentTimeout = policyDuration(group.PriorityPolicy, "imminent_timeout_ms")
 	if max, ok := group.CallPolicy["max_participants"].(float64); ok {
 		ls.MaxParticipants = int(max)
 	}
@@ -624,6 +632,45 @@ func readMaximumDuration(policy *map[string]interface{}, duration string) error 
 }
 
 // ------------------------------------------------------------------------------
+// Helper: a policy's positive number of milliseconds as an xs:duration, empty without one.
+func policyDuration(policy map[string]interface{}, key string) string {
+	if ms, ok := policy[key].(float64); ok && ms > 0 {
+		return acknowledgementDuration(ms)
+	}
+	return ""
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a duration element as a key of a policy that does not have it; none for an absent element or a
+// zero one.
+func readPolicyDuration(policy *map[string]interface{}, key, duration string) error {
+	if duration = strings.TrimSpace(duration); duration == "" {
+		return nil
+	}
+	ms, err := acknowledgementMs(duration)
+	if err != nil {
+		return err
+	}
+	if ms > 0 {
+		setPolicy(policy, key, ms)
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: the timers of a group's calls (the MCVideo group calls use the same elements, TS 24.581 clause
+// 11.1.3), in the policies the MC servers read.
+func readGroupTimers(callPolicy, priorityPolicy *map[string]interface{}, ls listServiceXML) error {
+	if err := readPolicyDuration(callPolicy, "inactivity_timeout_ms", ls.HangTimer); err != nil {
+		return err
+	}
+	if err := readPolicyDuration(priorityPolicy, "emergency_timeout_ms", ls.EmergencyTimeout); err != nil {
+		return err
+	}
+	return readPolicyDuration(priorityPolicy, "imminent_timeout_ms", ls.ImminentTimeout)
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.481 clauses 7.2.2 and 7.2.8: the MCVideo and the MCData part of a group document without the project extension's
 // (another GMC's): the members by <mcvideo-mcvideo-id> and <mcdata-mcdata-id>, the services by the enablers of
 // <supported-services>, and the elements of each service; an absent <mcdata-allow-...> element means "true".
@@ -661,6 +708,9 @@ func readServiceParts(group *Group, ls listServiceXML) error {
 	}
 	if group.MCVideo == nil && (supports(mcvideoICSI) || len(video.Members) > 0) {
 		if err := readMaximumDuration(&video.CallPolicy, ls.MCVideoMaxDuration); err != nil {
+			return err
+		}
+		if err := readGroupTimers(&video.CallPolicy, &video.PriorityPolicy, ls); err != nil {
 			return err
 		}
 		video.PreconfiguredUseOnly = ls.PreconfiguredUseOnly
@@ -786,6 +836,9 @@ func parseGroupDocument(raw []byte) (Group, error) {
 		setPolicy(&group.CallPolicy, "max_participants", float64(ls.MaxParticipants))
 	}
 	if err := readMaximumDuration(&group.CallPolicy, ls.MaxDuration); err != nil {
+		return Group{}, err
+	}
+	if err := readGroupTimers(&group.CallPolicy, &group.PriorityPolicy, ls); err != nil {
 		return Group{}, err
 	}
 	if err := readAcknowledgement(&group, ls); err != nil {

@@ -333,7 +333,9 @@ void DataServer::release_tick(std::uint64_t now) {
   std::vector<std::pair<std::string, std::string>> exceeded;
   for (const auto &[dialog, leg] : media_) {
     if (!leg->originating || leg->key.empty() || releases_.contains(leg->key)) continue;
-    if (max_duration && now - leg->started >= max_duration)
+    // The server's limit, and <MaxTime1To1> of the originator's profile in a one-to-one communication.
+    if ((max_duration && now - leg->started >= max_duration) ||
+        (leg->max_time_ms && now - leg->started >= leg->max_time_ms))
       exceeded.emplace_back(leg->key, "time limit expiry");
     else if (max_bytes && leg->relayed_bytes > max_bytes)
       exceeded.emplace_back(leg->key, "data volume limit");

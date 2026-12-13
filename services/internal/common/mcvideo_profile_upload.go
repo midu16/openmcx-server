@@ -148,6 +148,7 @@ func (svc *service) putMCVideoProfile(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
 		return
 	}
+	svc.reportSettingsWithoutEffect(mcvideoProfileAUID+" "+id, claims.MCPTTID, raw, generated)
 	svc.logEvent("mcvideo_user_profile_updated", map[string]any{"user_id": id, "by": claims.MCPTTID})
 	writer.Header().Set("ETag", documentETag(raw))
 	if created {

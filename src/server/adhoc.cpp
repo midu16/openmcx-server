@@ -19,6 +19,11 @@ namespace mcx {
 // limits that to a pre-arranged MCVideo group call, so an MCVideo ad hoc group call goes on without its initiator.
 Json McServer::adhoc_call_policy() const {
   auto policy = cfg_.at(svc_.name).value("adhoc_call", Json::object());
+  // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the service configuration document (TS 24.484 clauses
+  // 8.4.2.7 and 9.4.2.7), in place of the server's own.
+  const auto settings = call_settings();
+  if (settings.contains("adhoc_hang_ms")) policy["inactivity_timeout_ms"] = settings["adhoc_hang_ms"];
+  if (settings.contains("adhoc_max_ms")) policy["maximum_duration_ms"] = settings["adhoc_max_ms"];
   policy["minimum_participants"] = 2;
   policy["protect_floor"] = adhoc_floor_protected(cfg_.value("security", Json()), keys_ != nullptr);
   if (svc_.service == Service::mcvideo)
@@ -289,7 +294,7 @@ std::shared_ptr<McServer::Session> McServer::make_adhoc_session(const User &user
     session->initiator_alias = info.functional_alias;
   // TNG2 (in-progress emergency group call timer) releases the ad hoc session (TS 24.379 clause 17.4.2.2 step 14A).
   if (priority.emergency)
-    session->priority.emergency_deadline = monotonic_ms() + session_policy_timeout("emergency_timeout_ms", 300000u);
+    session->priority.emergency_deadline = monotonic_ms() + call_settings().value("group_emergency_ms", session_policy_timeout("emergency_timeout_ms", 300000u));
   // The ad hoc group of an emergency alert keeps its identity (TS 24.379 clause 17.4.2.2 step 10).
   session->group = alert_group ? info.request_uri : adhoc_group_identity();
   session->uri = session_service_ + ";mcptt-session=" + random_id();

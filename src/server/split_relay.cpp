@@ -209,6 +209,7 @@ SipResponse McServer::relay_outgoing(const SipMessage &message, User &user, cons
     return response;
   }
   relay->ambient_party = outgoing.session_type == svc_.ambient && outgoing.ambient_listening_type == "local-init";
+  if (outgoing.session_type == "prearranged" || outgoing.session_type == "chat") relay->group = outgoing.request_uri;
   relay->implicit_group = begin_implicit_affiliation(user, outgoing, false);
   const auto headers = relayed_to(peer, relayed_headers(message.headers));
   auto parts = with_calling_user(

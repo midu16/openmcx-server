@@ -871,7 +871,7 @@ func TestCMSServesMCDataPolicyByMCDataID(test *testing.T) {
 		test.Fatalf("unexpected MCData user: %s", rr.Body.String())
 	}
 	if actions := fmt.Sprint(profileRights(cfg.Users[0])); !strings.Contains(actions, "allow-transmit-data") ||
-		!strings.Contains(actions, "allow-adhoc-group-data-comn}") || strings.Contains(actions, "allow-adhoc-group-data-comn-participation") {
+		!strings.Contains(actions, "allow-adhoc-group-data-comn false}") || strings.Contains(actions, "allow-adhoc-group-data-comn-participation") {
 		test.Fatalf("allow-transmit-data not granted: %v", actions)
 	}
 	bad := testConfig()

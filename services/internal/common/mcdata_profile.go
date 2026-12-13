@@ -39,7 +39,7 @@ import (
 // there.
 const (
 	mcdataProfileMIME = "application/vnd.3gpp.mcdata-user-profile+xml"
-	// <MaxTime1To1>: this system sets no time limit on a one-to-one communication; one day stands for none.
+	// <MaxTime1To1> has no value for "no limit": one day stands for none (max_time_1to1_ms 0).
 	mcdataMaxTime1To1 = "P1D"
 	// <MaxData1To1> is a positiveInteger; the largest value stands for no limit (max_data_1to1 0).
 	mcdataNoDataLimit = 4294967295
@@ -192,7 +192,7 @@ func mcdataProfileRights(user User) []profileRight {
 	}
 	add := func(ok bool, name string) {
 		if ok {
-			out = append(out, profileRight{mcdataProfileNS, name})
+			out = append(out, profileRight{space: mcdataProfileNS, name: name})
 		}
 	}
 	add(policy.TransmitData, "allow-transmit-data")
@@ -214,6 +214,7 @@ func mcdataProfileRights(user User) []profileRight {
 	add(policy.AdhocParticipation, "allow-adhoc-group-data-comn-participation")
 	add(policy.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	add(policy.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	add(policy.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
 	add(policy.AdhocAlert, "allow-activate-adhoc-group-emergency-alert")
 	add(policy.AdhocAlertCancel, "allow-cancel-adhoc-group-emergency-alert")
 	return out
@@ -303,6 +304,9 @@ func (svc *service) mcdataProfileXML(user User) mcdataProfileXML {
 		func(alias FunctionalAlias) []string { return alias.MCDataUsers })
 	if policy.MaxData1To1 > 0 {
 		doc.Common.TxRx.MaxData1To1 = int64(policy.MaxData1To1)
+	}
+	if policy.MaxTime1To1Ms > 0 {
+		doc.Common.TxRx.MaxTime1To1 = durationOf(policy.MaxTime1To1Ms)
 	}
 	if len(policy.AlertGroups) > 0 {
 		doc.Common.GroupAlert.Entry = groupInitiationEntry(policy.AlertGroups[0])

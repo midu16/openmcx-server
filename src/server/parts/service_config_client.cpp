@@ -49,6 +49,25 @@ Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
            {"signalling_protection",
             {{"confidentiality", protection.confidentiality}, {"integrity", protection.integrity}}},
            {"protection_between_servers", {{"allow_signalling", protection.between_servers}}}};
+  // The values a document sets replace the server's own (call_settings); one it does not have leaves them.
+  const auto calls = parse_service_call_settings(xml);
+  Json settings = Json::object();
+  const auto setting = [&](const char *name, const auto &value) {
+    if (value) settings[name] = *value;
+  };
+  setting("private_hang_ms", calls.private_hang_ms);
+  setting("private_max_ms", calls.private_max_ms);
+  // A zero length would end each emergency as it starts: read as not set.
+  if (calls.private_emergency_ms.value_or(0)) setting("private_emergency_ms", calls.private_emergency_ms);
+  if (calls.group_emergency_ms.value_or(0)) setting("group_emergency_ms", calls.group_emergency_ms);
+  setting("adhoc_hang_ms", calls.adhoc_hang_ms);
+  setting("adhoc_max_ms", calls.adhoc_max_ms);
+  setting("priority_levels", calls.priority_levels);
+  // A retransmission timer of zero, or no transmission at all, is read as not set (T2 and C2 may be zero: no repeats).
+  auto timers = calls.transmission_timers;
+  std::erase_if(timers, [](const auto &timer) { return !timer.second && timer.first != "t2" && timer.first != "c2"; });
+  if (!timers.empty()) settings["transmission_timers"] = timers;
+  out["call_settings"] = std::move(settings);
   if (svc.service == Service::mcptt) {
     out["protection_between_servers"]["allow_floor_control"] = protection.between_servers_control;
     const auto floor = parse_service_floor_control(xml);

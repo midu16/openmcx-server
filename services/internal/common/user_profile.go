@@ -439,8 +439,15 @@ var release13Actions = map[string]bool{
 }
 
 // ------------------------------------------------------------------------------
-// Helper: profileRight is a granted right: an element name in a namespace.
-type profileRight struct{ space, name string }
+// Helper: profileRight is a right: an element name in a namespace, "true" unless it is denied.
+type profileRight struct {
+	space, name string
+	denied      bool
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the element's value.
+func (right profileRight) text() string { return strconv.FormatBool(!right.denied) }
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 11: profileRights lists the rights a user's configuration grants, as elements of
@@ -450,7 +457,7 @@ func profileRights(user User) []profileRight {
 	add := func(space string) func(bool, string) {
 		return func(ok bool, name string) {
 			if ok {
-				out = append(out, profileRight{space, name})
+				out = append(out, profileRight{space: space, name: name})
 			}
 		}
 	}
@@ -477,6 +484,13 @@ func profileRights(user User) []profileRight {
 		mcptt(private.IncomingAny, "allow-to-receive-private-call-from-any-user")
 		mcptt(private.AmbientRemote, "allow-request-remote-initiated-ambient-listening")
 		mcptt(private.AmbientLocal, "allow-request-locally-initiated-ambient-listening")
+		mcptt(private.OverrideTransmission, "allow-override-of-transmission")
+		if private.DenyMediaProtection {
+			out = append(out, profileRight{profileNS, "allow-private-call-media-protection", true})
+		}
+		if private.DenyFloorProtection {
+			out = append(out, profileRight{profileNS, "allow-private-call-floor-control-protection", true})
+		}
 	}
 	if adhoc := user.AdhocCall; adhoc != nil {
 		mcptt(adhoc.Allow, "allow-adhoc-group-call")
@@ -507,6 +521,8 @@ func profileRights(user User) []profileRight {
 	mcptt(user.TriggerRemoteFloorRequest, "allow-trigger-remote-floor-request")
 	mcptt(user.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	mcptt(user.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	mcptt(user.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
+	mcptt(user.AliasManagement, "allow-create-delete-user-alias")
 	if mcdataPolicy := user.MCData; mcdataPolicy != nil {
 		mcdata := add(mcdataProfileNS)
 		mcdata(mcdataPolicy.TransmitData, "allow-transmit-data")
@@ -556,7 +572,7 @@ func profileRulesetOf(user User) *profileRuleset {
 func rulesetOf(rights []profileRight, space string, direct map[string]bool) *profileRuleset {
 	var items, extension []profileElement
 	for _, right := range rights {
-		element := profileElement{XMLName: xml.Name{Space: right.space, Local: right.name}, Text: "true"}
+		element := profileElement{XMLName: xml.Name{Space: right.space, Local: right.name}, Text: right.text()}
 		if right.space == space && !direct[right.name] {
 			extension = append(extension, element)
 		} else {
@@ -634,6 +650,7 @@ func userProfileXML(user User) profileXML {
 		doc.Common.GroupCall.Emergency.Entry = groupInitiationEntry(groupCall.EmergencyGroup)
 		doc.Common.GroupCall.Imminent.Entry = groupInitiationEntry(groupCall.ImminentGroup)
 		doc.Common.GroupCall.Alert.Entry = groupInitiationEntry(groupCall.AlertGroup)
+		doc.Common.GroupCall.MaxCallsN6 = max(groupCall.MaxCalls, 1)
 	}
 	on := &profileOnNetwork{Index: "0", MaxAffiliationsN2: user.MaxAffiliations}
 	if len(user.Groups) > 0 {

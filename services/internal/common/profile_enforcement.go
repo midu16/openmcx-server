@@ -48,6 +48,10 @@ func applyProfile(user User, doc profileXML) User {
 	private.IncomingAny = rights["allow-to-receive-private-call-from-any-user"]
 	private.AmbientRemote = rights["allow-request-remote-initiated-ambient-listening"]
 	private.AmbientLocal = rights["allow-request-locally-initiated-ambient-listening"]
+	private.OverrideTransmission = rights["allow-override-of-transmission"]
+	// TS 24.484 tables 8.3.2.7-22 and 8.3.2.7-23: protection is allowed by default, so only "false" denies it.
+	private.DenyMediaProtection = doc.Ruleset.denied(profileNS, "allow-private-call-media-protection")
+	private.DenyFloorProtection = doc.Ruleset.denied(profileNS, "allow-private-call-floor-control-protection")
 	callable := rights["allow-private-call-participation"]
 	private.Callable = &callable
 	if call := doc.Common.PrivateCall; call != nil {
@@ -103,7 +107,7 @@ func applyProfile(user User, doc profileXML) User {
 		return ""
 	}
 	groupCall := doc.Common.GroupCall
-	user.GroupCall = &GroupCallPolicy{RemoteInit: rights["allow-request-remote-init-group-call"],
+	user.GroupCall = &GroupCallPolicy{MaxCalls: profileLimit(groupCall.MaxCallsN6), RemoteInit: rights["allow-request-remote-init-group-call"],
 		Emergency: rights["allow-emergency-group-call"], EmergencyGroup: dedicated(groupCall.Emergency.Entry),
 		EmergencyCancel: rights["allow-cancel-group-emergency"],
 		Imminent:        rights["allow-imminent-peril-call"], ImminentGroup: dedicated(groupCall.Imminent.Entry),
@@ -119,9 +123,11 @@ func applyProfile(user User, doc profileXML) User {
 	user.TriggerRemoteFloorRequest = rights["allow-trigger-remote-floor-request"]
 	user.RequestAffiliatedGroups = rights["allow-request-affiliated-groups"]
 	user.AffiliateOthers = rights["allow-request-to-affiliate-other-users"]
+	user.RecommendAffiliation = rights["allow-recommend-to-affiliate-other-users"]
+	user.AliasManagement = rights["allow-create-delete-user-alias"]
 	user.Groups, user.MaxAffiliations, user.RemoteGroupSelection = nil, 0, nil
 	if on := doc.OnNetwork; on != nil {
-		user.MaxAffiliations = affiliationLimit(on.MaxAffiliationsN2)
+		user.MaxAffiliations = profileLimit(on.MaxAffiliationsN2)
 		if on.AnyExt != nil && on.AnyExt.RemoteSelection != nil {
 			for _, entry := range on.AnyExt.RemoteSelection.Entries {
 				user.RemoteGroupSelection = append(user.RemoteGroupSelection, entry.URI)
@@ -296,6 +302,7 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 	policy.AdhocParticipation = rights["allow-adhoc-group-data-comn-participation"]
 	policy.RequestAffiliatedGroups = rights["allow-request-affiliated-groups"]
 	policy.AffiliateOthers = rights["allow-request-to-affiliate-other-users"]
+	policy.RecommendAffiliation = rights["allow-recommend-to-affiliate-other-users"]
 	policy.AdhocAlert = rights["allow-activate-adhoc-group-emergency-alert"]
 	policy.AdhocAlertCancel = rights["allow-cancel-adhoc-group-emergency-alert"]
 
@@ -303,6 +310,12 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 	policy.MaxData1To1 = 0 // no limit
 	if limit := doc.Common.TxRx.MaxData1To1; limit < mcdataNoDataLimit {
 		policy.MaxData1To1 = int(limit)
+	}
+	policy.MaxTime1To1Ms = 0 // no limit
+	if limit := strings.TrimSpace(doc.Common.TxRx.MaxTime1To1); limit != mcdataMaxTime1To1 {
+		if ms, err := acknowledgementMs(limit); err == nil {
+			policy.MaxTime1To1Ms = int(ms)
+		}
 	}
 	if alert := doc.Common.GroupAlert.Entry; alert.EntryInfo != "DedicatedGroup" {
 		policy.AlertGroups = nil

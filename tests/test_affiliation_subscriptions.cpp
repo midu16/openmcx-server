@@ -112,6 +112,11 @@ void Clause_9_2_2_2_8_Step3_Authorisation() {
   assert(may_request_affiliation(Json{{"affiliate_others", true}}));
   assert(!may_request_affiliation(Json{{"request_affiliated_groups", true}}));
   assert(!may_request_affiliation(Json::object()));
+  // TS 24.484 table 8.3.2.7-26: to recommend an affiliation (negotiated mode) is not to change it (mandatory mode).
+  assert(may_recommend_affiliation(Json{{"recommend_affiliation", true}}));
+  assert(may_recommend_affiliation(Json{{"affiliate_others", true}}));
+  assert(!may_request_affiliation(Json{{"recommend_affiliation", true}}));
+  assert(!may_recommend_affiliation(Json::object()));
   assert(!may_request_affiliation(Json::array()));
 }
 

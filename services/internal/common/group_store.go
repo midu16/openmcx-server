@@ -449,6 +449,7 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 			doc.Version = previous.Version + 1
 		}
 		svc.groupDocs.groups[next.ID] = doc
+		svc.reportSettingsWithoutEffect(next.ID, identity, raw, nil)
 		return documentETag(raw), svc.saveDocumentLocked(doc)
 	}
 	previous := target.doc
@@ -467,6 +468,7 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 		doc.Version = stored.Version + 1
 	}
 	svc.groupDocs.groups[doc.ID] = doc
+	svc.reportSettingsWithoutEffect(next.ID, identity, raw, previous.XML)
 	return documentETag(raw), svc.saveDocumentLocked(doc)
 }
 

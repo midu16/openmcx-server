@@ -746,6 +746,7 @@ func (svc *service) putServiceConfig(writer http.ResponseWriter, request *http.R
 		return
 	}
 	svc.serviceConfigMu.Unlock()
+	svc.reportSettingsWithoutEffect(auid, claims.MCPTTID, raw, current)
 	svc.logEvent("service_config_updated", map[string]any{"auid": auid, "by": claims.MCPTTID, "etag": documentETag(raw)})
 	writer.Header().Set("ETag", documentETag(raw))
 	writer.WriteHeader(http.StatusOK)

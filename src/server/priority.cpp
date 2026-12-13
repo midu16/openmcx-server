@@ -479,11 +479,19 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   PriorityState next = state;
   if (info.emergency) next.emergency = *info.emergency;
   if (info.imminent_peril && !next.emergency) next.imminent = *info.imminent_peril;
-  if (info.emergency == true && !policy.value("emergency_timeout_ms", 300000u))
+  if (info.emergency == true && !emergency_time_limit(policy))
     return reject(warn(Warning::function_not_allowed, "invalid emergency timer configuration"));
 
   (void)priority_headers(policy, next); // Validate provisioning before publishing any state.
   return true;
+}
+
+//------------------------------------------------------------------------------
+// The length of TNG2 (in-progress emergency group call timer): the group's own (<on-network-in-progress-emergency-state-
+// cancellation-timeout>, TS 24.481 clause 7.2.8, or its priority policy), else <group-time-limit> of the service
+// configuration document (TS 24.379 clause 6.3.3.5.2), else five minutes.
+unsigned McServer::emergency_time_limit(const Json &policy) const {
+  return policy.value("emergency_timeout_ms", call_settings().value("group_emergency_ms", 300000u));
 }
 
 //------------------------------------------------------------------------------
@@ -498,13 +506,14 @@ void McServer::apply_priority(const std::string &group, const std::string &user,
   if (info.emergency) {
     if (*info.emergency) {
       if (!state.emergency) {
-        const auto timeout = policy.value("emergency_timeout_ms", 300000u);
+        const auto timeout = emergency_time_limit(policy);
         if (!timeout) throw std::runtime_error("emergency_timeout_ms must be positive");
         state.emergency_deadline = monotonic_ms() + timeout;
       }
       state.emergency_users.insert(user);
       state.imminent = false;
       state.imminent_users.clear();
+      state.imminent_deadline = 0;
     } else {
       state.emergency_users.clear();
       state.emergency_deadline = 0;
@@ -514,6 +523,13 @@ void McServer::apply_priority(const std::string &group, const std::string &user,
     state.emergency = *info.emergency;
   }
   if (info.imminent_peril && !state.emergency) {
+    // <on-network-in-progress-imminent-peril-state-cancellation-timeout> of the group document (TS 24.481 clause 7.2.8);
+    // without one the state lasts until it is cancelled.
+    const auto limit = policy.value("imminent_timeout_ms", 0u);
+    if (!*info.imminent_peril)
+      state.imminent_deadline = 0;
+    else if (!state.imminent && limit)
+      state.imminent_deadline = monotonic_ms() + limit;
     state.imminent = *info.imminent_peril;
     if (*info.imminent_peril)
       state.imminent_users.insert(user);
@@ -576,7 +592,10 @@ void McServer::negotiate_priority(Leg &leg, const Json &profile, std::optional<s
   // TS 24.380 clause 4.1.1.4: the configured cap, or the member's <user-priority> of the group document.
   const unsigned cap = caps.contains(leg.user) ? caps.value(leg.user, 0u)
                                                : profile.value("user_priorities", Json::object()).value(leg.user, 0u);
-  const unsigned levels = policy.value("num_levels", 99u);
+  // <num-levels-priority-hierarchy> of the service configuration document (4 to 256; "mc_priority" has at most 99),
+  // unless the group names its own number of levels.
+  const unsigned levels =
+      policy.value("num_levels", std::min(call_settings().value("priority_levels", 99u), 99u));
   if (cap > 99 || levels > 99) throw std::runtime_error("invalid configured floor priority hierarchy");
   leg.local.floor_priority = static_cast<std::uint8_t>(std::min({unsigned(*offer), cap, levels}));
 }
@@ -613,6 +632,13 @@ FloorArbitratorOptions McServer::floor_options() const {
   options.max_idle_transmissions = settings.value("floor_idle_transmissions", 10u);
   options.queue_enabled = settings.value("floor_queue", false);
   options.queue_depth = settings.value("floor_queue_depth", 253u);
+  // TS 24.581 clause 11.1.3: T2, T3 and T4 and their counters as the MCVideo service configuration document sets them.
+  const auto timers = call_settings().value("transmission_timers", Json::object());
+  options.revoke_retry_ms = timers.value("t3", options.revoke_retry_ms);
+  options.grant_retry_ms = timers.value("t4", options.grant_retry_ms);
+  options.max_grant_transmissions = timers.value("c4", options.max_grant_transmissions);
+  options.idle_retry_ms = timers.value("t2", options.idle_retry_ms);
+  options.max_idle_transmissions = timers.value("c2", options.max_idle_transmissions);
   return options;
 }
 

@@ -67,7 +67,7 @@ func (svc *service) mayStoreDocument(request *http.Request, claims TokenClaims) 
 // TS 24.484 clauses 8.3.2.11, 9.3.2.11 and 10.3.2.11, 1): the user of a user profile document may "create, modify, or
 // delete <alias-entry> child elements of the <UserAlias> elements" when the access permissions allow operations on
 // its own data (<allow-any-operation-own-data>). This system has no Access Permissions document: the user's
-// alias_management setting is that rule. The node must be an <alias-entry> of the profile, or an attribute of one, named
+// alias_management setting, or <allow-create-delete-user-alias> of the MCPTT user profile stored for it, is that rule. The node must be an <alias-entry> of the profile, or an attribute of one, named
 // in full.
 func (svc *service) ownAliasChange(request *http.Request, auid, xui string, root *xmlNode, sel nodeSelector) bool {
 	service, ok := map[string]string{mcpttProfileAUID: "mcptt_id", mcvideoProfileAUID: "mcvideo_id",
@@ -90,7 +90,7 @@ func (svc *service) ownAliasChange(request *http.Request, auid, xui string, root
 		return false
 	}
 	user, known := svc.siteUser(service, own)
-	return known && user.AliasManagement
+	return known && svc.effectiveUser(user).AliasManagement
 }
 
 // ------------------------------------------------------------------------------

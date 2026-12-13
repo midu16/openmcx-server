@@ -343,6 +343,15 @@ void McServer::expire_emergency_states(std::uint64_t now) {
       apply_priority(group, "", change, profile);
       schedule([this, group, change] { priority_fanout(group, "", change); });
       event("emergency_timer_expired", {{"group_id", group}});
+    } else if (!priority.emergency && priority.imminent && priority.imminent_deadline &&
+               now >= priority.imminent_deadline) {
+      // TS 24.481 clause 7.2.8: the timeout for the cancellation of an in-progress imminent peril group call.
+      McpttInfo change;
+      change.imminent_peril = false;
+      const auto profile = priority.profile;
+      apply_priority(group, "", change, profile);
+      schedule([this, group, change] { priority_fanout(group, "", change); });
+      event("imminent_peril_timer_expired", {{"group_id", group}});
     }
   }
 }
@@ -395,6 +404,9 @@ void McServer::resume_preempted_fanouts(std::uint64_t now) {
 // timers, the end of a broadcast (TS 23.379 clause 10.6.2.5.2 step 3) and the policy revalidation every 2 s.
 void McServer::supervise_session(const std::string &group, const std::shared_ptr<Session> &session, std::uint64_t now) {
   complete_setup(session);
+  if (session->private_call && session->priority.emergency && session->priority.emergency_deadline &&
+      now >= session->priority.emergency_deadline)
+    expire_private_emergency(*session);
   if (!session->ambient.empty()) {
     // TS 24.379 clause 11.1.6.4.1 step 9: the private call timer runs from the invitation. The
     // listened-to user transmits throughout, so there is no inactivity release.

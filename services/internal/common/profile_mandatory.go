@@ -26,6 +26,7 @@ import (
 //
 // Values that stand for "none" or "no limit", where the configuration sets none:
 //   - <MaxAffiliationsN2>: the largest unsignedInt, as <MaxData1To1>; 0 would allow no affiliation;
+//   - <MaxSimultaneousCallsN6>: the same value;
 //   - the <entry> of a private recipient: "UsePreConfigured" without a <uri-entry> value, so no target is authorised.
 const profileNoLimit = mcdataNoDataLimit
 
@@ -52,8 +53,8 @@ func userAlias(user User, id string) *profileUserAlias {
 }
 
 // ------------------------------------------------------------------------------
-// Helper: a <MaxAffiliationsN2> read back from a document: the configuration's 0 for no limit.
-func affiliationLimit(value int) int {
+// Helper: a <MaxAffiliationsN2> or <MaxSimultaneousCallsN6> read back from a document: the configuration's 0 for no limit.
+func profileLimit(value int) int {
 	if value >= profileNoLimit {
 		return 0
 	}
@@ -69,6 +70,9 @@ func noRecipientEntry() profileEntry { return profileEntry{EntryInfo: "UsePreCon
 // 10 c), 10 e) and 10 f), and the "index" of each <entry>.
 func (doc profileXML) completed(user User) profileXML {
 	doc.Common.UserAlias = userAlias(user, user.MCPTTID)
+	if user.GroupCall == nil || user.GroupCall.MaxCalls <= 0 {
+		doc.Common.GroupCall.MaxCallsN6 = profileNoLimit
+	}
 	if call := doc.Common.PrivateCall; call != nil && call.Emergency == nil {
 		call.Emergency = &profilePrivateEmergency{}
 		call.Emergency.Recipient.Entry = noRecipientEntry()
@@ -92,6 +96,9 @@ func (doc profileXML) completed(user User) profileXML {
 // and 9 f), and the "index" of each <entry>.
 func (doc mcvideoProfileXML) completed(user User) mcvideoProfileXML {
 	doc.Common.UserAlias = userAlias(user, user.MCVideoID)
+	if rights, err := mcvideoRightsOf(user); err == nil && (rights.GroupCall == nil || rights.GroupCall.MaxCalls <= 0) {
+		doc.Common.GroupCall.MaxCallsN6 = profileNoLimit
+	}
 	if call := doc.Common.PrivateCall; call != nil {
 		// The schema has one recipient: with several, or any, the user chooses, and the server checks the choice against
 		// the list in this implementation's extension.
