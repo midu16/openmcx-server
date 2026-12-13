@@ -78,6 +78,10 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =te
 | TM-06 | Carol selects a temporary group, stays affiliated to south and places the call | Her participating function sends the INVITE to mcptt-south (§10.1.1.3.1.1), which checks her and sends an INVITE with the isfocus tag, `<mcptt-calling-group-id>` south and `<required>` to mcptt-server (§10.1.1.5.5, §6.3.4.1.4); mcptt-server creates the temporary group session, answers at once, invites north and sends no INVITE for south (§10.1.1.4.2 step 14 f)); carol is answered with warning 148 and mcptt-south invites dave. Carol and alice talk through the relay. When carol and dave have left, mcptt-south ends its leg and the session ends for north |
 | TM-07 | Carol holds an emergency call of south; a temporary group is formed and alice calls it. Then alice places an imminent peril and an emergency call on it | mcptt-south refuses the INVITE for south with 403 and warning 166 (§10.1.1.5.2.3 step 2A); the call on the temporary group joins north only and the emergency call of south goes on. The INVITEs of the imminent peril and the emergency call carry `<imminentperil-ind>` and `<emergency-ind>` with the Resource-Priority of the state (§10.1.1.4.1.2, §6.3.3.1.2); mcptt-south invites carol and dave with the same indication (§6.3.4.1.2 step 6), its call shows that priority and the state of south itself stays normal |
 
+At the end the scenario checks that mcptt-server never sent a Floor Revoke to south for a media packet: the
+non-controlling function handles its clients' unauthorised media (TS 24.380 §6.3.5.4.6 NOTE), the controlling one only
+drops it.
+
 The Go unit tests cover formation and tear down (authorisation, an identity of another provider, a constituent already combined and the protected marks), and the GMOP and group document elements.
 
 The wire verifier `verify_temporary_group_floor.py` (SIP over TCP only) reads the capture at the MCPTT server: the

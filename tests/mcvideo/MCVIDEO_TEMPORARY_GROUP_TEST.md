@@ -25,7 +25,7 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =mc
 
 The second lab runs the same scenario with separate participating MCVideo servers (`mcvideo-part-1`, `mcvideo-part-2`), without the wire checks.
 
-The scenario makes 37 checks and the wire verifier 16. Over TLS the wire checks (MV-TM-05) are skipped. Unit tests: `test_non_controlling` (the relay of TS 24.581 clause 6.5, the annex F.5 body) and `test_protocol`.
+The scenario makes 38 checks and the wire verifier 16. Over TLS the wire checks (MV-TM-05) are skipped. Unit tests: `test_non_controlling` (the relay of TS 24.581 clause 6.5, the annex F.5 body) and `test_protocol`.
 
 ## Tests
 

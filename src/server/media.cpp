@@ -228,8 +228,12 @@ std::string McServer::client_media_host(const std::string &user) const {
 // participant without permission is not forwarded (the caller drops it). While another participant has the floor,
 // or after this participant's own Floor Release while the floor is idle, it gets a Floor Revoke (Transmission
 // Revoke) with cause #3 (No permission to send a Media Burst) and enters 'U: not permitted but sends media'
-// (clause 6.3.5.7.2), with T8 (TS 24.581: T3) started.
+// (clause 6.3.5.7.2), with T8 (TS 24.581: T3) started. Media from a non-controlling function is only dropped: "the
+// unauthorized RTP media packets are handled in the non-controlling MCPTT function" (the NOTE of both clauses). Such a
+// packet is one still under way when the group's talker lost the floor; a Floor Revoke would name the client that
+// asked last, another one, which would give up its queued request.
 void McServer::unpermitted_media(Leg &leg) {
+  if (leg.function_link) return;
   const auto now = monotonic_ms();
   if (leg.sends_without_permission) {
     leg.unpermitted_media_ms = now;

@@ -474,6 +474,12 @@ def main():
         command('client-c', 'mcvideo-hangup')
         command('client-d', 'mcvideo-hangup')
         wait('MV-TM-04 the call of south ends', lambda: not call_on('mcvideo-south', south), 40)
+        # TS 24.581 clause 6.3.5.4.6 NOTE: the non-controlling function handles its clients' unauthorised media. A revoke
+        # to the group would reach the client that asked last, not the one that sent the media.
+        check(
+            'MV-TM-04 mcvideo-server never revoked the constituent group for a media packet (clause 6.3.5.4.6 NOTE)',
+            not any(entry.get('user_id') == south for entry in events(controller, ['unpermitted_media_revoked'])),
+        )
         result['passed'] = True
     except (AssertionError, RuntimeError, subprocess.SubprocessError) as error:
         result['error'] = str(error)
