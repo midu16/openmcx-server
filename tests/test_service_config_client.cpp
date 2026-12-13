@@ -104,6 +104,33 @@ void VideoAndDataDocumentValues() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: <on-network> is optional, and so is the <anyExt> with the MCData
+// resource priorities: such a document is read, with the default values and no resource priorities.
+void DocumentsWithoutOptionalParts() {
+  for (const auto *svc : {&mcptt_service, &mcvideo_service, &mcdata_service}) {
+    const std::string name(svc->name);
+    const auto values = service_config_values("<service-configuration-info xmlns=\"urn:3gpp:ns:" + name +
+                                                  "ServiceConfig:1.0\"><service-configuration-params domain=\"x\">"
+                                                  "<common/></service-configuration-params></service-configuration-info>",
+                                              *svc);
+    assert(values.at("resource_priority").is_object() && values.at("resource_priority").empty());
+    assert(values.at("signalling_protection").at("confidentiality") == true);
+    assert(values.at("signalling_protection").at("integrity") == true);
+    assert(values.at("protection_between_servers").at("allow_signalling") == true);
+    assert(!values.contains("default_file_availability_s"));
+    if (name == "mcptt") {
+      assert(values.at("transmit_time_limit_ms") == 30000 && values.at("floor_queue") == false);
+      assert(values.at("fc_timers_counters").empty() && values.at("max_immediate_forwardings") == 1);
+    }
+  }
+  const auto data = service_config_values(
+      document("mcdata", "<file-availability><default-file-availability>90</default-file-availability>"
+                         "</file-availability>"),
+      mcdata_service);
+  assert(data.at("resource_priority").empty() && data.at("default_file_availability_s") == 90);
+}
+
+//------------------------------------------------------------------------------
 // Helper: whether reading the document fails.
 bool refused(const std::string &xml, const ServiceProfile &svc) {
   try {
@@ -175,6 +202,7 @@ void NotifyNamesTheDocument() {
 int main() {
   McpttDocumentValues();
   VideoAndDataDocumentValues();
+  DocumentsWithoutOptionalParts();
   InvalidDocumentsRefused();
   SubscriptionRequestUri();
   NotifyNamesTheDocument();

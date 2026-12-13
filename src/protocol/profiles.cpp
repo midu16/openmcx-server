@@ -519,14 +519,15 @@ static const char *const service_config_namespaces[] = {"urn:3gpp:ns:mcpttServic
                                                         "urn:3gpp:ns:mcdataServiceConfig:1.0"};
 
 //------------------------------------------------------------------------------
-// Helper: the <on-network> element of a service configuration document and the document's namespace.
+// Helper: the <on-network> element of a service configuration document (null when absent: clauses 8.4.2.1, 9.4.2.1 and
+// 10.4.2.1 item 3 "may include") and the document's namespace.
 static std::pair<xmlNode *, const char *> service_on_network(xmlDoc *doc) {
   auto root = xmlDocGetRootElement(doc);
   const char *ns = nullptr;
   for (const auto *candidate : service_config_namespaces)
     if (is(root, "service-configuration-info", candidate)) ns = candidate;
   if (!ns) invalid("not a service configuration document");
-  return {unique_child(unique_child(root, "service-configuration-params", ns), "on-network", ns), ns};
+  return {unique_child(unique_child(root, "service-configuration-params", ns), "on-network", ns, false), ns};
 }
 
 //------------------------------------------------------------------------------
@@ -537,8 +538,9 @@ std::map<std::string, std::string> parse_service_resource_priorities(std::string
   const auto [on, ns] = service_on_network(doc.get());
 
   // The MCData document carries them in the <anyExt> of <on-network> (clause 10.4.2.1 item 4).
-  auto holder = ns == namespaces[2] ? unique_child(on, "anyExt", ns) : on;
+  auto holder = on && ns == namespaces[2] ? unique_child(on, "anyExt", ns, false) : on;
   std::map<std::string, std::string> out;
+  if (!holder) return out;
   for (const auto &[level, element] : {std::pair{"emergency", "emergency-resource-priority"},
                                        std::pair{"imminent", "imminent-peril-resource-priority"},
                                        std::pair{"normal", "normal-resource-priority"}}) {
@@ -575,6 +577,7 @@ ServiceProtection parse_service_protection(std::string_view xml) {
     return value == "true" || value == "1";
   };
   const bool mcptt = ns == service_config_namespaces[0], mcvideo = ns == service_config_namespaces[1];
+  if (!on) return {};
   auto signalling = unique_child(on, "signalling-protection", ns, false);
   auto between = unique_child(on,
                               mcptt     ? "protection-between-mcptt-servers"
@@ -602,6 +605,7 @@ ServiceAdhoc parse_service_adhoc(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   ServiceAdhoc out;
+  if (!on) return out;
   for (auto ext = on->children; ext; ext = ext->next) {
     if (!is(ext, "anyExt", ns)) continue;
     auto adhoc = unique_child(ext, "adhoc-group-call", ns, false);
@@ -627,6 +631,7 @@ McDataTxRxLimits parse_mcdata_tx_limits(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   McDataTxRxLimits out;
+  if (!on) return out;
   if (auto availability = unique_child(on, "file-availability", ns, false)) {
     if (auto value = unique_child(availability, "default-file-availability", ns, false))
       out.default_file_availability = number(scalar(value), 0xFFFFFFFFull);
@@ -687,6 +692,7 @@ ServiceFloorControl parse_service_floor_control(std::string_view xml) {
   const auto [on, ns] = service_on_network(doc.get());
   if (ns != service_config_namespaces[0]) invalid("not an MCPTT service configuration document");
   ServiceFloorControl out;
+  if (!on) return out;
   if (auto transmit = unique_child(on, "transmit-time", ns, false))
     if (auto limit = unique_child(transmit, "time-limit", ns, false)) out.time_limit_ms = duration_ms(scalar(limit));
   if (auto queue = unique_child(on, "floor-control-queue", ns, false)) {
@@ -724,8 +730,9 @@ McDataFileAvailability parse_mcdata_file_availability(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   if (ns != service_config_namespaces[2]) invalid("not an MCData service configuration document");
-  auto availability = unique_child(on, "file-availability", ns);
   McDataFileAvailability out;
+  if (!on) return out;
+  auto availability = unique_child(on, "file-availability", ns);
   out.default_s = number(scalar(unique_child(availability, "default-file-availability", ns)), 0xFFFFFFFFu);
   if (auto max = unique_child(availability, "max-file-availability", ns, false))
     out.max_s = number(scalar(max), 0xFFFFFFFFu);

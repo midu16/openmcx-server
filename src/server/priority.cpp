@@ -114,15 +114,12 @@ const char *McServer::priority_name(const PriorityState &state) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 6.3.3.1.19: the Resource-Priority header field value provisioned for the call state.
+// TS 24.379 clause 6.3.3.1.19: the Resource-Priority header field value provisioned for the call state; none when the
+// service configuration document has no resource priorities (an emergency call is not refused for that).
 std::vector<SipHeader> McServer::priority_headers(const Json &, const PriorityState &state) const {
   const auto values = service_resource_priority();
   const auto value = values.value(priority_name(state), std::string{});
-  if (value.empty()) {
-    if (state.emergency || state.imminent)
-      throw std::runtime_error("priority Resource-Priority values are not provisioned");
-    return {};
-  }
+  if (value.empty()) return {};
   if (value.find_first_of("\r\n ,") != std::string::npos || value.find('.') == std::string::npos)
     throw std::runtime_error("invalid provisioned Resource-Priority");
   return {{"Resource-Priority", value}};
@@ -469,7 +466,8 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   }
   const auto requested = std::string(get_header(message.headers, "Resource-Priority"));
   const auto values = service_resource_priority();
-  if (!requested.empty() && !ric_priority(user.id, info.request_uri, requested, values)) {
+  // Without provisioned values a client's header cannot be judged (it may have the values of an earlier document).
+  if (!requested.empty() && !values.empty() && !ric_priority(user.id, info.request_uri, requested, values)) {
     bool known = false;
     for (const auto *name : {"normal", "emergency", "imminent"})
       if (values.value(name, std::string{}) == requested) known = true;

@@ -389,7 +389,8 @@ unsigned parse_profile_index(std::string_view xml);
 //------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.1 items 9 to 11, 9.4.2.1 and 10.4.2.1 item 4 (in the <anyExt> of <on-network>): the
 // Resource-Priority header field values of an MCPTT, MCVideo or MCData service configuration document, by level
-// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101).
+// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101). A document may have none
+// (no <on-network>, or an MCData one without its <anyExt>): no values.
 std::map<std::string, std::string> parse_service_resource_priorities(std::string_view xml);
 
 //------------------------------------------------------------------------------
@@ -448,10 +449,10 @@ ServiceFloorControl parse_service_floor_control(std::string_view xml);
 
 //------------------------------------------------------------------------------
 // TS 24.484 clause 10.4.2.1 items e) and f) (MCData) with clause 10.4.2.6: <file-availability>, in seconds; without
-// <max-file-availability> "there is no limit imposed on file availability time" (no value).
+// <max-file-availability> "there is no limit imposed on file availability time" (no value). default_s has no value in a
+// document without <on-network>.
 struct McDataFileAvailability {
-  std::uint64_t default_s = 0;
-  std::optional<std::uint64_t> max_s;
+  std::optional<std::uint64_t> default_s, max_s;
 };
 
 McDataFileAvailability parse_mcdata_file_availability(std::string_view xml);

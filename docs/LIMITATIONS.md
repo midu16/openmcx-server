@@ -40,7 +40,9 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   TS 24.484 clause 7.2.2.1). A group is protected unless its document sets its protection elements to "false" (TS 24.481
   clause 7.2.8), so in this mode each group must set them all to "false", for MCPTT `<protect-media>` and
   `<protect-floor-control-signalling>`. Without keys the MCPTT server refuses calls on, and subscriptions to the document
-  of, any other group. The Linux client's `group-create` writes no such elements.
+  of, any other group. The Linux client's `group-create` writes no such elements. Signalling protection is "true" when a
+  service configuration document does not say otherwise (TS 24.484 clauses 8.4.2.7, 9.4.2.7 and 10.4.2.7), so in this mode
+  each must have an `<on-network>` with `<signalling-protection>` set to "false": without it no user can sign in.
 - **KMS request security (TrK/InK).** The KMS and the key management clients use direct HTTPS (TS 33.180 clause 5.3.2,
   where the TrK and InK "may" be used). With a user's pre-provisioned TrK and InK (the Linux client's and the KMS's
   `security.transport_keys`; the Android client's from the `transport_keys` of its provisioning file, moved into the

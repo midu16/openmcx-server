@@ -849,8 +849,9 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
 bool McServer::private_resource_priority_allowed(const SipMessage &message, const PriorityState &state,
                                                  bool emergency_requested) const {
   const auto requested = std::string(get_header(message.headers, "Resource-Priority"));
-  if (requested.empty()) return true;
   const auto values = service_resource_priority();
+  // Without provisioned values a client's header cannot be judged (it may have the values of an earlier document).
+  if (requested.empty() || values.empty()) return true;
   if (requested == values.value("emergency", std::string{})) return emergency_requested || state.emergency;
   return requested == values.value("normal", std::string{});
 }
@@ -1138,9 +1139,10 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   PriorityState next = state;
   if (auto refused = private_priority_request(message, user, info, *session, response, next, correction))
     return *refused;
+  const auto requested_priority = std::string(get_header(message.headers, "Resource-Priority"));
   if (!private_resource_priority_allowed(message, state, *info.emergency) ||
-      (!*info.emergency && std::string(get_header(message.headers, "Resource-Priority")) ==
-                               service_resource_priority().value("emergency", std::string{})))
+      (!*info.emergency && !requested_priority.empty() &&
+       requested_priority == service_resource_priority().value("emergency", std::string{})))
     return reject(403, warn(Warning::function_not_allowed, "Resource-Priority not authorized by call state"));
   std::vector<SipHeader> headers;
   try {

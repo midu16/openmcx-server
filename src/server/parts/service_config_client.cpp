@@ -28,15 +28,15 @@ std::string service_config_auid(const ServiceProfile &svc) {
 Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
   // The document's namespace is the service's (parse_service_floor_control and parse_mcdata_file_availability check
   // it for MCPTT and MCData; MCVideo by its server protection element below).
+  // A document without <on-network>, or an MCData one without its <anyExt>, has no resource priorities: no values then.
   const auto priorities = parse_service_resource_priorities(xml);
   const auto protection = parse_service_protection(xml);
   if (svc.service == Service::mcvideo && xml.find("urn:3gpp:ns:mcvideoServiceConfig:1.0") == std::string_view::npos)
     throw std::invalid_argument("not an MCVideo service configuration document");
-  Json out{{"resource_priority",
-            {{"emergency", priorities.at("emergency")},
-             {"imminent", priorities.at("imminent")},
-             {"imminent_peril", priorities.at("imminent")},
-             {"normal", priorities.at("normal")}}},
+  Json levels = Json::object();
+  for (const auto &[level, value] : priorities) levels[level] = value;
+  if (levels.contains("imminent")) levels["imminent_peril"] = levels["imminent"];
+  Json out{{"resource_priority", std::move(levels)},
            {"signalling_protection",
             {{"confidentiality", protection.confidentiality}, {"integrity", protection.integrity}}},
            {"protection_between_servers", {{"allow_signalling", protection.between_servers}}}};
@@ -52,7 +52,7 @@ Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
     out["protection_between_servers"]["allow_transmission_control"] = protection.between_servers_control;
   } else {
     const auto availability = parse_mcdata_file_availability(xml);
-    out["default_file_availability_s"] = availability.default_s;
+    if (availability.default_s) out["default_file_availability_s"] = *availability.default_s;
     out["max_file_availability_s"] = availability.max_s.value_or(max_expires_s);
   }
   return out;
