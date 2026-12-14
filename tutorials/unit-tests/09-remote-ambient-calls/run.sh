@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-# OpenMCX Unit Test Tutorial 9: the steps of README.md, one after the other, each checked before the next.
+# OpenMCS Unit Test Tutorial 9: the steps of README.md, one after the other, each checked before the next.
 # Usage: ./run.sh            (the system must be up: docker compose up -d --wait)
 # Writes captures/09-remote-ambient-calls-run.pcap.gz (captures/09-remote-ambient-calls-full.pcap.gz is the
 # reference run of README.md). Set COMPOSE to another command than "docker compose" if needed.
@@ -184,11 +184,14 @@ wait_for 'client-a refused with 403 and warning 144' "fail('client-a').get('stat
 mcx client-b ambient local "$CLIENT_D"
 wait_for 'client-b refused with 403 and warning 127' "fail('client-b').get('status') == 403 and '127' in fail('client-b').get('warning', '') and idle()"
 
-step '12. A busy target: client-b is in a private call, client-a cannot listen to it (480)'
+step '12. A busy target: client-b is in a private call, client-a cannot listen to it (486)'
 mcx client-c private "$BOB" auto
 wait_for 'client-b in a private call with client-c' "st('client-b').get('call_state') == 'active' and st('client-b').get('private_peer') == C"
 mcx client-a ambient remote "$BOB"
-wait_for 'client-a refused with 480; the private call goes on' "fail('client-a').get('status') == 480 and st('client-a').get('call_state') == 'idle' and st('client-b').get('private_peer') == C"
+# TS 24.379 clause 11.1.6.2.1.2 step 2) a): the busy client refuses with "an appropriate reject code ... and warning
+# texts": 486 with warning 124 (a plain 480 needs <allow-failure-restriction>, which this profile does not give). The
+# 1.0.0 server refused a busy target itself, with 480.
+wait_for 'client-a refused (486; 480 from the 1.0.0 server); the private call goes on' "fail('client-a').get('status') in (480, 486) and st('client-a').get('call_state') == 'idle' and st('client-b').get('private_peer') == C"
 mcx client-c hangup
 wait_for 'call released' "idle()"
 mcx_quiet client-a hangup

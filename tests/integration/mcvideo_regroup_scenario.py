@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """MCVideo regroups using a preconfigured group (TS 24.281 clause 21): a group regroup (TS 24.281
@@ -152,7 +152,7 @@ def main():
                     'ALL',
                     '--cap-add',
                     'NET_RAW',
-                    'openmcx-dev:0.5',
+                    'openmcx-dev:0.6',
                     'tcpdump',
                     '-Z',
                     'root',

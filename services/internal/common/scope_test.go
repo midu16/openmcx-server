@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -81,7 +81,7 @@ func TestCMSDocumentsRequireTheirServiceScope(test *testing.T) {
 		{profile, scopePTTConfig, http.StatusOK},
 		{"/xcap-root/org.3gpp.mcptt.service-config/global/service-config.xml", scopeDataConfig, http.StatusForbidden},
 		{"/xcap-root/org.3gpp.mcptt.service-config/global/service-config.xml", scopePTTConfig, http.StatusOK},
-		{"/xcap-root/org.3gpp.mcdata.service-config/global/service-config.xml", scopeDataConfig, http.StatusOK},
+		{"/xcap-root/org.3gpp.mcdata.service-config/global/mcdata-service-config.xml", scopeDataConfig, http.StatusOK},
 	} {
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, bearerRequest(http.MethodGet, tc.path, scopedToken(test, cfg, key, "alice", "openid "+tc.scope), nil))

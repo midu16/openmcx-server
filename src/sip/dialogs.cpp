@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // SipEngine::Impl on reSIProcate: INVITE dialogs on the transaction layer (prototype/resiprocate/PLAN.md phase 3c,
@@ -169,6 +169,16 @@ std::pair<std::string, std::string> body_and_type(const resip::SipMessage &messa
   if (sip_detail::ascii_lower(type).starts_with("multipart/") && body.starts_with("\r\n--")) body.erase(0, 2);
   return {type, body};
 }
+
+//------------------------------------------------------------------------------
+// Helper: an application's public Contact URI (SipResponse::contact_uri), refused unless it is a plain SIP or SIPS URI
+// that fits in a header field.
+const std::string &checked_public_uri(const std::string &uri) {
+  if (uri.size() > 2048 || uri.find_first_of("<>\r\n \t") != uri.npos ||
+      (!uri.starts_with("sip:") && !uri.starts_with("sips:")))
+    throw std::invalid_argument("invalid public SIP Contact URI");
+  return uri;
+}
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -212,11 +222,8 @@ SipResponse SipEngine::Impl::safe_application_response(const SipMessage &request
 std::string SipEngine::Impl::response_contact(const SipResponse &response) const {
   std::string contact = contact_uri();
   if (!response.contact_uri.empty()) {
-    const auto &uri = response.contact_uri;
-    if (uri.size() > 2048 || uri.find_first_of("<>\r\n \t") != uri.npos ||
-        (!uri.starts_with("sip:") && !uri.starts_with("sips:")))
-      throw std::invalid_argument("invalid public SIP Contact URI");
-    contact = "<" + uri + ">" + (response.contact_tags.empty() ? sip_detail::service_tags(config) : response.contact_tags);
+    contact = "<" + checked_public_uri(response.contact_uri) + ">" +
+              (response.contact_tags.empty() ? sip_detail::service_tags(config) : response.contact_tags);
   } else if (!response.contact_tags.empty()) {
     contact = "<" + sip_detail::contact_target(config) + ">" + response.contact_tags;
   }
@@ -323,8 +330,17 @@ std::string SipEngine::Impl::create_invite(std::string_view request_uri, const M
     request.headers.push_back({"Accept-Contact", std::string("*;+g.3gpp.icsi-ref=\"") + config.service->icsi_encoded +
                                                      "\";require;explicit"});
   }
-  for (const auto &header : headers)
-    if (!ascii_equal(header.name, "Route") && !ascii_equal(header.name, "Contact")) request.headers.push_back(header);
+  for (const auto &header : headers) {
+    if (ascii_equal(header.name, "Route") || ascii_equal(header.name, "Contact")) continue;
+    // RFC 4028 section 7.1: the application may ask its own session interval for this INVITE (at least the Min-SE
+    // sent); it replaces the configured one.
+    if (ascii_equal(header.name, "Session-Expires"))
+      std::erase_if(request.headers, [](const SipHeader &known) { return ascii_equal(known.name, "Session-Expires"); });
+    request.headers.push_back(header);
+  }
+  // TS 24.229 clause 5.1.3.1: a UE's initial INVITE accepts SDP, the 3GPP IM CN subsystem XML body and its own bodies.
+  if (!config.invite_accept.empty() && get_header(headers, "Accept").empty())
+    request.headers.push_back({"Accept", config.invite_accept});
   merge_headers(request.headers, config.invite_request_headers);
   std::tie(request.content_type, request.body) = sdp_body(dialog->local_sdp, parts);
 
@@ -363,10 +379,14 @@ void SipEngine::Impl::update_target(Dialog &dialog, const resip::SipMessage &mes
 
 //------------------------------------------------------------------------------
 // RFC 3261 section 13.2.2.4: the ACK of a 2xx: the INVITE's CSeq, no Contact, the route set.
-void SipEngine::Impl::send_ack(Dialog &dialog, std::uint32_t cseq) {
+// RFC 3264 section 4: answer, the SDP answer of an ACK to a 2xx that offered (a retransmitted 2xx gets the same ACK).
+void SipEngine::Impl::send_ack(Dialog &dialog, std::uint32_t cseq, const std::string &answer) {
   auto request = dialog_request(dialog, "ACK");
   request.cseq = cseq;
+  if (cseq != dialog.ack_cseq) dialog.ack_body = answer;
   dialog.ack_cseq = cseq;
+  // RFC 3264 section 4: the answer to the offer of the 2xx to a re-INVITE without one (offer_response).
+  if (!dialog.ack_body.empty()) std::tie(request.content_type, request.body) = sdp_body(dialog.ack_body, {});
   send_in_dialog(dialog, std::move(request), Pending{});
 }
 
@@ -469,7 +489,20 @@ void SipEngine::Impl::offer_response(const resip::SipMessage &message, Pending &
   const auto cseq = message.header(resip::h_CSeq).sequence();
   if (status / 100 == 2) {
     update_target(dialog, message, true);
-    if (message.header(resip::h_CSeq).method() == resip::INVITE) send_ack(dialog, cseq);
+    if (message.header(resip::h_CSeq).method() == resip::INVITE) {
+      // RFC 3261 section 13.2.1: the 2xx to a re-INVITE without an offer carries one, which the ACK answers.
+      std::string answer;
+      if (cseq == dialog.offerless_cseq && cseq != dialog.ack_cseq) {
+        const auto [offer_type, offer_body] = body_and_type(message);
+        if (!sdp_of(offer_type, offer_body).empty()) {
+          answer = dialog.offerless_answer;
+          dialog.local_sdp = answer;
+          record_sdp_text(dialog.sdp_origin, answer);
+        }
+        dialog.offerless_cseq = 0;
+      }
+      send_ack(dialog, cseq, answer);
+    }
     session_timer_from(dialog, message, false);
     const auto [type, body] = body_and_type(message);
     report_media(dialog, type, body);
@@ -614,9 +647,12 @@ void SipEngine::Impl::refresh_session(const std::string &dialog_id) {
 // RFC 3261 section 14.1 and RFC 3311 section 5.1: an offer in a
 // confirmed dialog with no offer pending: a re-INVITE or UPDATE with the SDP (and the parts), the session timer header
 // fields and the application's.
+//
+// An empty sdp of a re-INVITE sends none (RFC 3261 section 14.1, a re-INVITE without an offer: the body only the parts):
+// the peer offers in its 2xx and the ACK answers with offerless_answer (offer_response).
 void SipEngine::Impl::send_offer(std::string_view dialog_id, std::string_view method, std::string sdp,
                                  const std::vector<BodyPart> &parts, SipResponseHandler handler,
-                                 const std::vector<SipHeader> &headers) {
+                                 const std::vector<SipHeader> &headers, std::string offerless_answer) {
   ensure_started();
   const auto found = dialogs.find(std::string(dialog_id));
   if (found == dialogs.end() || found->second->terminating)
@@ -631,13 +667,25 @@ void SipEngine::Impl::send_offer(std::string_view dialog_id, std::string_view me
   // request names the target the peer then uses): the MCData session identity of a communication within a
   // pre-established session (TS 24.282 clauses 9.2.5.1.3 step 6 and 9.2.5.2.2.2 step 3 iii), or the session's own
   // identity again when it ends. It must reach this endpoint (a URI the SIP core routes here).
+  // Option tags of a Supported or Require among the headers join this side's header field of that name (merge_headers,
+  // RFC 3261 section 7.3.1).
   for (const auto &header : headers)
     if (ascii_equal(header.name, "Contact"))
       request.contact = header.value;
+    else if (ascii_equal(header.name, "Supported") || ascii_equal(header.name, "Require"))
+      merge_headers(request.headers, {header});
     else
       request.headers.push_back(header);
-  dialog.local_sdp = std::move(sdp);
-  std::tie(request.content_type, request.body) = sdp_body(dialog.local_sdp, parts);
+  if (sdp.empty() && method == "INVITE") {
+    if (offerless_answer.empty()) throw std::invalid_argument("a re-INVITE without an offer needs the ACK's answer");
+    if (!parts.empty())
+      std::tie(request.content_type, request.body) = message_body(parts, "mcx-" + resip_engine::random_hex(8));
+    dialog.offerless_cseq = request.cseq;
+    dialog.offerless_answer = std::move(offerless_answer);
+  } else {
+    dialog.local_sdp = std::move(sdp);
+    std::tie(request.content_type, request.body) = sdp_body(dialog.local_sdp, parts);
+  }
   dialog.offer_cseq = request.cseq;
   dialog.offer_handler = handler ? std::move(handler) : [](const SipResponse &) {};
   Pending entry;
@@ -760,8 +808,13 @@ void SipEngine::Impl::answer_invite(Dialog &dialog, const SipResponse &response)
       extra.push_back({"Require", "100rel"});
       extra.push_back({"RSeq", std::to_string(++dialog.rseq)});
     }
+    // A provisional answer carries no SDP, and the application's body parts only when it asks for them
+    // (SipResponse::provisional_parts; TS 24.379 clause 10.1.1.5.2.2 step 10: the application/vnd.3gpp.mcptt-info+xml
+    // body of a SIP 183 (Session Progress)).
     answer.content_type.clear();
     answer.body.clear();
+    if (response.provisional_parts && !response.parts.empty())
+      std::tie(answer.content_type, answer.body) = message_body(response.parts, "mcx-" + resip_engine::random_hex(8));
     answer.parts.clear();
   }
   send_dialog_response(dialog, invite, answer, extra);
@@ -1132,7 +1185,9 @@ void SipEngine::Impl::subscribe_response(const resip::SipMessage &message, Pendi
 //------------------------------------------------------------------------------
 // RFC 6665 section 4.2.1: the notifier's dialog of an initial
 // SUBSCRIBE that the application accepts: a new local tag, the subscriber's tag, target and route set, this side's
-// Contact (SIPS for a SIPS request); then the 2xx with that Contact.
+// Contact (SIPS for a SIPS request); then the 2xx with that Contact. The application's public URI
+// (SipResponse::contact_uri), with the service tags, takes the place of this endpoint's address: an MCPTT or MCVideo
+// session identity for a conference event subscription (TS 24.379 clause 10.1.3.3 item 2, TS 24.281 clause 9.2.3.3).
 void SipEngine::Impl::accept_subscription(const resip::SipMessage &message, const SipResponse &response) {
   const std::string call_id = message.header(resip::h_CallId).value().c_str();
   if (dialogs.contains(call_id)) throw std::invalid_argument("SIP Call-ID collision");
@@ -1158,7 +1213,9 @@ void SipEngine::Impl::accept_subscription(const resip::SipMessage &message, cons
   dialog->sips = lower(request_uri).starts_with("sips:") ||
                  (!dialog->route_set.empty() ? lower(dialog->route_set.front()).find("<sips:") != std::string::npos
                                              : lower(dialog->remote_target).starts_with("sips:"));
-  dialog->contact = contact_uri();
+  dialog->contact = response.contact_uri.empty()
+                       ? contact_uri()
+                       : "<" + checked_public_uri(response.contact_uri) + ">" + sip_detail::service_tags(config);
   if (dialog->sips) {
     const auto at = dialog->contact.starts_with('<') ? 1U : 0U;
     if (dialog->contact.compare(at, 4, "sip:") == 0) dialog->contact.insert(at + 3, "s");
@@ -1280,6 +1337,7 @@ void SipEngine::Impl::send_dialog_request(std::string_view dialog_id, std::strin
   Pending entry;
   entry.handler = std::move(handler);
   // RFC 6665 section 4.2.2: this side's NOTIFY that terminates the subscription ends the dialog once answered.
+  entry.notify = method == "NOTIFY";
   entry.ends_subscription =
       method == "NOTIFY" &&
       sip_detail::ascii_lower(std::string(get_header(headers, "Subscription-State"))).starts_with("terminated");

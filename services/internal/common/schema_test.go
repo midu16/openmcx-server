@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -31,6 +31,7 @@ func TestSchemasCompile(test *testing.T) {
 // starts; this covers the optional parts.
 func TestGeneratedGroupDocumentsConform(test *testing.T) {
 	group := Group{ID: "sip:g@x", Members: []string{"sip:a@x", "sip:b@x"}, UserPriorities: map[string]int{"sip:b@x": 7},
+		ParticipantTypes:       map[string]string{"sip:a@x": "dispatcher"},
 		AllowGettingMemberList: true, PreconfiguredUseOnly: true, ProtectMedia: true, AudioCutIn: true,
 		MultiTalker:               &GroupMultiTalker{MaxTalkers: 2, MixingEntity: "UE", Allowed: []string{"sip:b@x"}},
 		CallPolicy:                map[string]interface{}{"max_participants": float64(4)},
@@ -40,7 +41,7 @@ func TestGeneratedGroupDocumentsConform(test *testing.T) {
 		MCData: &GroupMCData{Members: []string{"sip:a.data@x"}, AllowEnhancedStatus: true,
 			EnhancedStatusValues: []EnhancedStatusValue{{ID: "1", Value: "busy"}}}}
 	for _, withList := range []bool{true, false} {
-		raw, err := groupDocument(group, withList)
+		raw, err := (Config{}).groupDocument(group, withList)
 		if err == nil {
 			err = validateGroupDocument(raw, "")
 		}

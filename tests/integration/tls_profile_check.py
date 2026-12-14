@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Check a running TLS lab against the 3GPP TLS profile, TS 33.210 V19.3.0 clause 6.2 (TS 33.180 clause 6.1).
@@ -28,7 +28,7 @@ import tempfile
 import time
 from pathlib import Path
 
-TOOLS = 'openmcx-dev:0.5'
+TOOLS = 'openmcx-dev:0.6'
 # Clause 6.2.3 (include/mcx/tls_profile.hpp): ECDHE-ECDSA/RSA with AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305.
 TLS12 = {0xC02B, 0xC02F, 0xC02C, 0xC030, 0xCCA9, 0xCCA8}
 # RFC 8446 section 9.1 / B.4 (clause 6.2.2): the TLS 1.3 AEAD suites; RFC 5746 TLS_EMPTY_RENEGOTIATION_INFO_SCSV.

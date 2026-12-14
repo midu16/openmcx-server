@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT floor control: the RTCP APP packet coding shared with MCVideo transmission control, the floor control
@@ -12,8 +12,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace mcx {
@@ -664,6 +666,48 @@ std::uint16_t read_queued_requests_result(const FloorField &field) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 8.2.15: a Queued Floor Requests message of the floor control server: Cancel Result (with its
+// result) or Cancel Notification (without), with the Requested Party's Identity of the requester and, when given,
+// the List of Queued Users still queued, the requester's Functional Alias and the request's Track Info.
+FloorPacket queued_requests_message(std::uint32_t ssrc, QueuedRequestsPurpose purpose, std::string_view requester,
+                                    std::optional<std::uint16_t> result, const std::vector<std::string> &remaining,
+                                    const FloorField *functional_alias, const FloorField *track_info) {
+  if (purpose == QueuedRequestsPurpose::CancelRequest) throw std::runtime_error("a server sends no Cancel Request");
+  // Clause 8.2.15: the Queued Floor Request Result field only in the response to a Cancel Request.
+  if ((purpose == QueuedRequestsPurpose::CancelResult) != result.has_value())
+    throw std::runtime_error("a Cancel Result, and only it, carries the Queued Floor Requests Result");
+  if (purpose == QueuedRequestsPurpose::CancelNotification && !remaining.empty())
+    throw std::runtime_error("a Cancel Notification carries no List of Queued Users");
+  FloorPacket packet{FloorType::QueuedFloorRequests, false, ssrc, {queued_requests_purpose_field(purpose)}};
+  if (result) packet.fields.push_back(queued_requests_result_field(*result));
+  if (!requester.empty()) packet.fields.push_back(user_id_field(requester));
+  if (!remaining.empty()) packet.fields.push_back(uri_list_field(FloorFieldId::ListOfQueuedUsers, remaining));
+  if (functional_alias) {
+    if (functional_alias->id != static_cast<std::uint8_t>(FloorFieldId::FunctionalAlias))
+      throw std::runtime_error("not a Functional Alias field");
+    packet.fields.push_back(*functional_alias);
+  }
+  if (track_info) {
+    if (track_info->id != static_cast<std::uint8_t>(FloorFieldId::TrackInfo))
+      throw std::runtime_error("not a Track Info field");
+    packet.fields.push_back(*track_info);
+  }
+  return packet;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.3.5.4.12 and 6.3.5.5.11: the participant types authorised to cancel the queued floor requests
+// of other users: dispatcher, dispatch supervisor and MC service administrator.
+bool queue_cancel_participant_type(std::string_view participant_type) {
+  std::string folded;
+  for (const char character : participant_type) {
+    if (character == ' ' || character == '-' || character == '_') continue;
+    folded.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(character))));
+  }
+  return folded == "dispatcher" || folded == "dispatchsupervisor" || folded == "mcserviceadministrator";
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 8.2.3.26: the Media Flow Control Indicator field: the bit map (A = resume) and a spare octet.
 FloorField media_flow_control_field(bool resume) {
   return {static_cast<std::uint8_t>(FloorFieldId::MediaFlowControlIndicator),
@@ -978,6 +1022,7 @@ void FloorParticipantTimers::send(const FloorPacket &packet, std::uint64_t now_m
     if (state_ != FloorParticipantState::NoPermission)
       throw std::runtime_error("floor request is not valid in participant state");
     state_ = FloorParticipantState::PendingRequest;
+    preemptive_request_ = std::exchange(next_request_preemptive_, false);
     break;
   case FloorType::Release:
     if (state_ == FloorParticipantState::Releasing)
@@ -1005,6 +1050,7 @@ void FloorParticipantTimers::expect_implicit_grant() {
   if (state_ != FloorParticipantState::NoPermission)
     throw std::runtime_error("implicit floor request is not valid in participant state");
   state_ = FloorParticipantState::PendingRequest;
+  preemptive_request_ = next_request_preemptive_ = false; // an implicit request is not a user's pre-emptive one
   pending_.reset();
 }
 
@@ -1040,7 +1086,10 @@ void FloorParticipantTimers::receive(const FloorPacket &packet, std::uint64_t no
       pending_.reset();
       // Retransmitted grants must not postpone the user action deadline.
       if (!queued_granted_at_) queued_granted_at_ = now_ms;
-      last_remote_media_.reset();
+      // Clause 6.2.4.9.4 step 6: "shall stop the optional timer T103 (End of RTP media), if running, and if associated
+      // to a participant for which the previously received Floor Taken did not include a Floor Indicator field with
+      // the G-bit set to '1' (Dual floor)".
+      if (!taken_dual_floor_) last_remote_media_.reset();
     }
     break;
   case FloorType::Deny:
@@ -1060,15 +1109,24 @@ void FloorParticipantTimers::receive(const FloorPacket &packet, std::uint64_t no
       pending_.reset();
     }
     break;
-  case FloorType::Taken:
+  case FloorType::Taken: {
+    const auto *indicator = find_floor_field(packet, FloorFieldId::FloorIndicator);
+    taken_dual_floor_ = indicator && (read_floor_indicator(*indicator) & 0x0200) != 0; // bit G (table 8.2.3.15-2)
     media_received(now_ms);
+    // Clause 6.2.4.4.11 item 7.: a request with pre-emptive floor priority (set_next_request_preemptive), the floor
+    // taken by another participant (a Floor Taken in 'U: pending Request' names another: this participant's own
+    // permission comes as Floor Granted): remain in 'U: pending Request', T101 and C101 as they are; otherwise a.
+    // stop T101, b. 'U: has no permission'.
+    if (state_ == FloorParticipantState::PendingRequest && preemptive_request_) break;
     if (state_ == FloorParticipantState::PendingRequest || state_ == FloorParticipantState::PendingRelease) {
       state_ = FloorParticipantState::NoPermission;
       pending_.reset();
     }
     break;
+  }
   case FloorType::Idle:
     last_remote_media_.reset();
+    taken_dual_floor_ = false;
     if (state_ == FloorParticipantState::PendingRelease || state_ == FloorParticipantState::Queued) {
       // Clause 6.2.4.6.4 steps 5 and 6: in a session initiated as a broadcast group call the Floor Idle ends the
       // media transmission ('Releasing'), unless its Floor Indicator A-bit (Normal call) is set.
@@ -1114,6 +1172,21 @@ void FloorParticipantTimers::receive(const FloorPacket &packet, std::uint64_t no
 // TS 24.380 clause 6.2.4.3.4: received RTP media (re)starts T103 (End of RTP media), when it is used.
 void FloorParticipantTimers::media_received(std::uint64_t now_ms) {
   if (options_.media_idle_ms) last_remote_media_ = now_ms;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.2.4.7.2 (in any state, 'MCPTT call release - 1'): stop sending floor control messages (no
+// retransmission is due any more) and stop all running timers (T100, T101, T103, T104, T132, T134), then enter
+// 'Releasing' (clause 6.2.4.8.1: waiting for the disconnection of the call to be finalized).
+void FloorParticipantTimers::release_call() {
+  pending_.reset();
+  transmissions_ = 0;
+  last_remote_media_.reset();
+  queued_granted_at_.reset();
+  queued_requests_at_.reset();
+  preemptive_request_ = next_request_preemptive_ = false;
+  taken_dual_floor_ = false;
+  state_ = FloorParticipantState::Releasing;
 }
 
 //------------------------------------------------------------------------------
@@ -1207,6 +1280,8 @@ FloorArbitrator::FloorArbitrator(std::vector<std::string> authorized, FloorArbit
 // (cause #1); an unauthorized participant is denied (cause #255).
 std::vector<FloorNotice> FloorArbitrator::request(std::string_view participant, std::uint64_t now_ms,
                                                   std::uint8_t priority, bool queue_capable, std::uint8_t preemptive) {
+  // TS 24.380 clause 6.3.4.1: 'G: Initialising' has no procedure for a Floor Request: it is discarded.
+  if (initialising_) return {};
   const std::string id(participant);
   if (!is_authorized(participant)) {
     return {{FloorNoticeKind::Denied, id, owner_.value_or(""), 255}};
@@ -1309,9 +1384,156 @@ std::vector<FloorNotice> FloorArbitrator::finish_owner(std::uint64_t now_ms) {
 // TS 24.380 clauses 6.3.4.4.6 and 6.3.4.5.4: a Floor Release from the permitted participant enters 'G: Floor
 // Idle'; from a queued participant it removes its queued request.
 std::vector<FloorNotice> FloorArbitrator::release(std::string_view participant, std::uint64_t now_ms) {
+  if (initialising_) return {}; // TS 24.380 clause 6.3.4.1: discarded in 'G: Initialising'
   std::erase_if(queue_, [&](const auto &entry) { return entry.participant == participant; });
   if (!owner_ || *owner_ != participant) return {};
   return finish_owner(now_ms);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.5.2.3.3 step 2: the queued floor requests in the order they would be granted.
+std::vector<QueuedFloorRequest> FloorArbitrator::queued_requests() const {
+  std::vector<QueuedFloorRequest> out;
+  for (const auto &entry : queue_) out.push_back({entry.participant, entry.priority, entry.preemptive});
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.4.13: a Cancel Request on an empty queue gets '2' (step 1a ii); otherwise the queued floor
+// requests of the users listed, or all of them without a list, are removed (step 2a) with result '0', '3' (none of
+// the users listed queued) or '5' (some not queued) (step 2c ii); a removal cannot fail here, so neither '4' nor a
+// List of Queued Users of requests still queued (step 2c iv) arises. Each remaining participant whose position moved
+// gets its Queue Info (step 2d). The floor and its timers are left as they are (steps 1c and 2e).
+QueuedRequestsCancellation FloorArbitrator::cancel_queued(const std::optional<std::vector<std::string>> &users) {
+  QueuedRequestsCancellation outcome;
+  if (queue_.empty()) {
+    outcome.result = static_cast<std::uint16_t>(QueuedRequestsResult::QueueEmpty);
+    return outcome;
+  }
+  std::vector<std::string> before;
+  for (const auto &entry : queue_) before.push_back(entry.participant);
+  std::size_t missing = 0;
+  if (!users) {
+    outcome.removed = before;
+    queue_.clear();
+  } else {
+    for (const auto &user : *users) {
+      if (std::find(outcome.removed.begin(), outcome.removed.end(), user) != outcome.removed.end()) continue;
+      const auto found =
+          std::find_if(queue_.begin(), queue_.end(), [&](const auto &entry) { return entry.participant == user; });
+      if (found == queue_.end()) {
+        ++missing;
+        continue;
+      }
+      outcome.removed.push_back(user);
+      queue_.erase(found);
+    }
+  }
+  outcome.result = static_cast<std::uint16_t>(outcome.removed.empty() ? QueuedRequestsResult::NoneQueued
+                                              : missing               ? QueuedRequestsResult::SomeNotQueued
+                                                                      : QueuedRequestsResult::Removed);
+  for (std::size_t index = 0; index < queue_.size(); ++index) {
+    const auto was = std::find(before.begin(), before.end(), queue_[index].participant) - before.begin();
+    if (static_cast<std::size_t>(was) != index) outcome.positions.push_back(queue_position(queue_[index].participant));
+  }
+  return outcome;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.4.16: a Floor Revoke Request against the permitted participant stops T1 (step 1) and T20
+// (step 2) and enters 'G: pending Floor Revoke' (clause 6.3.4.5.2: Floor Revoke with the cause given, step 3; T3
+// started). The floor goes idle, or to the top of the queue, on the participant's Floor Release (clause 6.3.4.5.4)
+// or on T3 expiry (clause 6.3.4.5.5). A participant without the floor, or a revoke already pending, changes nothing.
+std::vector<FloorNotice> FloorArbitrator::revoke(std::string_view participant, std::uint64_t now_ms,
+                                                 std::uint16_t cause) {
+  if (!owner_ || *owner_ != participant || revoked_at_ms_) return {};
+  media_supervised_ = false; // T1 stopped; RTP media in 'G: pending Floor Revoke' restarts it (clause 6.3.4.5.3)
+  queued_grant_ = false;     // T20 stopped
+  revoked_at_ms_ = now_ms;
+  last_revoke_ms_ = now_ms;
+  revoke_cause_ = cause;
+  std::vector<FloorNotice> notices{{FloorNoticeKind::Revoke, *owner_, *owner_, cause, owner_priority_}};
+  if (options_.revoke_grace_ms == 0) {
+    auto next = finish_owner(now_ms);
+    notices.insert(notices.end(), next.begin(), next.end());
+  }
+  return notices;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.8.2: enter 'G: Initialising' (from 'Start-stop', clause 6.3.4.2.2 step 4): nobody has the
+// floor, no Floor Idle is sent and no timer runs (clause 6.3.4.8.1).
+void FloorArbitrator::initialise() {
+  initialising_ = true;
+  constituent_requests_.clear();
+  idle_sent_ms_.reset();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.8.3: in 'G: Initialising', the floor request of a constituent MCPTT group is cached (a later
+// body for the same user takes the place of the earlier one) and the state is kept; outside it, it is discarded.
+void FloorArbitrator::cache_constituent_request(const ConstituentFloorRequest &request) {
+  if (!initialising_ || request.participant.empty()) return;
+  const auto found = std::find_if(constituent_requests_.begin(), constituent_requests_.end(), [&](const auto &cached) {
+    return cached.participant == request.participant && cached.dual == request.dual;
+  });
+  if (found != constituent_requests_.end())
+    *found = request;
+  else
+    constituent_requests_.push_back(request);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.8.4: all invited constituent MCPTT groups have sent a final SIP response.
+//   Step 1: with cached "general" floor requests, the floor participant with the highest priority (clause 4.1.1.4:
+//   here the pre-emption level, then the floor priority) among them and the initiator, when it negotiated an implicit
+//   floor request (step 1a), is granted the floor ('G: Floor Taken', clause 6.3.4.4.2, step 1c); the cached ones not
+//   granted get Floor Revoke with cause #4, Media Burst pre-empted (step 1b). Equal priorities go to the initiator,
+//   then to the request cached first (local policy).
+//   Step 2: "dual" floor requests need the dual floor control of clause 6.3.6, which this arbitration does not have:
+//   they are not acted on.
+//   Step 3: without cached floor requests, 'G: Floor Taken' for the initiator's implicit floor request (step 3a), or
+//   'G: Floor Idle' with Floor Idle to every participant and T7 started (step 3b, clause 6.3.4.3.2).
+// Outside 'G: Initialising' nothing happens.
+std::vector<FloorNotice> FloorArbitrator::initialised(const std::optional<InitiatorFloorRequest> &initiator,
+                                                      std::uint64_t now_ms) {
+  if (!initialising_) return {};
+  initialising_ = false;
+  const auto cached = std::exchange(constituent_requests_, {});
+
+  struct Candidate {
+    std::string participant;
+    std::uint8_t priority, preemptive;
+  };
+
+  std::vector<Candidate> candidates;
+  if (initiator && is_authorized(initiator->participant))
+    candidates.push_back({initiator->participant, initiator->priority, initiator->preemptive});
+  const bool general = std::any_of(cached.begin(), cached.end(), [](const auto &request) { return !request.dual; });
+  for (const auto &request : cached)
+    if (!request.dual) candidates.push_back({request.participant, request.priority, request.preemptive});
+  if (candidates.empty()) {
+    start_idle(now_ms);
+    return idle_notices();
+  }
+  // The first of the highest (pre-emption level, floor priority).
+  auto selected = candidates.begin();
+  for (auto candidate = candidates.begin(); candidate != candidates.end(); ++candidate)
+    if (std::tie(candidate->preemptive, candidate->priority) > std::tie(selected->preemptive, selected->priority))
+      selected = candidate;
+  const auto chosen = *selected;
+  std::vector<FloorNotice> notices;
+  if (general)
+    for (const auto &request : cached)
+      if (!request.dual && request.participant != chosen.participant)
+        notices.push_back({FloorNoticeKind::Revoke, request.participant, request.participant, 4, request.priority});
+  // The participant granted through its constituent group takes part in the call's floor control from now on.
+  if (!is_authorized(chosen.participant))
+    authorized_.insert(std::lower_bound(authorized_.begin(), authorized_.end(), chosen.participant),
+                       chosen.participant);
+  auto granted = request(chosen.participant, now_ms, chosen.priority, false, chosen.preemptive);
+  notices.insert(notices.end(), granted.begin(), granted.end());
+  return notices;
 }
 
 //------------------------------------------------------------------------------
@@ -1322,6 +1544,9 @@ std::vector<FloorNotice> FloorArbitrator::add(std::string_view participant) {
   const auto found = std::lower_bound(authorized_.begin(), authorized_.end(), participant);
   if (found != authorized_.end() && *found == participant) return {};
   authorized_.insert(found, std::string(participant));
+  // TS 24.380 clause 6.3.4.8: in 'G: Initialising' nobody has the floor and it is not idle yet; the participant is
+  // told the state the call enters on leaving it (clause 6.3.4.8.4).
+  if (initialising_) return {};
   if (owner_) return {{FloorNoticeKind::Taken, std::string(participant), *owner_, 0, owner_priority_}};
   return {{FloorNoticeKind::Idle, std::string(participant), "", 0}};
 }
@@ -1391,15 +1616,17 @@ FloorNotice FloorArbitrator::queue_position(std::string_view participant) const 
 //------------------------------------------------------------------------------
 // TS 24.380 clause 6.3.4.3.2: starts T7 (Floor Idle) and counter C7 when the floor becomes idle.
 void FloorArbitrator::start_idle(std::uint64_t now_ms) {
-  if (!owner_ && !idle_sent_ms_) {
+  if (!owner_ && !idle_sent_ms_ && !initialising_) {
     idle_sent_ms_ = now_ms;
     idle_transmissions_ = 1;
   }
 }
 
 //------------------------------------------------------------------------------
-// TS 24.380 clause 6.3.4: the general state: 'G: Floor Idle', 'G: Floor Taken' or 'G: pending Floor Revoke'.
+// TS 24.380 clause 6.3.4: the general state: 'G: Floor Idle', 'G: Floor Taken', 'G: pending Floor Revoke' or
+// 'G: Initialising'.
 FloorState FloorArbitrator::state() const {
+  if (initialising_) return FloorState::Initialising;
   if (!owner_) return FloorState::Idle;
   return revoked_at_ms_ ? FloorState::PendingRevoke : FloorState::Taken;
 }
@@ -1413,6 +1640,7 @@ std::vector<FloorNotice> FloorArbitrator::tick(std::uint64_t now_ms) {
   const auto elapsed = [now_ms](std::uint64_t start, std::uint64_t interval) {
     return now_ms >= start && now_ms - start >= interval;
   };
+  if (initialising_) return {}; // TS 24.380 clause 6.3.4.8.1: no timers run in 'G: Initialising'
   if (!owner_) {
     if (idle_sent_ms_ && options_.idle_retry_ms && idle_transmissions_ < options_.max_idle_transmissions &&
         elapsed(*idle_sent_ms_, options_.idle_retry_ms)) {

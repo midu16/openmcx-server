@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // SipEngine::Impl on reSIProcate: configuration, start and stop, the transports (TLS with the TLS profile, or debug
@@ -141,7 +141,7 @@ void SipEngine::Impl::start() {
   resip::SipStackOptions options;
   options.mPollGrp = poll_group.get();
   if (config.tls.enabled) {
-    auto security = std::make_unique<resip_engine::ProfileSecurity>();
+    auto security = std::make_unique<resip_engine::ProfileSecurity>(config.tls.crl_file);
     security->addCAFile(resip::Data(config.tls.ca_file));
     options.mSecurity = security.release(); // owned by the stack
   }

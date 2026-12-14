@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // KMS: the key management server of TS 33.180 clause 5.3, answering the KMS requests of annex D.2 (Initialize,
@@ -27,14 +27,16 @@ import (
 )
 
 const (
-	// TS 33.180 clause 5.3.1.2: the key period of the identity keys, 30 days (in seconds).
-	kmsKeyPeriodSeconds = 30 * 24 * 60 * 60
+	// TS 33.180 clause 5.3.1.2: the key period of the identity keys, 30 days (in seconds), unless
+	// security.kms_key_period_seconds sets another; OpenMCS: no shorter period than a minute.
+	kmsKeyPeriodSeconds    = 30 * 24 * 60 * 60
+	minKMSKeyPeriodSeconds = 60
 	// RFC 5905 section 6: the seconds from the NTP epoch (1900) to the Unix epoch (1970).
 	ntpUnixOffset = 2208988800
 	// The largest request body read: anything at all is refused (no TrK/InK, annex D.2.2), one byte more than
 	// 64 KiB tells a large body from a small one.
 	kmsMaxRequestBody = 64<<10 + 1
-	// OpenMCX: key tool runs at a time (each one a process); further requests wait for a slot.
+	// OpenMCS: key tool runs at a time (each one a process); further requests wait for a slot.
 	maxConcurrentKeyTool = 4
 )
 
@@ -84,8 +86,18 @@ func (svc *service) runKeyTool(input map[string]any) (json.RawMessage, error) {
 }
 
 // ------------------------------------------------------------------------------
+// TS 33.180 clause 5.3.1.2: the key period of the identity keys, in seconds: security.kms_key_period_seconds, else
+// 30 days.
+func (svc *service) keyPeriodSeconds() uint64 {
+	if period := svc.cfg.Security.KMSKeyPeriodSeconds; period != 0 {
+		return period
+	}
+	return kmsKeyPeriodSeconds
+}
+
+// ------------------------------------------------------------------------------
 // TS 33.180 clause 5.3.1.2: loads the Home KMS's authority (its secrets and the public parameters of its KMS
-// certificate, annex D.3.2) from the data directory, or has the key tool generate it (key period 30 days) and
+// certificate, annex D.3.2) from the data directory, or has the key tool generate it (key period keyPeriodSeconds) and
 // persists it privately; without the key tool the KMS stays unavailable.
 func (svc *service) initializeKMS() error {
 	path := filepath.Join(svc.dataDir, "kms-authority.json")
@@ -104,7 +116,7 @@ func (svc *service) initializeKMS() error {
 	if !os.IsNotExist(err) {
 		return errors.New("cannot read KMS authority")
 	}
-	raw, err = svc.keyTool(map[string]any{"op": "authority-generate", "kms_uri": svc.cfg.Endpoints.KMS, "key_period": kmsKeyPeriodSeconds, "key_offset": 0})
+	raw, err = svc.keyTool(map[string]any{"op": "authority-generate", "kms_uri": svc.cfg.Endpoints.KMS, "key_period": svc.keyPeriodSeconds(), "key_offset": 0})
 	if err != nil {
 		svc.kmsError = err
 		return nil
@@ -209,8 +221,8 @@ func (svc *service) kmsProvision(writer http.ResponseWriter, request *http.Reque
 			return
 		}
 		current, exists := svc.siteUser("mcptt_id", claims.MCPTTID)
-		// An OpenMCX token names the user's MC client as well (TokenClaims.OpenMCX).
-		if !exists || (claims.OpenMCX() && current.ClientID != claims.MCClientID) {
+		// An OpenMCS token names the user's MC client as well (TokenClaims.OpenMCS).
+		if !exists || (claims.OpenMCS() && current.ClientID != claims.MCClientID) {
 			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden_identity"})
 			return
 		}
@@ -268,7 +280,7 @@ func (svc *service) kmsProvision(writer http.ResponseWriter, request *http.Reque
 		}
 		// A client cannot request future identity keys or arbitrary historical periods.
 		selected := ntpFromWire(uint32(value>>32), now)
-		if selected > now || now-selected > kmsKeyPeriodSeconds {
+		if selected > now || now-selected > svc.keyPeriodSeconds() {
 			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "unavailable_key_period"})
 			return
 		}

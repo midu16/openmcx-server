@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCVideo transmission control server: the transmission control messages it sends and receives, and the check of
@@ -9,6 +9,10 @@
 // TS 23.281 V19.10.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19).
 
 #include "mcvideo_server.hpp"
+
+#include "../server/implicit_floor.hpp"
+
+#include <algorithm>
 
 namespace mcx {
 
@@ -25,21 +29,28 @@ void McvideoServer::send_transmission_notice(Leg &leg, const FloorNotice &notice
   packet.ssrc = leg.remote->floor_ssrc;
   switch (notice.kind) {
   case FloorNoticeKind::Granted:
+    end_notify(leg);
     if (!leg.floor_granted) {
-      // SSRCs for the granted user's audio and video, unique in this server.
-      const auto fresh = [this]() {
-        std::uint32_t candidate;
+      // SSRCs for the granted user's audio and video, unique in this server: those the answer to an implicit
+      // Transmission Request returned in "mc_audio_ssrc" and "mc_video_ssrc" (TS 24.581 clauses 14.3.7 and 14.3.8,
+      // the participant uses them, clause 14.4) unless another leg has taken them since, else new ones. TS 24.281 clause
+      // 6.3.4.1.3 step 3a: so does the transmitter a non-controlling function reported, with the SSRC of its
+      // transmission request (one <ssrc>, annex F.5: taken as the audio SSRC, implicit_audio_ssrc).
+      const auto fresh = [this, &leg](std::uint32_t candidate) {
         bool collision;
         do {
-          candidate = random_ssrc();
+          if (!candidate) candidate = random_ssrc();
           collision = false;
           for (const auto &[id, other] : legs_)
-            if (other->audio_ssrc == candidate || other->video_ssrc == candidate) collision = true;
+            if (other.get() != &leg && (other->audio_ssrc == candidate || other->video_ssrc == candidate))
+              collision = true;
+          if (collision) candidate = 0;
         } while (collision);
         return candidate;
       };
-      leg.audio_ssrc = fresh();
-      leg.video_ssrc = fresh();
+      leg.audio_ssrc = fresh(std::exchange(leg.implicit_audio_ssrc, 0));
+      leg.video_ssrc = fresh(std::exchange(leg.implicit_video_ssrc, 0));
+      if (leg.video_ssrc == leg.audio_ssrc) leg.video_ssrc = fresh(0);
       leg.floor_granted = true;
     }
     packet.type = Type::Granted;
@@ -68,12 +79,19 @@ void McvideoServer::send_transmission_notice(Leg &leg, const FloorNotice &notice
     packet.fields = {reject_cause_field(notice.reject_cause)};
     break;
   case FloorNoticeKind::Idle:
-    // TS 24.581 clause 6.3.4.3.2: nobody transmits; every participant may request.
+    // TS 24.581 clause 6.3.4.3.2: nobody transmits; every participant may request. The transmission the participant
+    // was told of has ended (end_notify).
+    end_notify(leg);
     leg.floor_granted = false;
     packet.type = Type::Idle;
     packet.fields = {message_sequence_field(++leg.floor_sequence)};
     break;
   }
+  // TS 24.581 clauses 6.5.4.6, 6.5.4.7, 6.5.4.10 and 6.5.4.11: an answer to a request relayed by a non-controlling
+  // function carries the request's Track Info, by which that function finds the client; Transmission Idle without
+  // one goes to all its clients (clause 6.5.4.8 step 2).
+  if (leg.function_link && leg.link_track && packet.type != Type::Idle)
+    packet.fields.push_back(track_info_field(*leg.link_track));
   send_transmission(packet, leg);
 }
 
@@ -94,17 +112,47 @@ void McvideoServer::transmission_notification(Leg &leg, const std::string &trans
     if (other->session == leg.session && other->user == transmitter) granted = other.get();
   const auto &state = call_priority(*leg.session);
   const bool broadcast = leg.session->broadcast;
-  const bool automatic = automatic_reception(reception_control(), broadcast, state.emergency, state.imminent);
+  // The leg to a constituent group's non-controlling function takes every transmission: that function sends the
+  // media to all its clients (TS 24.581 clause 6.5.4.12), whose reception control messages have no procedure there.
+  const bool automatic =
+      leg.function_link || automatic_reception(reception_control(), broadcast, state.emergency, state.imminent);
   leg.floor_granted = false;
   leg.released_floor = false;
   leg.receiving = automatic;
   if (!granted || !leg.remote) return;
+  if (const auto known = notified_.find(leg.dialog); known != notified_.end() && known->second.user != transmitter)
+    end_notify(leg);
+  notified_[leg.dialog] = {transmitter, granted->audio_ssrc, granted->video_ssrc};
   std::optional<std::uint16_t> indicator;
   if (broadcast || state.emergency || state.imminent)
     indicator = floor_call_type_bits(broadcast, state.emergency, state.imminent);
-  send_transmission(media_transmission_notification(leg.remote->floor_ssrc, transmitter, granted->audio_ssrc,
-                                                    granted->video_ssrc, !broadcast, indicator, automatic),
+  // The transmitter behind a non-controlling function is the user that function named (TS 24.581 clause 6.5.4.2
+  // step 1d), not the constituent group its leg stands for.
+  send_transmission(media_transmission_notification(leg.remote->floor_ssrc, floor_party(*leg.session, transmitter),
+                                                    granted->audio_ssrc, granted->video_ssrc, !broadcast, indicator,
+                                                    automatic),
                     leg);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clauses 6.3.6.3.8, 6.3.7.3.7 and 6.3.7.4.7 (clause 9.2.29): the transmission the participant was told of
+// with a Media Transmission Notification has ended (its transmitter's permission ended: Transmission Idle, a grant to
+// another participant or to this one): the Transmission End Notify with the transmitter's identity and SSRCs. The
+// participant no longer receives it (the Active SSRC List emptied).
+void McvideoServer::end_notify(Leg &leg) {
+  using namespace mcx::transmission;
+  const auto known = notified_.find(leg.dialog);
+  if (known == notified_.end()) return;
+  const auto ended = known->second;
+  notified_.erase(known);
+  if (!leg.remote || ended.user.empty()) return;
+  send_transmission({Type::EndNotify,
+                     false,
+                     leg.remote->floor_ssrc,
+                     {transmitting_user_field(ended.user), audio_ssrc_field(ended.audio_ssrc),
+                      video_ssrc_field(ended.video_ssrc)}},
+                    leg);
+  event("transmission_end_notified", {{"user_id", leg.user}, {"transmitter", ended.user}});
 }
 
 //------------------------------------------------------------------------------
@@ -126,7 +174,16 @@ void McvideoServer::send_transmission(const mcx::transmission::Packet &packet, L
     };
     if (mbms_control(leg, kind, subchannel)) return;
   }
-  auto bytes = mcx::transmission::encode(packet);
+  // Lab-only (tc-ack, lab_commands.cpp): the next message of this type to the participant asks for a Transmission
+  // control Ack (the x bit, TS 24.581 clause 9.2.2.1; the server "may" ask, e.g. clauses 6.3.7.3.4 2.d and 6.3.7.4.9
+  // 2.). The Ack itself is taken without further action (NOTE 3 of those clauses: an implementation option).
+  auto wire = packet;
+  if (const auto armed = tc_ack_.find(leg.user); armed != tc_ack_.end() && armed->second.erase(packet.type)) {
+    wire.ack_required = true;
+    if (armed->second.empty()) tc_ack_.erase(armed);
+    event("transmission_ack_requested", {{"user_id", leg.user}, {"type", static_cast<int>(packet.type)}});
+  }
+  auto bytes = mcx::transmission::encode(wire);
   if (floor_protected(leg)) {
     auto *user = by_id(leg.user);
     auto *keys = user ? floor_keys(*user) : nullptr;
@@ -141,7 +198,7 @@ void McvideoServer::send_transmission(const mcx::transmission::Packet &packet, L
       return;
     }
   }
-  leg.floor->send(bytes, leg.remote->floor_address, leg.remote->floor_port);
+  if (!send_to_peer(leg, LatchStream::control, bytes)) return;
   event("transmission_control_sent", {{"user_id", leg.user}, {"subtype", bytes[0] & 0x1f}});
 }
 
@@ -158,9 +215,16 @@ McvideoServer::Leg *McvideoServer::transmitter_leg(const std::shared_ptr<Session
 // TS 24.581 table 9.2.3.1-1: the User ID and SSRC fields naming the session's transmitter (none when idle).
 std::vector<FloorField> McvideoServer::transmitter_fields(const std::shared_ptr<Session> &session) {
   using namespace mcx::transmission;
+  // TS 24.281 clause 12.2.3.2.5 step 2: in a one-from-server video pull the server transmits the recording (until
+  // it has all been sent): it is the transmitter a Receive Media Request accepts (TS 24.581 clause 6.3.7.3.4).
+  if (session->server_video == "stream") {
+    if (session->playback.empty()) return {};
+    return {transmitting_user_field(session_service_), audio_ssrc_field(0),
+            video_ssrc_field(session->playback.front().second.ssrc)};
+  }
   const auto *transmitter = transmitter_leg(session);
   if (!transmitter) return {};
-  return {transmitting_user_field(transmitter->user), audio_ssrc_field(transmitter->audio_ssrc),
+  return {transmitting_user_field(floor_party(*session, transmitter->user)), audio_ssrc_field(transmitter->audio_ssrc),
           video_ssrc_field(transmitter->video_ssrc)};
 }
 
@@ -169,27 +233,55 @@ std::vector<FloorField> McvideoServer::transmitter_fields(const std::shared_ptr<
 // Transmission Release, Transmission End Request, Receive Media Request, ...).
 void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
   using namespace mcx::transmission;
-  if (!eligible(leg) || !UdpSocket::matches(datagram.source, leg.remote->floor_address, leg.remote->floor_port)) return;
+  // RFC 4961 (media.latching): from elsewhere than the peer, a candidate latches the channel once it authenticated
+  // (SRTCP under the transmission control key) or, in the clear, carried the expected SSRC and decoded.
+  if (!eligible(leg) || latch_check(leg, LatchStream::control, datagram) == LatchVerdict::refused) return;
   if (wire_ssrc(datagram.bytes, true) != leg.local.floor_ssrc) return;
   auto *keys = [&]() -> ProtectedCall * {
     auto *served = by_id(leg.user);
     return served ? floor_keys(*served) : nullptr;
   }();
+  const auto session = leg.session;
   if (floor_protected(leg) && !keys) throw std::runtime_error("transmission control key unavailable");
-  const auto packet = decode(floor_protected(leg) ? keys->unprotect_floor(datagram.bytes) : datagram.bytes);
+  const auto plain = floor_protected(leg) ? keys->unprotect_floor(datagram.bytes) : datagram.bytes;
+  // RFC 6263 section 4.3: a client's RTCP keepalive (a receiver report without blocks) latches the channel, and is
+  // not a transmission control message.
+  if (leg.latch.enabled && is_rtcp_keepalive(plain.data(), plain.size())) {
+    status_["floor_keepalives"] = status_.value("floor_keepalives", 0u) + 1;
+    latch_source(leg, LatchStream::control, datagram);
+    return;
+  }
+  const auto packet = decode(plain);
   if (packet.ssrc != leg.local.floor_ssrc) return;
+  latch_source(leg, LatchStream::control, datagram);
+  // TS 24.581 clause 6.5: at the non-controlling function of the group the transmission control server interface
+  // relays the message (non_controlling.cpp); the controlling function's messages are the server's (MCV1).
+  if (session->non_controlling) return non_controlling_transmission(leg, packet);
   if (!from_participant(packet.type)) throw std::runtime_error("transmission control message not sent by participants");
 
   // The User ID names the sender, except in a remote request (TS 24.581 clauses 9.2.22 and 9.2.24),
-  // where it names the user whose transmission is asked for.
+  // where it names the user whose transmission is asked for, and on the leg to a non-controlling function, where it
+  // names the user behind it (link_transmission).
   const bool remote = packet.type == Type::RemoteRequest || packet.type == Type::RemoteCancelRequest;
-  if (const auto *user = find(packet, Field::UserId); user && !remote && read_user_id(*user) != leg.user)
+  if (const auto *user = find(packet, Field::UserId);
+      user && !remote && !leg.function_link && read_user_id(*user) != leg.user)
     throw std::runtime_error("transmission control identity mismatch");
-  const auto session = leg.session;
   auto &arbitrator = *session->arbitrator;
+  // 'G: Initialising' (TS 24.380 clause 6.3.4.8, applied to a temporary group session of MCVideo) has no procedure
+  // for a message from a participant: it is discarded.
+  if (arbitrator.state() == FloorState::Initialising) {
+    event("transmission_control_discarded", {{"user_id", leg.user},
+                                             {"session_uri", session->uri},
+                                             {"state", "initialising"},
+                                             {"type", static_cast<int>(packet.type)}});
+    return;
+  }
+  if (leg.function_link && !link_transmission(leg, packet)) return;
   switch (packet.type) {
   case Type::Request: {
-    if (!session->private_call && !session->adhoc && !member(group_profile(session->group), leg.user)) {
+    // A constituent group's participant stands for its members (its non-controlling function checks them).
+    if (!session->private_call && !session->adhoc && !leg.function_link &&
+        !member(group_profile(session->group), leg.user)) {
       disconnect_user(leg.user, session);
       return;
     }
@@ -202,6 +294,15 @@ void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
     const bool emergency_request = current_priority.emergency_users.contains(leg.user);
     const bool imminent_request = !current_priority.emergency && current_priority.imminent_users.contains(leg.user);
     const std::uint8_t preemptive = emergency_request ? 3 : imminent_request ? 2 : 0;
+    // Lab-only (tc-reject): the request is rejected with the cause the operator gave (TS 24.581 clause 9.2.6.2),
+    // the transmission state unchanged.
+    if (const auto armed = tc_reject_.find(leg.user); armed != tc_reject_.end() && arbitrator.owner() != leg.user) {
+      const auto cause = armed->second;
+      tc_reject_.erase(armed);
+      send_transmission({Type::Rejected, false, leg.remote->floor_ssrc, {reject_cause_field(cause)}}, leg);
+      event("transmission_rejected", {{"user_id", leg.user}, {"cause", cause}, {"lab", true}});
+      break;
+    }
     // TS 24.581 clause 6.3.4.4.8: Transmission Granted again, with the transmission time still left.
     if (arbitrator.owner() == leg.user)
       send_notice(leg, {FloorNoticeKind::Granted, leg.user, leg.user, 0, leg.granted_priority, 254,
@@ -221,7 +322,13 @@ void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
   case Type::EndRequest: {
     // TS 24.581 clauses 9.2.20 and 9.2.21: the transmitter ends its transmission (clause 6.3.4.4.6), or a queued
     // participant withdraws its request (clause 6.2.4.9.4), which leaves the queue (clause 6.3.5.4.5 step 3).
-    send_transmission({Type::EndResponse, false, leg.remote->floor_ssrc, transmitter_fields(session)}, leg);
+    {
+      auto fields = transmitter_fields(session);
+      // To a non-controlling function, with the Track Info of the client that asked (as the answers of TS 24.581
+      // clauses 6.5.4.6 to 6.5.4.11 carry it).
+      if (leg.function_link && leg.link_track) fields.push_back(track_info_field(*leg.link_track));
+      send_transmission({Type::EndResponse, false, leg.remote->floor_ssrc, std::move(fields)}, leg);
+    }
     // TS 24.581 clause 6.3.5.7.4: it also leaves 'U: not permitted but sends media' (step 1, the acknowledgement,
     // is answered above with any other message).
     const bool sent_without_permission = leg.sends_without_permission;
@@ -238,13 +345,30 @@ void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
     break;
   }
   case Type::ReceiveMediaRequest: {
-    // TS 24.581 clauses 9.2.14 and 9.2.15: a member accepts the current transmission, or is told why not.
+    // TS 24.581 clauses 9.2.14 and 9.2.15: a member accepts the current transmission, or is told why not. The
+    // response carries the Result field, 0 rejected or 1 granted (clauses 6.3.6.3.6 and 6.3.6.4.3 steps 1 a) ii) and
+    // 2 e) ii), table 9.2.15.1-1, clause 9.2.3.17). Nothing being transmitted, or the requester's own transmission,
+    // has no cause of its own in clause 9.2.15.2: cause #255 (other reason, local policy).
     auto fields = transmitter_fields(session);
-    if (fields.empty() || arbitrator.owner() == leg.user) {
-      fields.insert(fields.begin(), reject_cause_field(fields.empty() ? 3 : 255));
-    } else {
-      leg.receiving = true;
+    // Lab-only (tc-reject-receive): the reception control arbitration logic decides that the participant cannot
+    // receive (TS 24.581 clause 6.3.7.3.4 step 2): Receive Media Response (Rejected), Result #0 and the operator's
+    // Reject Cause (#0 insufficient downlink bandwidth, #1 no permission to receive).
+    if (const auto armed = tc_reject_receive_.find(leg.user); armed != tc_reject_receive_.end() && !fields.empty()) {
+      const auto cause = armed->second;
+      tc_reject_receive_.erase(armed);
+      fields.insert(fields.begin(), {result_field(false), reject_cause_field(cause)});
+      leg.receiving = false;
+      send_transmission({Type::ReceiveMediaResponse, false, leg.remote->floor_ssrc, std::move(fields)}, leg);
+      event("reception_requested", {{"user_id", leg.user}, {"accepted", false}, {"cause", cause}, {"lab", true}});
+      break;
     }
+    const bool granted = !fields.empty() && arbitrator.owner() != leg.user;
+    if (granted) {
+      leg.receiving = true;
+    } else {
+      fields.insert(fields.begin(), reject_cause_field(255));
+    }
+    fields.insert(fields.begin(), result_field(granted));
     send_transmission({Type::ReceiveMediaResponse, false, leg.remote->floor_ssrc, std::move(fields)}, leg);
     event("reception_requested", {{"user_id", leg.user}, {"accepted", leg.receiving}});
     break;
@@ -255,7 +379,32 @@ void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
     send_transmission({Type::ReceptionEndResponse, false, leg.remote->floor_ssrc, transmitter_fields(session)}, leg);
     event("reception_ended", {{"user_id", leg.user}});
     break;
-  case Type::QueuePositionRequest: send_notice(leg, arbitrator.queue_position(leg.user)); break;
+  case Type::QueuePositionRequest:
+    // After a revoke with cause #7 (Queue the transmission, tc-revoke): the participant, now in 'U: queued
+    // transmission' (TS 24.581 clause 6.2.4.5.5 4.b), is queued again: its request is arbitrated anew (granted at once
+    // when nobody transmits, clause 6.2.4.9.9; else queued with a Queue Position Info).
+    if (tc_requeue_.erase(leg.user) && arbitrator.owner() != leg.user) {
+      notices(*session, arbitrator.request(leg.user, monotonic_ms(), leg.granted_priority, true, 0));
+      event("transmission_requested", {{"user_id", leg.user}, {"requeued", true}});
+      break;
+    }
+    send_notice(leg, arbitrator.queue_position(leg.user));
+    break;
+  case Type::EndResponse:
+    // TS 24.581 clauses 6.3.5.6.8 and 6.3.4.5.7: the answer to the server's Transmission End Request (tc-end): the
+    // permission ends (the media no longer forwarded) and the arbitration goes on (Transmission Idle, or the next
+    // queued request granted).
+    if (tc_ending_.erase(leg.user)) {
+      leg.released_floor = arbitrator.owner() == leg.user;
+      notices(*session, arbitrator.release(leg.user, monotonic_ms()));
+      event("transmission_ended", {{"user_id", leg.user}, {"by", "server"}});
+    }
+    break;
+  case Type::ReceptionEndResponse:
+    // TS 24.581 clauses 6.3.7.3.5 and 6.3.7.4.12: the answer to the server's Media Reception End Request.
+    leg.receiving = false;
+    event("reception_end_answered", {{"user_id", leg.user}});
+    break;
   case Type::RemoteRequest:
   case Type::RemoteCancelRequest: remote_transmission(leg, packet); break;
   case Type::Ack: break;
@@ -263,6 +412,44 @@ void McvideoServer::transmission_packet(Leg &leg, const Datagram &datagram) {
     event("transmission_control_ignored", {{"user_id", leg.user}, {"type", static_cast<int>(packet.type)}});
     break;
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clauses 6.3.5.3.9 and 6.3.5.4.8 ("When an ongoing session is upgraded to an emergency group call and ... a
+// subsequent SDP offer included the "mc_implicit_request" fmtp attribute"): the implicit Transmission request of the
+// upgrade, accepted in the re-INVITE's answer (priority_answer_media), is processed once the answer is sent: in 'G:
+// Transmit Idle' it is rejected with cause #3 (Only one participant) when the requester is alone in the call (clause
+// 6.3.4.3.6 items 1 and 2), else arbitrated as the participant's request with the pre-emption of its emergency or
+// imminent peril state (clause 6.3.4.3.6 item 3: Transmission Granted; clause 6.3.4.4.12: the transmitter revoked
+// with cause #4 and the request queued in front, Queue Position Info); a participant that already transmits is
+// granted again with the time it has left (clause 6.3.4.4.8). The request is processed once: the flag is cleared.
+void McvideoServer::upgrade_floor_request(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) {
+  if (session->no_media_control || !leg->remote || !std::exchange(leg->implicit_floor, false)) return;
+  auto &arbitrator = *session->arbitrator;
+  const auto owner = arbitrator.owner();
+  if (owner == leg->user) {
+    leg->implicit_audio_ssrc = leg->implicit_video_ssrc = 0;
+    send_notice(*leg, {FloorNoticeKind::Granted, leg->user, leg->user, 0, leg->granted_priority, 254,
+                       arbitrator.talk_time_remaining(monotonic_ms())});
+    event("transmission_requested", {{"user_id", leg->user}, {"implicit", true}, {"upgrade", true}});
+    return;
+  }
+  const auto participants = static_cast<std::size_t>(std::count_if(legs_.begin(), legs_.end(), [&](const auto &entry) {
+    return entry.second->session == session && entry.second->active;
+  }));
+  if (upgrade_floor_outcome(participants, owner.has_value()) == UpgradeFloorOutcome::deny_only_participant) {
+    leg->implicit_audio_ssrc = leg->implicit_video_ssrc = 0;
+    send_notice(*leg, {FloorNoticeKind::Denied, leg->user, "", 3});
+    event("transmission_rejected", {{"user_id", leg->user}, {"cause", 3}, {"upgrade", true}});
+    return;
+  }
+  const auto &state = call_priority(*session);
+  const bool emergency = state.emergency_users.contains(leg->user);
+  const bool imminent = !state.emergency && state.imminent_users.contains(leg->user);
+  notices(*session, arbitrator.request(leg->user, monotonic_ms(), 0, leg->local.queueing && leg->remote->queueing,
+                                       emergency ? 3 : imminent ? 2 : 0));
+  event("transmission_requested",
+        {{"user_id", leg->user}, {"implicit", true}, {"upgrade", true}, {"owner", arbitrator.owner().value_or("")}});
 }
 
 //------------------------------------------------------------------------------

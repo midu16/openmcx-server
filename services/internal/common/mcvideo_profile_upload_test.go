@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -50,7 +50,7 @@ func TestMCVideoProfileUpload(test *testing.T) {
 		want                          int
 	}{
 		{"a user without the right", path, alice, updated, mcvideoProfileMIME, http.StatusForbidden},
-		{"another document name", mcvideoProfilePath("sip:alice.mcvideo@mcx.test", 2), bob, updated, mcvideoProfileMIME, http.StatusNotFound},
+		{"another document name", mcvideoProfilePath("sip:alice.mcvideo@mcx.test", 2), bob, updated, mcvideoProfileMIME, http.StatusConflict},
 		{"another media type", path, bob, updated, userProfileMIME, http.StatusUnsupportedMediaType},
 		{"another user's XUI", path, bob, strings.Replace(updated, `XUI-URI="sip:alice.mcvideo@mcx.test"`,
 			`XUI-URI="sip:bob.mcvideo@mcx.test"`, 1), mcvideoProfileMIME, http.StatusConflict},
@@ -114,12 +114,12 @@ func TestMCVideoProfileFunctionalAliasLocation(test *testing.T) {
 	corner := "<Corner><Longitude>" + strconv.Itoa(int(encodeLongitude(9.999))) + "</Longitude><Latitude>" +
 		strconv.Itoa(int(encodeLatitude(45.0005))) + "</Latitude></Corner>"
 	for _, want := range []string{
-		"<entry><uri-entry>sip:located.alias@mcx.test</uri-entry><anyExt><LocationCriteriaForActivation><EnterSpecificArea><PolygonArea>" + corner,
+		"<entry index=\"0\"><uri-entry>sip:located.alias@mcx.test</uri-entry><anyExt><LocationCriteriaForActivation><EnterSpecificArea><PolygonArea>" + corner,
 		"</LocationCriteriaForActivation><LocationCriteriaForDeactivation><ExitSpecificArea><PolygonArea>" + corner,
 		"<EllipsoidArcArea><Center><Longitude>" + strconv.Itoa(int(encodeLongitude(-70.25))) + "</Longitude><Latitude>" +
 			strconv.Itoa(int(encodeLatitude(-33.5))) + "</Latitude></Center><Radius>300</Radius><OffsetAngle>0</OffsetAngle><IncludedAngle>179</IncludedAngle>",
 		"<manual-deactivation-not-allowed-if-location-criteria-met>true</manual-deactivation-not-allowed-if-location-criteria-met></anyExt></entry>",
-		"<entry><uri-entry>sip:plain.alias@mcx.test</uri-entry></entry>"} {
+		"<entry index=\"1\"><uri-entry>sip:plain.alias@mcx.test</uri-entry></entry>"} {
 		if !strings.Contains(body, want) {
 			test.Fatalf("profile lacks %s:\n%s", want, body)
 		}

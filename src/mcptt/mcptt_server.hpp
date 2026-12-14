@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The MCPTT server of OpenMCX: the controlling and participating MCPTT functions (TS 24.379) on the shared MC
+// The MCPTT server of OpenMCS: the controlling and participating MCPTT functions (TS 24.379) on the shared MC
 // server core (McServer, src/server/server.hpp), with the floor control server of TS 24.380 as its media plane
 // control and the MCPTT-only rules of the core's service hooks.
 //
@@ -27,6 +27,37 @@ class McpttServer final : public McServer {
 
   void send_floor_notice(Leg &leg, const FloorNotice &notice);
 
+  // floor_packet() (floor_control.cpp): the requests of other clients behind the non-controlling function of a
+  // constituent group while the arbitration holds that of one (Leg::link_waiting), and the next of them once it
+  // holds none.
+  bool link_message_waits(Leg &leg, const Session &session, const MediaPlaneController &arbitrator, FloorType type,
+                          const TrackInfo &track, const std::string &user, std::uint8_t priority);
+  void link_next_waiting(Leg &leg, const std::shared_ptr<Session> &session, MediaPlaneController &arbitrator);
+
+  // floor_request() and initiator_floor_request() (floor_control.cpp): TS 24.380 clause 4.1.1.4, the effective floor
+  // priority and pre-emption level of a floor request.
+  struct FloorRank {
+    std::uint8_t priority{}, preemptive{};
+  };
+
+  std::optional<FloorRank> floor_rank(const Leg &leg, const Session &session, const Json &policy, std::uint8_t priority,
+                                      bool overrider, bool implicit, const MediaPlaneController &arbitrator);
+
+  // floor_packet() (floor_control.cpp): TS 24.380 clauses 6.3.5.4.12, 6.3.5.5.11 and 6.3.4.4.13, a Queued Floor
+  // Requests Cancel Request; clauses 6.3.5.4.15 and 6.3.4.4.16, a Floor Revoke Request.
+  void queued_floor_requests(Leg &leg, const std::shared_ptr<Session> &session, MediaPlaneController &arbitrator,
+                             const FloorPacket &packet);
+  void floor_revoke_request(Leg &leg, const std::shared_ptr<Session> &session, MediaPlaneController &arbitrator,
+                            const FloorPacket &packet);
+  // TS 24.380 clauses 6.3.5.4.12 and 6.3.5.5.11: whether the user may cancel other users' queued floor requests;
+  // clause 6.3.5.4.15: whether the user may request the revocation of another user's floor.
+  bool floor_authorised(const Session &session, const std::string &user, const char *policy_list);
+  // TS 24.380 clauses 6.3.5.4.13 and 6.3.5.5.12: a Queued Floor Requests message forwarded to the participant, with
+  // acknowledgement asked as for the other messages of the server (clause 8.2.2).
+  void send_queued_floor_requests(Leg &leg, FloorPacket packet);
+  // Helper: the SSRC the server sends with on the leg's floor control channel, its Floor Ack retransmission set up.
+  std::uint32_t floor_channel(Leg &leg);
+
   // ---- Service hooks of McServer (here and mcptt_server.cpp) ----
   //------------------------------------------------------------------------------
   // TS 24.380 clause 6.3.5: a media plane control packet is a floor control message.
@@ -49,6 +80,9 @@ class McpttServer final : public McServer {
 
   void upgrade_floor_request(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) override;
 
+  void grant_implicit_in_answer(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session,
+                                SipResponse &response) override;
+
   //------------------------------------------------------------------------------
   // TS 24.379 clause 6.2.1: an MCPTT call carries speech and floor control only.
   std::unique_ptr<UdpSocket> service_media(MediaDescription & /*local*/, unsigned /*offset*/,
@@ -65,6 +99,9 @@ class McpttServer final : public McServer {
   void service_media_packets(Leg & /*leg*/) override {}
 
   bool initial_service_state(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) override;
+
+  std::optional<InitiatorFloorRequest> initiator_floor_request(Leg &leg,
+                                                               const std::shared_ptr<Session> &session) override;
 
   //------------------------------------------------------------------------------
   // TS 24.379 clause 6.3.8: the core supervises an MCPTT call alone.

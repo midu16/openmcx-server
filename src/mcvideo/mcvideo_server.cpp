@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCVideo server: its construction and the MCVideo-only rules of the shared core's service hooks: the SDP of
@@ -35,7 +35,30 @@ void McvideoServer::check_service_media(const MediaDescription &media, bool /*un
 bool McvideoServer::initial_service_state(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) {
   if (session->server_video == "record" && leg->origin) send_push_url(session, *leg);
   if (session->no_media_control) return false; // nothing to arbitrate (TS 24.281 clause 10.2.3)
+  // TS 24.281 clause 12.2.3.2.5 step 2 with TS 24.581 clause 6.3.6.3.3 step 1: in a one-from-server video pull the
+  // server transmits; the participant is told so with a Media Transmission Notification, and receives at once
+  // (automatic reception) or once it asks (manual, Receive Media Request). The recording is streamed only to a
+  // participant permitted to receive (stream_tick): TS 24.581 clause 6.2.5.1 has it discard any other video.
+  if (session->server_video == "stream") {
+    const auto fields = transmitter_fields(session);
+    if (fields.empty() || !leg->remote) return false;
+    const bool automatic = mcx::transmission::automatic_reception(reception_control(), false, false, false);
+    const auto ssrc = session->playback.front().second.ssrc;
+    leg->floor_granted = false;
+    leg->receiving = automatic;
+    notified_[leg->dialog] = {session_service_, 0, ssrc};
+    send_transmission(
+        mcx::transmission::server_stream_notification(leg->remote->floor_ssrc, session_service_, ssrc, automatic),
+        *leg);
+    return true;
+  }
   const auto owner = session->arbitrator->owner();
+  leg->implicit_floor = false; // the answer's part of the implicit request (accept_implicit_floor_request) is done
+  // The leg was sent the Transmission Granted of its own transmission already: the implicit request of a temporary
+  // group session's initiator, granted when the session was initialised (initiator_floor_request) before this task
+  // ran, or a grant before the SIP 200 (OK) (lab-only tc-early, early_grant). A Media Transmission Notification of its
+  // own transmission would take the permission from the client.
+  if (owner && *owner == leg->user && leg->floor_granted) return true;
   // The originator's implicit request (TS 24.281 clause 6.4), or the pulled callee's in
   // its answer (TS 24.281 clause 12.2.2.2): the one whose video the call carries.
   const bool implicit =

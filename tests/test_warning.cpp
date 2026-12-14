@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Warning header field texts: the MCPTT and MCVideo warning code tables and the texts built from them.
@@ -29,6 +29,7 @@ int main() {
   const std::set<std::string> before{
       "101 service authorisation failed",
       "102 too many simultaneous affiliations",
+      "103 maximum simultaneous MCPTT group calls reached",
       "105 subscription not allowed in a broadcast group call",
       "107 user not authorised to make private calls",
       "110 user declined the call invitation",
@@ -89,6 +90,12 @@ int main() {
     if (static_cast<Warning>(code) != Warning::function_not_allowed)
       now.insert(warning_text(mcptt_service, static_cast<Warning>(code)));
   assert(now == before);
+  // TS 24.379 and TS 24.281 clauses 17.3.2.2.1 / 22.3.2.2.1 step 4 (and 17.3.2.1.1 / 22.3.2.1.1 step 4), table
+  // 4.4.2-2: 184.
+  assert(warning_text(mcptt_service, Warning::adhoc_calls_not_authorised) ==
+         "184 user not authorised to make adhoc group calls");
+  assert(warning_text(mcvideo_service, Warning::adhoc_calls_not_authorised) ==
+         "184 user not authorised to make adhoc group calls");
   assert(warning_text(mcptt_service, Warning::function_not_allowed, "group call in progress") ==
          "100 function not allowed due to group call in progress");
 
@@ -122,6 +129,14 @@ int main() {
   // TS 24.379 clause 9A.2.2.2.3 step 4B: warning 201, which TS 24.281 clause 20.2.2.2.3 does not send.
   assert(warning_text(mcptt_service, Warning::alias_status_not_authorised) ==
          "201 user not authorized to change the functional alias status");
+  // TS 24.379 clauses 18.1.2.1 step 4 and 18.1.2.2 steps 5 to 7: the emergency remote floor request trigger.
+  assert(warning_text(mcptt_service, Warning::emergency_group_call_not_ongoing) ==
+         "197 targeted emergency group call is not ongoing");
+  assert(warning_text(mcptt_service, Warning::emergency_private_call_not_ongoing) ==
+         "198 targeted emergency private call is not ongoing");
+  assert(warning_text(mcptt_service, Warning::remote_user_not_in_emergency) == "199 remote user is not in emergency state");
+  assert(warning_text(mcptt_service, Warning::remote_floor_not_authorised) ==
+         "200 user not authorised to trigger an emergency remote floor request");
 
   // Functions MCVideo does not have, and a 100 without its detailed reason, are programming errors.
   const auto refused = [](auto function) {
@@ -134,7 +149,21 @@ int main() {
   };
   assert(refused([] { (void)warning_text(mcvideo_service, Warning::transfer_not_authorised); }));
   assert(refused([] { (void)warning_text(mcvideo_service, Warning::call_forwarded); }));
+  // TS 24.379 clauses 6.3.2.5 and 11.1.1.3.2 steps 4 a) and 6 a), table 4.4.2-2: 174 (MCPTT only).
+  assert(warning_text(mcptt_service, Warning::forwardings_exceeded) ==
+         "174 maximum number of allowed forwardings exceeded");
+  assert(refused([] { (void)warning_text(mcvideo_service, Warning::forwardings_exceeded); }));
+  // TS 24.379 clause 10.1.1.5.2.3 step 2A, table 4.4.2-2: 166 (MCPTT only; 166 is another text in TS 24.281).
+  assert(warning_text(mcptt_service, Warning::constituent_emergency) ==
+         "166 constituent group is in an emergency call state");
+  assert(refused([] { (void)warning_text(mcvideo_service, Warning::constituent_emergency); }));
+  // TS 24.379 and TS 24.281 clause 6.3.3.3 step 1 a) ii), table 4.4.2-2: 111.
+  assert(warning_text(mcptt_service, Warning::proceeded_without_required) ==
+         "111 group call proceeded without all required group members");
+  assert(warning_text(mcvideo_service, Warning::proceeded_without_required) ==
+         "111 group call proceeded without all required group members");
   assert(refused([] { (void)warning_text(mcvideo_service, Warning::alias_status_not_authorised); }));
+  assert(refused([] { (void)warning_text(mcvideo_service, Warning::remote_user_not_in_emergency); }));
   assert(refused([] { (void)warning_text(mcptt_service, Warning::function_not_allowed); }));
   assert(refused([] { (void)warning_text(mcptt_service, Warning::not_affiliated, "detail"); }));
   std::cout << "warning tests passed\n";

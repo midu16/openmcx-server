@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT and MCVideo protocol bodies: mcpttinfo, mcvideoinfo, location, conference-info, PIDF, regroup, profiles, SDP.
@@ -51,7 +51,7 @@ int main() {
                                                         {"16777215", "16777216"},
                                                         {"16777215", "-1"},
                                                         {"16777215", "1.5"},
-                                                        {"Normal", "Encrypted"},
+                                                        {"Normal", "Hashed"},
                                                         {"Emergency", "NonEmergency"},
                                                         {"threebytes", "three-bytes"}}) {
     auto bad = location_xml;
@@ -67,6 +67,86 @@ int main() {
   rejects([&] {
     (void)parse_emergency_location_parts({{mcptt_location_mime, location_xml}, {mcptt_location_mime, location_xml}});
   });
+  // TS 24.379 clauses 6.3.2.1.3 step 9 and 10.1.1.3.1.1 steps 7 and 9 with annex F.3.3: a call request's location
+  // <Report> may be "NonEmergency" (the participating function copies it on); it is no emergency location, and is
+  // not refused. The annex F.3.2 extensions (<anyExt> <locTimestamp>) and a coordinate the server decrypted ("Encrypted"
+  // with a plain <threebytes>, clause 6.6.2.4.2) are read; an unknown ReportType or element still is refused.
+  {
+    auto non_emergency = location_xml;
+    non_emergency.replace(non_emergency.find("Emergency"), 9, "NonEmergency");
+    check(!parse_emergency_location_parts({{mcptt_location_mime, non_emergency}}).has_value(),
+          "NonEmergency location report taken as the emergency location");
+    auto stamped = location_xml;
+    stamped.replace(stamped.find("</CurrentLocation>"), 0,
+                    "<anyExt><locTimestamp>2026-12-01T08:21:40Z</locTimestamp></anyExt>");
+    for (auto pos = stamped.find("\"Normal\""); pos != std::string::npos; pos = stamped.find("\"Normal\""))
+      stamped.replace(pos, 8, "\"Encrypted\"");
+    const auto read = parse_emergency_location_parts({{mcptt_location_mime, stamped}});
+    check(read && read->latitude == 0 && read->longitude == 16777215, "extended emergency location report not read");
+    auto stamped_non_emergency = stamped;
+    stamped_non_emergency.replace(stamped_non_emergency.find("Emergency"), 9, "NonEmergency");
+    check(!parse_emergency_location_parts({{mcptt_location_mime, stamped_non_emergency}}).has_value(),
+          "extended NonEmergency location report");
+    auto unknown_type = location_xml;
+    unknown_type.replace(unknown_type.find("Emergency"), 9, "Sometimes");
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, unknown_type}}); });
+    auto unknown_element = non_emergency;
+    unknown_element.replace(unknown_element.find("<CurrentLocation>"), 0, "<Unknown/>");
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, unknown_element}}); });
+    auto still_encrypted = location_xml;
+    still_encrypted.replace(still_encrypted.find("<threebytes>"), 0, "<x:EncryptedData xmlns:x=\"http://www.w3.org/2001/04/xmlenc#\"/>");
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, still_encrypted}}); });
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, non_emergency}, {mcptt_location_mime, non_emergency}}); });
+  }
+  // TS 24.379 clause 6.2.9.1 step 2)c)i): a client configured with <EmergencyLocationInformation> <ServingEcgi>
+  // sends an emergency alert whose <CurrentLocation> has a <CurrentServingEcgi> and no <CurrentCoordinate>
+  // (annex F.3.3: every element of tCurrentLocationType is optional). Once decrypted (type "Normal", clause
+  // 6.6.2.4.2) it is an emergency location, kept whole and written back as received (clause 6.3.3.1.12 step 4), in
+  // each service's namespace; a still encrypted cell or a malformed one is refused.
+  {
+    const std::string ecgi = "0010010000000000000000000000000001";
+    const std::string ecgi_only =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><location-info xmlns=\"urn:3gpp:ns:mcpttLocationInfo:1.0\">"
+        "<Report ReportType=\"Emergency\"><CurrentLocation><CurrentServingEcgi type=\"Normal\"><Ecgi>" +
+        ecgi +
+        "</Ecgi></CurrentServingEcgi><anyExt><locTimestamp>2026-12-01T23:15:42Z</locTimestamp></anyExt>"
+        "</CurrentLocation></Report></location-info>";
+    const auto read = parse_emergency_location_parts({{mcptt_location_mime, ecgi_only}});
+    check(read && read->current && read->current->serving_ecgi == ecgi && !read->current->coordinate &&
+              read->current->timestamp == "2026-12-01T23:15:42Z",
+          "emergency location without CurrentCoordinate not read");
+    const auto written = service_location_xml(*read, mcptt_service);
+    check(written.find("ReportType=\"Emergency\"") != std::string::npos &&
+              written.find("<CurrentServingEcgi type=\"Normal\"><Ecgi>" + ecgi + "</Ecgi>") != std::string::npos &&
+              written.find("CurrentCoordinate") == std::string::npos &&
+              written.find("<locTimestamp>2026-12-01T23:15:42Z</locTimestamp>") != std::string::npos,
+          "emergency location without CurrentCoordinate not copied");
+    const auto again = parse_emergency_location_parts({{mcptt_location_mime, written}});
+    check(again && again->current == read->current, "copied emergency location differs");
+    const auto video = parse_emergency_location_parts(
+        {{mcvideo_service.location_mime, service_location_xml(*read, mcvideo_service)}});
+    check(video && video->current == read->current, "MCVideo emergency location without coordinate");
+    const auto data = parse_emergency_location_parts(
+        {{"application/vnd.3gpp.mcdata-location-info+xml", service_location_xml(*read, mcdata_service)}});
+    check(data && data->current == read->current, "MCData emergency location without coordinate");
+    check(parse_emergency_location(ecgi_only).current.has_value(), "emergency location document without coordinate");
+    auto encrypted = ecgi_only;
+    encrypted.replace(encrypted.find("\"Normal\"><Ecgi>"), 8, "\"Encrypted\"");
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, encrypted}}); });
+    auto malformed = ecgi_only;
+    malformed.replace(malformed.find(ecgi), ecgi.size(), "00100100");
+    rejects([&] { (void)parse_emergency_location_parts({{mcptt_location_mime, malformed}}); });
+    auto non_emergency = ecgi_only;
+    non_emergency.replace(non_emergency.find("Emergency"), 9, "NonEmergency");
+    check(!parse_emergency_location_parts({{mcptt_location_mime, non_emergency}}).has_value(),
+          "NonEmergency location report without coordinate taken as the emergency location");
+    // An empty <CurrentLocation> (nothing known) is an Emergency report too.
+    auto empty = ecgi_only;
+    const auto from = empty.find("<CurrentServingEcgi"), to = empty.find("</CurrentLocation>");
+    empty.erase(from, to - from);
+    const auto nothing = parse_emergency_location_parts({{mcptt_location_mime, empty}});
+    check(nothing && nothing->current && *nothing->current == location::Current{}, "empty emergency location");
+  }
   // TS 24.282 annex D.4: the MCData location-info part is read too; each MIME type needs its own namespace.
   {
     const auto mcdata_location = emergency_location_xml(location, true);
@@ -455,6 +535,64 @@ int main() {
     both.mcdata = true;
     rejects([&] { (void)affiliation_xml(both, false); });
   }
+  {
+    // TS 24.379 clause 9.2.2.2.6 step 10 with clause 9.3.1.2 (per-group affiliation information): the group in
+    // "entity", the user's tuple, one <affiliation> per client, the <p-id>, no "expires"; read back as clause 9.2.2.3.3
+    // reads it. A per-user document is refused; MCVideo (TS 24.281 clause 8.3.1.2) has its own namespace.
+    GroupAffiliation group{"sip:rescue@mcx.test", "sip:medic@mcx.test", "p-1", {"urn:uuid:client-a"}};
+    const auto xml = group_affiliation_xml(group);
+    check(xml.find("entity=\"sip:rescue@mcx.test\"") != std::string::npos &&
+              xml.find("<tuple id=\"sip:medic@mcx.test\">") != std::string::npos &&
+              xml.find("client=\"urn:uuid:client-a\"") != std::string::npos && xml.find("expires") == std::string::npos,
+          "per-group affiliation document");
+    const auto back = parse_group_affiliation(xml);
+    check(back.group_id == group.group_id && back.user_id == group.user_id && back.clients == group.clients &&
+              back.publication_id == "p-1" && !back.mcvideo,
+          "per-group affiliation round trip");
+    group.clients.clear();
+    group.mcvideo = true;
+    const auto removed = parse_group_affiliation(group_affiliation_xml(group));
+    check(removed.clients.empty() && removed.mcvideo && removed.publication_id == "p-1",
+          "per-group de-affiliation keeps its service");
+    // TS 24.282 clauses 8.3.2.6 step 10 and 8.4.1: MCData in its own namespace, both ways.
+    group.mcvideo = false;
+    group.mcdata = true;
+    const auto data_removed = parse_group_affiliation(group_affiliation_xml(group));
+    check(data_removed.mcdata && !data_removed.mcvideo && data_removed.publication_id == "p-1",
+          "MCData per-group de-affiliation keeps its service");
+    group.clients = {"urn:uuid:client-a"};
+    const auto data_xml = group_affiliation_xml(group);
+    const auto data_back = parse_group_affiliation(data_xml);
+    check(data_xml.find("urn:3gpp:ns:mcdataPresInfo:1.0") != std::string::npos && data_back.mcdata &&
+              data_back.clients == group.clients,
+          "MCData per-group affiliation round trip");
+    group.mcvideo = true;
+    rejects([&] { (void)group_affiliation_xml(group); });
+    rejects([&] { parse_group_affiliation(affiliation_xml(affiliation, false)); });
+    // TS 24.379 clauses 6.3.2.1.3 and 10.1.1.3.1.1 step 5: the calling user set in a copy of the service information,
+    // the other elements kept; an element already there is replaced.
+    McpttInfo call;
+    call.session_type = "prearranged";
+    call.request_uri = "sip:rescue@mcx.test";
+    call.client_id = "urn:uuid:client-a";
+    auto relayed =
+        parse_mcptt_info(service_info_with_calling_user(mcptt_info_xml(call), "sip:medic@mcx.test", mcptt_service));
+    check(service_info_with_calling_user(mcptt_info_xml(call), "sip:medic@mcx.test", mcptt_service)
+                  .find("<mcptt-calling-user-id type=\"Normal\"><mcpttURI>sip:medic@mcx.test</mcpttURI>") !=
+              std::string::npos,
+          "calling user written as a Normal contentType");
+    check(relayed.calling_user == "sip:medic@mcx.test" && relayed.request_uri == call.request_uri &&
+              relayed.session_type == "prearranged" && relayed.client_id == call.client_id,
+          "calling user added to the service information");
+    call.calling_user = "sip:spoofed@mcx.test";
+    relayed =
+        parse_mcptt_info(service_info_with_calling_user(mcptt_info_xml(call), "sip:medic@mcx.test", mcptt_service));
+    check(relayed.calling_user == "sip:medic@mcx.test", "calling user replaced");
+    McpttInfo empty;
+    check(parse_mcptt_info(service_info_with_calling_user(mcptt_info_xml(empty), "sip:a@x", mcptt_service))
+                  .calling_user == "sip:a@x",
+          "calling user in empty service information");
+  }
 
   // TS 24.379 clause 6.2.1 and TS 24.380 clause 12.1.2.3: the SDP offer with the "mc_priority" and "mc_floor_ssrc"
   // fmtp attributes (TS 24.380 clauses 14.2.3 and 14.2.7).
@@ -797,6 +935,15 @@ int main() {
             std::string::npos,
         "mc-org not encoded in schema order");
   check(parse_mcptt_info(organization_xml).organization == "Alpha <Fire>", "mc-org lost");
+  // TS 24.379 annex F.1.2: <floor-state> of a non-controlling function's 200 (OK), between <mc-org> and
+  // <associated-group-id> (clause 6.3.4.2.2.2 step 8).
+  broadcast_info.floor_state = "floor-taken";
+  const auto floor_state_xml = mcptt_info_xml(broadcast_info);
+  check(floor_state_xml.find("</mc-org><floor-state>floor-taken</floor-state><associated-group-id") !=
+            std::string::npos,
+        "floor-state not encoded in schema order");
+  check(parse_mcptt_info(floor_state_xml).floor_state == "floor-taken", "floor-state lost");
+  broadcast_info.floor_state.clear();
   check(parse_mcptt_info(associated_xml).associated_group == "sip:subordinate@mcx.test", "associated-group-id lost");
   {
     // TS 24.281 annex F.1: the MCVideo <associated-group-id> is an xs:string (plain text, not <mcvideoURI>); it is
@@ -821,6 +968,17 @@ int main() {
     in_ext.replace(in_ext.find("</mcvideo-Params>"), 17, "<anyExt>" + element + "</anyExt></mcvideo-Params>");
     check(parse_service_info(in_ext, mcvideo_service).associated_group == video.associated_group,
           "an MCVideo associated-group-id in <anyExt> must be read");
+    // TS 24.281 clause 6.3.4.2.2.2 step 9: <transmission-state> of a non-controlling MCVideo function's 200 (OK);
+    // annex F.1.2 declares no such element in <mcvideo-Params>, so it is carried in <anyExt>.
+    video.floor_state = "transmit-taken";
+    const auto state_xml = service_info_xml(video, mcvideo_service);
+    const auto ext_at = state_xml.find("<anyExt>");
+    check(ext_at != std::string::npos &&
+              state_xml.find("<transmission-state>transmit-taken</transmission-state>") > ext_at &&
+              state_xml.find("<transmission-state>") < state_xml.find("</anyExt>"),
+          "transmission-state must be written in <anyExt>");
+    check(parse_service_info(state_xml, mcvideo_service).floor_state == "transmit-taken", "transmission-state lost");
+    check(state_xml.find("floor-state") == std::string::npos, "MCVideo information must not carry <floor-state>");
   }
   broadcast_info.associated_group.clear();
   broadcast_info.broadcast.reset();
@@ -1061,6 +1219,27 @@ int main() {
     check(parse_initial_kms(initial("<App-Server-Info><kms/></App-Server-Info>")).empty(), "no KMS named");
     rejects([&] { (void)parse_initial_kms(initial("<App-Server-Info><gms>https://gms</gms></App-Server-Info>")); });
     rejects([&] { (void)parse_initial_kms(initial("<GMS-URI>sip:gms-proxy@x</GMS-URI>")); });
+    // TS 24.484 clause 7.2.2.7: the settings of the whole document.
+    const std::string timers = "<Timers><T100>1</T100><T101>2</T101><T103>0</T103><T104>3</T104><T132>255</T132></Timers>";
+    const std::string rest =
+        "<App-Server-Info><idms-auth-endpoint>https://idms/a</idms-auth-endpoint><idms-token-endpoint>https://idms/t"
+        "</idms-token-endpoint><http-proxy/><gms>https://gms</gms><cms>https://cms</cms><kms>https://kms</kms>"
+        "</App-Server-Info><GMS-URI>sip:gms@x</GMS-URI><group-creation-XUI>https://gms/r</group-creation-XUI>"
+        "<GMS-XCAP-root-URI>https://gms/r</GMS-XCAP-root-URI><CMS-XCAP-root-URI>https://cms/r</CMS-XCAP-root-URI>"
+        "<anyExt><MCPTT-Service-Details><IPv6-Required>true</IPv6-Required><Server-URI>sip:mcptt@x</Server-URI>"
+        "</MCPTT-Service-Details></anyExt>";
+    const auto whole = parse_initial_configuration(initial(timers + rest));
+    check(whole.domain == "x" && whole.timers.at("T103") == 0 && whole.timers.at("T132") == 255 &&
+              whole.addresses.at("GMS-URI") == "sip:gms@x" && whole.addresses.at("http-proxy").empty() &&
+              whole.servers.at("mcptt") == "sip:mcptt@x" && whole.ipv6_required.at("mcptt") &&
+              !whole.servers.contains("mcdata") && !whole.default_profile,
+          "settings of the UE initial configuration");
+    const auto off = parse_initial_configuration(
+        "<mcptt-UE-initial-configuration xmlns=\"urn:3gpp:mcptt:mcpttUEinitConfig:1.0\" domain=\"x\">"
+        "<Default-user-profile User-ID=\"sip:a@x\" user-profile-index=\"2\"/></mcptt-UE-initial-configuration>");
+    check(off.default_user == "sip:a@x" && off.default_profile == 2u && off.timers.empty(), "no on-network part");
+    rejects([&] { (void)parse_initial_configuration(initial(rest)); });
+    rejects([&] { (void)parse_initial_configuration("<mcptt-UE-configuration/>"); });
   }
   // TS 24.379 clauses 6.6.2.3 and 6.6.3.3, TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: the signalling protection
   // of a service configuration document; an absent element (or parent) means enabled, only "false" disables.
@@ -1111,6 +1290,18 @@ int main() {
                                                    "</max-no-participants></adhoc-group-call></anyExt>"))
                .supported,
           "ad hoc group calls not allowed");
+    // TS 24.484 clause 8.4.2.1 item 13 d): the MCPTT document carries it at the same place, in its own namespace,
+    // after <max-simultaneous-authorizations> (TS 24.379 clause 17.2.2.2.1, first paragraph).
+    check(!parse_service_adhoc(document("mcptt", "<anyExt><max-simultaneous-authorizations>1"
+                                                 "</max-simultaneous-authorizations></anyExt>"))
+               .supported,
+          "MCPTT: ad hoc group calls not supported when absent");
+    const auto mcptt_adhoc = parse_service_adhoc(
+        document("mcptt", "<anyExt><max-simultaneous-authorizations>1</max-simultaneous-authorizations>"
+                          "<adhoc-group-call><allow-adhoc-group-call-support>true</allow-adhoc-group-call-support>"
+                          "<max-no-participants>3</max-no-participants><max-duration-of-call>PT30S"
+                          "</max-duration-of-call></adhoc-group-call></anyExt>"));
+    check(mcptt_adhoc.supported && mcptt_adhoc.max_participants == 3, "MCPTT: ad hoc group calls supported");
     rejects([&] {
       (void)parse_service_adhoc(document("mcvideo", "<anyExt><adhoc-group-call><allow-adhoc-group-call-support>yes"
                                                     "</allow-adhoc-group-call-support></adhoc-group-call></anyExt>"));
@@ -1177,12 +1368,17 @@ int main() {
   // TS 24.282 clause 11.1 5), 10): the SDS elements of an MCData group document.
   {
     const auto none = parse_mcdata_group_sds(group_doc + group_end);
-    check(!none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only, "no SDS elements");
+    check(none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only,
+          "SDS allowed when <mcdata-allow-short-data-service> is absent (TS 24.481 clause 7.2.8)");
+    check(!none.allow_sds_session, "no SDS session when it is absent (TS 24.282 clause 11.1 10))");
+    const auto no_sds = parse_mcdata_group_sds(
+        group_doc + "<gi:mcdata-allow-short-data-service>false</gi:mcdata-allow-short-data-service>" + group_end);
+    check(!no_sds.allow_sds && !no_sds.allow_sds_session, "SDS and SDS session not allowed when it is false");
     const auto set = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-short-data-service>true</gi:mcdata-allow-short-data-service>"
                     "<gi:mcdata-on-network-max-data-size-for-SDS>20</gi:mcdata-on-network-max-data-size-for-SDS>" +
         group_end);
-    check(set.allow_sds && set.max_sds_bytes == 20u, "MCData group SDS elements");
+    check(set.allow_sds && set.allow_sds_session && set.max_sds_bytes == 20u, "MCData group SDS elements");
     check(none.allow_fd && !none.max_fd_bytes, "FD allowed when <mcdata-allow-file-distribution> is absent");
     const auto fd = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-file-distribution>false</gi:mcdata-allow-file-distribution>"
@@ -1309,7 +1505,33 @@ int main() {
   status_request.service = {{"req-type", "emergency-remote-floor-request-trigger"}};
   check(parse_mcptt_info(mcptt_info_xml(status_request)).service == status_request.service,
         "emergency remote floor request trigger lost");
-  // TS 24.379 annex F.1.2, F.1.3 2) c): <req-type> as contentType, in <mcpttString> (and the bare text above).
+  // TS 24.379 annex F.1.2, F.1.3 2) a), c): <req-type> and <resp-type> are written as contentType, type "Normal" with
+  // the value in <mcpttString> (TS 24.281 annex F.1.2: <mcvideoString>).
+  check(mcptt_info_xml(status_request)
+                .find("<req-type type=\"Normal\"><mcpttString>emergency-remote-floor-request-trigger</mcpttString>"
+                      "</req-type>") != std::string::npos,
+        "<req-type> not written as contentType");
+  {
+    McpttInfo response;
+    response.service = {{"resp-type", "ad-hoc-emergency-alert-participant-criteria-modification"}};
+    check(mcptt_info_xml(response).find("<resp-type type=\"Normal\"><mcpttString>ad-hoc-emergency-alert-participant-"
+                                        "criteria-modification</mcpttString></resp-type>") != std::string::npos,
+          "<resp-type> not written as contentType");
+    check(service_info_xml(status_request, mcvideo_service)
+                  .find("<req-type type=\"Normal\"><mcvideoString>emergency-remote-floor-request-trigger"
+                        "</mcvideoString></req-type>") != std::string::npos,
+          "MCVideo <req-type> not written in <mcvideoString>");
+  }
+  // Both forms are read: the contentType (with or without "type") and the bare text older peers send.
+  {
+    const std::string bare = "<?xml version=\"1.0\"?><mcpttinfo xmlns=\"urn:3gpp:ns:mcpttInfo:1.0\"><mcptt-Params>"
+                             "<anyExt><req-type>fa-user-status-determination</req-type><resp-type>ad-hoc-emergency-"
+                             "alert-participant-criteria-modification</resp-type></anyExt></mcptt-Params></mcpttinfo>";
+    const auto bare_copy = parse_mcptt_info(bare);
+    check(bare_copy.service.at("req-type") == "fa-user-status-determination" &&
+              bare_copy.service.at("resp-type") == "ad-hoc-emergency-alert-participant-criteria-modification",
+          "bare-text <req-type>/<resp-type> not read");
+  }
   const std::string wrapped_trigger =
       "<?xml version=\"1.0\"?><mcpttinfo xmlns=\"urn:3gpp:ns:mcpttInfo:1.0\"><mcptt-Params><anyExt>"
       "<req-type type=\"Normal\"><mcpttString>emergency-remote-floor-request-trigger</mcpttString></req-type>"
@@ -1332,9 +1554,60 @@ int main() {
     xml.insert(end, "<forwarding-other-list><entry><uri-entry>sip:b@example.com</uri-entry></entry>"
                     "</forwarding-other-list>");
     const auto parsed = parse_mcptt_info(xml);
-    check(parsed.forwarding_other_list == std::vector<std::string>{"sip:b@example.com"} &&
+    check(parsed.forwarding_other_list == std::vector<ForwardingEntry>{{"sip:b@example.com", "", {}}} &&
+              !parsed.forwarding_immediate_list &&
               parsed.service.at("forwarded-by-functional-alias") == "sip:fa@example.com",
           "forwarding-other-list / forwarded-by-functional-alias");
+  }
+  // TS 24.379 clause 11.1.1.2.1.1 14C) c), e) ii) C), D) and annex F.1.3 w): the forwarding lists of a forwarded call
+  // are written back as read: each <entry> with its <uri-entry>, <display-name> and <anyExt> elements, an empty
+  // <forwarding-immediate-list> kept as present.
+  {
+    McpttInfo forwarded;
+    forwarded.session_type = "private";
+    forwarded.service = {{"call-forwarding-ind", "true"}, {"forwarding-sequence-number", "1"}};
+    forwarded.forwarding_immediate_list = std::vector<ForwardingEntry>{};
+    forwarded.forwarding_other_list = std::vector<ForwardingEntry>{
+        {"sip:d@example.com",
+         "D",
+         {{"forwarding-sequence-number", "1"},
+          {"forwarded-by-mcptt-id", "sip:d@example.com"},
+          {"forwarding-target-orig-id", "sip:alice@example.com"},
+          {"forwarding-target-is-functional-alias", "false"},
+          {"forwarding-target-id", "sip:alice@example.com"},
+          {"forwarding-reason", "no-answer"}}}};
+    const auto xml = mcptt_info_xml(forwarded);
+    check(xml.find("<forwarding-immediate-list></forwarding-immediate-list><forwarding-other-list><entry>"
+                   "<uri-entry>sip:d@example.com</uri-entry><display-name>D</display-name><anyExt>"
+                   "<forwarding-sequence-number>1</forwarding-sequence-number>") != std::string::npos,
+          ("forwarding lists written: " + xml).c_str());
+    const auto parsed = parse_mcptt_info(xml);
+    check(parsed.forwarding_immediate_list == forwarded.forwarding_immediate_list &&
+              parsed.forwarding_other_list == forwarded.forwarding_other_list,
+          "forwarding lists round trip");
+    // Entries of other namespaces are skipped; bad values of the entry's <anyExt> are refused.
+    auto foreign = xml;
+    foreign.insert(foreign.find("</anyExt></entry>"), "<x:other xmlns:x=\"urn:example\">1</x:other>");
+    check(parse_mcptt_info(foreign).forwarding_other_list == forwarded.forwarding_other_list,
+          "foreign element of a forwarding entry not skipped");
+    for (const auto &[from, to] : std::vector<std::pair<std::string, std::string>>{
+             {"<forwarding-reason>no-answer<", "<forwarding-reason>later<"},
+             {"<forwarding-sequence-number>1</forwarding-sequence-number><forwarded-by",
+              "<forwarding-sequence-number>-1</forwarding-sequence-number><forwarded-by"},
+             {"<forwarding-target-is-functional-alias>false<", "<forwarding-target-is-functional-alias>no<"},
+             {"<uri-entry>sip:d@example.com<", "<uri-entry>not a uri<"}}) {
+      auto bad = xml;
+      const auto at = bad.find(from);
+      check(at != std::string::npos, ("forwarding entry fixture: " + from).c_str());
+      bad.replace(at, from.size(), to);
+      bool refused = false;
+      try {
+        (void)parse_mcptt_info(bad);
+      } catch (const std::exception &) {
+        refused = true;
+      }
+      check(refused, ("bad forwarding entry accepted: " + to).c_str());
+    }
   }
   // TS 24.379 clause 6.3.3.1.26 5) c): the ad hoc group call redirection, <partner-mcptt-id> and <primary-mcptt-id>.
   McpttInfo migrated_call;
@@ -1358,6 +1631,30 @@ int main() {
   const auto secured = parse_mcptt_info(mcptt_info_xml(secured_adhoc));
   check(secured.end_to_end_security == true && secured.preconfigured_group_id == secured_adhoc.preconfigured_group_id,
         "end-to-end-security or preconfigured-group-id lost");
+  // TS 24.379 clauses 10.1.1.2.1.1 14) f), 10.1.2.2.2.1 3) c) ii) E), 17.2.2.2.1 12) c) ii): <user-requested-priority>;
+  // clause 17.4.2.1.1 4) f): <used-priority>; annex F.1.2: global elements of type xs:nonNegativeInteger in <anyExt>.
+  McpttInfo prioritised;
+  prioritised.session_type = "adhoc";
+  prioritised.user_requested_priority = 12;
+  const auto prioritised_xml = mcptt_info_xml(prioritised);
+  check(prioritised_xml.find("<anyExt><user-requested-priority>12</user-requested-priority></anyExt>") !=
+            std::string::npos,
+        "<user-requested-priority> not written in <anyExt>");
+  const auto prioritised_back = parse_mcptt_info(prioritised_xml);
+  check(prioritised_back.user_requested_priority == 12u && !prioritised_back.used_priority,
+        "<user-requested-priority> lost");
+  McpttInfo used;
+  used.used_priority = 0;
+  check(parse_mcptt_info(mcptt_info_xml(used)).used_priority == 0u, "<used-priority> 0 lost");
+  check(!parse_mcptt_info(mcptt_info_xml(McpttInfo{})).user_requested_priority, "no priority read as one");
+  const auto with_priority = [](const std::string &value) {
+    return "<?xml version=\"1.0\"?><mcpttinfo xmlns=\"urn:3gpp:ns:mcpttInfo:1.0\"><mcptt-Params><anyExt>"
+           "<user-requested-priority>" + value + "</user-requested-priority></anyExt></mcptt-Params></mcpttinfo>";
+  };
+  check(parse_mcptt_info(with_priority(" +007 ")).user_requested_priority == 7u,
+        "xs:nonNegativeInteger with sign, leading zeros and whitespace refused");
+  for (const auto *bad : {"-1", "", "1.5", "x", "12345678901"})
+    rejects([&] { (void)parse_mcptt_info(with_priority(bad)); });
   // TS 24.379 clause 10.1.1.2.1.1 14) g): <remotely-initiated-call-request-ind> (contentType, <mcpttBoolean>).
   McpttInfo remote_call;
   remote_call.remotely_initiated_call_request = true;
@@ -1460,6 +1757,19 @@ int main() {
   check(fa_copy.user_id == fa.user_id && fa_copy.client_id == fa.client_id && fa_copy.publish_id == "p1" &&
             fa_copy.aliases == fa.aliases && fa_copy.take_over,
         "functional alias request lost");
+  // RFC 3863 sections 4.1.1 and 4.4: <p-id-fa>, an extension element of <presence>, follows the <tuple>; a request
+  // from an older peer with <p-id-fa> before the <tuple> is still read.
+  check(fa_xml.find("</tuple><fa:p-id-fa>p1</fa:p-id-fa></presence>") != std::string::npos,
+        "<p-id-fa> does not follow the <tuple>");
+  {
+    auto old_order = fa_xml;
+    const std::string element = "<fa:p-id-fa>p1</fa:p-id-fa>";
+    old_order.erase(old_order.find(element), element.size());
+    old_order.insert(old_order.find("<tuple"), element);
+    const auto old_copy = parse_functional_alias(old_order);
+    check(old_copy.publish_id == "p1" && old_copy.aliases == fa.aliases && old_copy.take_over,
+          "a request with <p-id-fa> before the <tuple> not read");
+  }
   {
     // The namespaces are read from the parsed document: a namespace URI in a comment or an attribute value is not a
     // namespace of the document.
@@ -1511,6 +1821,18 @@ int main() {
             per_user_copy.entries.size() == 2 && per_user_copy.entries[1].alias == "sip:medic@mcx.test" &&
             per_user_copy.entries[1].status == "take-over-possible",
         "per-user functional alias status lost");
+  {
+    // RFC 3863 sections 4.1.1 and 4.4: <p-id-fa> after the <tuple> in a NOTIFY too; the old order is still read.
+    const auto per_user_xml = functional_alias_status_xml(per_user);
+    check(per_user_xml.find("</tuple><fa:p-id-fa>p1</fa:p-id-fa></presence>") != std::string::npos,
+          "status: <p-id-fa> does not follow the <tuple>");
+    auto old_order = per_user_xml;
+    const std::string element = "<fa:p-id-fa>p1</fa:p-id-fa>";
+    old_order.erase(old_order.find(element), element.size());
+    old_order.insert(old_order.find("<tuple"), element);
+    const auto old_copy = parse_functional_alias_status(old_order);
+    check(old_copy.publish_id == "p1" && old_copy.entries.size() == 2, "status with <p-id-fa> before <tuple> not read");
+  }
   FunctionalAliasStatus per_alias{"sip:dispatcher@mcx.test",
                                   "sip:dispatcher@mcx.test",
                                   {},
@@ -1825,6 +2147,31 @@ int main() {
       check(data_rules.manual_deaffiliation_locked == std::set<std::string>{"sip:ga@x"},
             "MCData manual de-affiliation lock");
       rejects([&] { (void)parse_mcdata_profile_rules(mcptt_rules); }); // an MCPTT profile
+      // TS 24.484 clause 9.3.2.1 item 9 b vi with TS 24.281 clauses 8.2.1.7.2 and 8.2.1.2: the MCVideo profile's
+      // affiliation rules in the <anyExt> of an <MCVideoGroupInfo> (a functional alias criterion and an area).
+      const std::string mcvideo_rules =
+          "<mcvideo-user-profile xmlns=\"urn:3gpp:ns:mcvideo:user-profile:1.0\" XUI-URI=\"sip:a@x\" "
+          "user-profile-index=\"1\"><OnNetwork index=\"0\"><MCVideoGroupInfo><MCVideo-Group-ID><uri-entry>sip:ga@x"
+          "</uri-entry></MCVideo-Group-ID><anyExt><RulesForAffiliation><ListOfActiveFunctionalAliasCriteria>"
+          "<entry index=\"1\"><uri-entry>sip:fa1@x</uri-entry></entry></ListOfActiveFunctionalAliasCriteria>"
+          "</RulesForAffiliation><RulesForDeaffiliation><ListOfLocationCriteria><ExitSpecificArea>" +
+          polygon +
+          "</ExitSpecificArea></ListOfLocationCriteria></RulesForDeaffiliation>"
+          "<manual-deaffiliation-not-allowed-if-affiliation-rules-are-met>true"
+          "</manual-deaffiliation-not-allowed-if-affiliation-rules-are-met></anyExt></MCVideoGroupInfo>"
+          "<MCVideoGroupInfo><MCVideo-Group-ID><uri-entry>sip:gb@x</uri-entry></MCVideo-Group-ID></MCVideoGroupInfo>"
+          "</OnNetwork></mcvideo-user-profile>";
+      const auto video_rules = parse_mcvideo_profile_rules(mcvideo_rules);
+      check(video_rules.affiliation_rules.size() == 2 && video_rules.affiliation_rules.front().group == "sip:ga@x" &&
+                video_rules.affiliation_rules.front().affiliate &&
+                video_rules.affiliation_rules.front().aliases == std::vector<std::string>{"sip:fa1@x"} &&
+                video_rules.affiliation_rules.front().location.empty() &&
+                !video_rules.affiliation_rules.back().affiliate &&
+                video_rules.affiliation_rules.back().location.exit.size() == 1,
+            "MCVideo profile affiliation rules");
+      check(video_rules.manual_deaffiliation_locked == std::set<std::string>{"sip:ga@x"},
+            "MCVideo manual de-affiliation lock");
+      rejects([&] { (void)parse_mcvideo_profile_rules(mcdata_rules); }); // an MCData profile
       // TS 24.481 clause 7.2.4.2 with TS 24.379 clause 9.2.1.7.3: a group document's geographic areas.
       const auto group_doc = [](const std::string &list_service_extra) {
         return "<group xmlns=\"urn:oma:xml:poc:list-service\" xmlns:gi=\"urn:3gpp:ns:mcpttGroupInfo:1.0\">"
@@ -1873,6 +2220,39 @@ int main() {
     const auto alert = parse_mcdata_profile(alerting);
     check(alert.group_alert_entry_info == "DedicatedGroup" && alert.group_alert_uri == "sip:g@x",
           "the <GroupEmergencyAlert> entry (TS 24.282 clause 6.2.8.1.6)");
+    // TS 24.484 clause 10.3.2.1 item 11 b xx H): <MCData-group-call> in the actions' <anyExt> (TS 24.282 clause
+    // 6.2.8.1.8 1)a), 1)b)); absent, empty.
+    check(data.emergency_group_entry_info.empty() && data.imminent_group_entry_info.empty(), "no MCData-group-call");
+    auto initiating = data_profile;
+    initiating.replace(initiating.find("</anyExt><allow-private-call"), 0,
+                       "<MCData-group-call><EmergencyCall><MCDataGroupInitiation><entry entry-info=\"DedicatedGroup\">"
+                       "<uri-entry>sip:g@x</uri-entry></entry></MCDataGroupInitiation></EmergencyCall><ImminentPerilCall>"
+                       "<MCDataGroupInitiation><entry entry-info=\"UseCurrentlySelectedGroup\"><uri-entry/></entry>"
+                       "</MCDataGroupInitiation></ImminentPerilCall></MCData-group-call>");
+    const auto initiation = parse_mcdata_profile(initiating);
+    check(initiation.emergency_group_entry_info == "DedicatedGroup" && initiation.emergency_group_uri == "sip:g@x" &&
+              initiation.imminent_group_entry_info == "UseCurrentlySelectedGroup" &&
+              initiation.imminent_group_uri.empty(),
+          "the <MCDataGroupInitiation> entries of <MCData-group-call> (TS 24.282 clause 6.2.8.1.8)");
+    // TS 24.484 clause 10.3.2.1 item 9 i (TS 24.282 clause 10.2.2.1 p2): <MCDataContentServerURI> of <OnNetwork>'s
+    // <anyExt>; absent, empty.
+    check(data.content_server_uri.empty(), "no MCDataContentServerURI");
+    {
+      auto one = data_profile;
+      one.replace(one.find("</Common>") + 9, 0,
+                  "<OnNetwork index=\"0\"><One-To-One-EmergencyAlert><entry entry-info=\"UsePreConfigured\">"
+                  "<uri-entry>sip:b@x</uri-entry></entry></One-To-One-EmergencyAlert></OnNetwork>");
+      const auto parsed = parse_mcdata_profile(one);
+      check(parsed.one_to_one_alert_entry_info == "UsePreConfigured" && parsed.one_to_one_alert_uri == "sip:b@x" &&
+                data.one_to_one_alert_entry_info.empty(),
+            "the <One-To-One-EmergencyAlert> entry (TS 24.282 clause 6.2.8.3.1.3 2))");
+    }
+    auto content = data_profile;
+    content.replace(content.find("</Common>") + 9, 0,
+                    "<OnNetwork index=\"0\"><anyExt><MCDataContentServerURI>https://msf.x:8443</MCDataContentServerURI>"
+                    "</anyExt></OnNetwork>");
+    check(parse_mcdata_profile(content).content_server_uri == "https://msf.x:8443",
+          "the <MCDataContentServerURI> of the MCData user profile (TS 24.282 clause 10.2.2.1 p2)");
     auto stranger = data_profile;
     stranger.replace(stranger.find("XUI-URI=\"sip:d@x\""), 17, "XUI-URI=\"sip:o@x\"");
     rejects([&] { (void)parse_mcdata_profile(stranger); });

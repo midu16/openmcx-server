@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """MCVideo XML confidentiality and integrity protection (protection of sensitive application
@@ -139,7 +139,7 @@ def main():
                     'ALL',
                     '--cap-add',
                     'NET_RAW',
-                    'openmcx-dev:0.5',
+                    'openmcx-dev:0.6',
                     'tcpdump',
                     '-Z',
                     'root',

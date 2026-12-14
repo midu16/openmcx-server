@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ls:group xmlns:ls="urn:oma:xml:poc:list-service" xmlns:cp="urn:ietf:params:xml:ns:common-policy"
+  xmlns:oxe="urn:oma:xml:xdm:extensions" xmlns:gi="urn:3gpp:ns:mcpttGroupInfo:1.0">
+  <ls:list-service uri="sip:other@mcx.test">
+    <ls:display-name xml:lang="en">Other</ls:display-name>
+    <ls:list>
+      <ls:entry uri="sip:alice@mcx.test"><gi:user-priority> 3 </gi:user-priority><gi:on-network-required/>
+        <gi:mcvideo-mcvideo-id uri="sip:alice.mcvideo@mcx.test"/><gi:mcdata-mcdata-id uri="sip:alice.mcdata@mcx.test"/>
+        <gi:user-reception-priority>4</gi:user-reception-priority></ls:entry>
+      <ls:entry uri="sip:bob@mcx.test"><gi:on-network-recvonly/><gi:multi-talker-allowed/></ls:entry>
+    </ls:list>
+    <cp:ruleset>
+      <cp:rule id="a"><cp:conditions><ls:is-list-member/></cp:conditions><cp:actions><ls:join-handling>true</ls:join-handling>
+        <gi:allow-MCPTT-emergency-alert>1</gi:allow-MCPTT-emergency-alert><gi:mcvideo-allow-imminent-peril-call>true</gi:mcvideo-allow-imminent-peril-call>
+        <gi:mcdata-allow-transmit-data-in-this-group>true</gi:mcdata-allow-transmit-data-in-this-group></cp:actions></cp:rule>
+      <cp:rule id="b"><cp:conditions><cp:identity><cp:one id="sip:alice@mcx.test"/><cp:one id="sip:bob@mcx.test"/></cp:identity></cp:conditions>
+        <cp:actions><gi:allow-imminent-peril-call>true</gi:allow-imminent-peril-call><gi:allow-MCPTT-emergency-call>false</gi:allow-MCPTT-emergency-call></cp:actions></cp:rule>
+      <cp:rule id="c"><cp:actions><gi:allow-MCPTT-emergency-call>true</gi:allow-MCPTT-emergency-call></cp:actions></cp:rule>
+    </cp:ruleset>
+    <oxe:supported-services><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcptt"><oxe:group-media><gi:mcptt-speech/></oxe:group-media></oxe:service>
+      <oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcvideo"/><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.fd"/></oxe:supported-services>
+    <gi:on-network-invite-members>false</gi:on-network-invite-members>
+    <gi:on-network-maximum-duration>P1DT2H3M4.5S</gi:on-network-maximum-duration>
+    <gi:mcvideo-on-network-maximum-duration>PT1H</gi:mcvideo-on-network-maximum-duration>
+    <gi:on-network-hang-timer>PT0.25S</gi:on-network-hang-timer>
+    <gi:on-network-in-progress-emergency-state-cancellation-timeout>PT10M</gi:on-network-in-progress-emergency-state-cancellation-timeout>
+    <gi:on-network-in-progress-imminent-peril-state-cancellation-timeout>PT0S</gi:on-network-in-progress-imminent-peril-state-cancellation-timeout>
+    <gi:on-network-max-participant-count>20</gi:on-network-max-participant-count>
+    <gi:on-network-minimum-number-to-start>1</gi:on-network-minimum-number-to-start>
+    <gi:on-network-timeout-for-acknowledgement-of-required-members>PT5S</gi:on-network-timeout-for-acknowledgement-of-required-members>
+    <gi:on-network-action-upon-expiration-of-timeout-for-acknowledgement-of-required-members>abandon</gi:on-network-action-upon-expiration-of-timeout-for-acknowledgement-of-required-members>
+    <gi:multi-talker-control>true</gi:multi-talker-control>
+    <gi:protect-media>false</gi:protect-media><gi:mcdata-protect-media>true</gi:mcdata-protect-media>
+    <gi:protect-floor-control-signalling>false</gi:protect-floor-control-signalling>
+    <gi:mcdata-allow-enhanced-status>false</gi:mcdata-allow-enhanced-status>
+    <gi:mcdata-enhanced-status-operational-values><status><id>7</id><shortText><langType>en</langType><langText>on scene</langText></shortText></status></gi:mcdata-enhanced-status-operational-values>
+    <gi:mcdata-on-network-max-data-size-auto-recv>500</gi:mcdata-on-network-max-data-size-auto-recv>
+    <gi:forbidden-deaffiliation-FAs><gi:entry><gi:uri-entry> sip:fa@mcx.test </gi:uri-entry></gi:entry></gi:forbidden-deaffiliation-FAs>
+  </ls:list-service>
+</ls:group>

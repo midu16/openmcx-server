@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Private calls: on-demand private and first-to-answer calls at the combined participating and controlling
@@ -11,15 +11,30 @@
 // RFC 5373.
 
 #include "server.hpp"
+#include "user_kms.hpp"
 
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// TS 24.484: the user profile of an MCPTT (or MCVideo) ID from the configuration management server.
+// TS 24.484: the active user profile of an MCPTT (or MCVideo) ID from the configuration management server.
 Json McServer::user_profile(const std::string &id) {
-  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id));
+  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id) +
+                                     active_profile_query(served_by_id(users_, id, false), std::time(nullptr)));
   if (profile.value(svc_.id_claim, "") != id) throw std::runtime_error("user profile unavailable");
   return service_user_profile(std::move(profile), id);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.3.2.1 item 8g (clause 9.3.2.1 for MCVideo): the <MissionCriticalOrganization> of the user's
+// profile as the CMS gives it; empty when it cannot be read.
+std::string McServer::user_organization(const std::string &id) const {
+  try {
+    return common_document(http_, cfg_.at("common"), "cms",
+                           std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id))
+        .value("organization", std::string{});
+  } catch (const std::exception &) {
+    return {};
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -46,18 +61,41 @@ std::optional<std::string> McServer::protected_private_refusal(const User &user,
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 5.2.8.2.3 and annex D.4: the KRR for an I_MESSAGE whose receiver KMS (IDRkmsr) is not the KMS
-// keying the callee, or nothing. The initiator's KMS is left open (ANY).
+// TS 33.180 clause 5.2.8.2.3 Case D: the KMS acceptable for a user of this domain, "based on the user's (IDRr)
+// current state": the KMS that provisions the user's key material (the <kms> of its MCS UE initial configuration,
+// TS 24.484 clause 7.2.2.1 3) f), and the <PrivateCallKMSURI> other users' profiles name for it, clause 8.3.2.7).
+// The specifications leave how an MC server knows it to the domain: here the site configuration document that
+// security.user_kms_file names (the users[] of site.json: the entry whose MC service ID is the user's, its
+// kms_uri), read at each request so that it may change at any time; this server's Home KMS when the document, the
+// user or its kms_uri is absent.
+std::string McServer::user_kms_uri(const std::string &id) const {
+  const auto home = [&] { return keys_->kms_uri_of(id); };
+  const auto &security = cfg_.at("security");
+  const auto file = security.value("user_kms_file", std::string{});
+  if (file.empty()) return home();
+  try {
+    std::ifstream input(file);
+    if (!input) throw std::runtime_error("unreadable");
+    if (auto kms = site_user_kms(Json::parse(input), svc_.id_claim, id)) return *kms;
+  } catch (const std::exception &error) {
+    event("user_kms_unavailable", {{"file", file}, {"reason", error.what()}});
+  }
+  return home();
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 5.2.8.2.3 Case D and annex D.4: the KRR for an I_MESSAGE whose receiver KMS (IDRkmsr) is not the
+// KMS keying the callee (user_kms_uri), or nothing. The initiator's KMS is left open (ANY).
 std::optional<std::string> McServer::kms_redirect(const std::string &mikey, const std::string &callee) const {
   std::pair<std::string, std::string> receiver;
   std::string expected;
   try {
     receiver = KeyClient::receiver(mikey);
-    expected = keys_->kms_uri_of(callee);
+    expected = user_kms_uri(callee);
   } catch (const std::exception &) {
     return std::nullopt;
   }
-  if (receiver.second == expected) return std::nullopt;
+  if (!kms_redirect_needed(receiver.second, expected)) return std::nullopt;
   keying::KmsRedirect redirect{own_service_uri(),
                                KeyClient::initiator(mikey),
                                KeyClient::initiator_kms(mikey),
@@ -84,6 +122,11 @@ std::optional<std::string> McServer::protected_callee_refusal(const User &callee
 // the initiator leaves, and no floor protection or required members.
 Json McServer::private_call_policy() const {
   auto policy = cfg_.at(svc_.name).value("private_call", Json::object());
+  // TS 24.484 clause 8.4.2.7 items 3 and 4 (MCVideo clause 9.4.2.7 item 18 f)): the hang time and the maximum duration
+  // of the service configuration document, in place of the server's own.
+  const auto settings = call_settings();
+  if (settings.contains("private_hang_ms")) policy["inactivity_timeout_ms"] = settings["private_hang_ms"];
+  if (settings.contains("private_max_ms")) policy["maximum_duration_ms"] = settings["private_max_ms"];
   policy["minimum_participants"] = 2;
   policy["end_when_initiator_leaves"] = true;
   policy["protect_floor"] = false;
@@ -154,6 +197,25 @@ std::optional<SipResponse> McServer::private_invite_admission(const SipMessage &
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clauses 11.1.1.3.1.1 step 13 (11.1.1.3.1.2 step 12) and 11.1.1.3.2 step 10 (TS 24.281 clauses
+// 10.2.2.3.1.1 step 11A, 10.2.2.3.1.2 step 10A and 10.2.2.3.2 step 6B for MCVideo): the functional alias call policy of
+// a call made with the calling functional alias (<functional-alias-URI>) to the called one
+// (functional_alias_call_refusal), both checked here, where the originating and terminating participating functions
+// are one. An alias the CMS does not know restricts nothing.
+std::optional<Warning> McServer::functional_alias_call_refused(const McpttInfo &info, const std::string &called_alias) {
+  if (info.functional_alias.empty() || called_alias.empty()) return std::nullopt;
+  const auto definition = [this](const std::string &alias) {
+    try {
+      return internal("cms", "/internal/functional-alias?id=" + url_encode(alias));
+    } catch (const std::exception &) {
+      return Json();
+    }
+  };
+  return functional_alias_call_refusal(definition(info.functional_alias), info.functional_alias,
+                                       definition(called_alias), called_alias);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 11.1.1.3.1.1 steps 11A and 12, with clause 11.1.1.4.2 steps 12a to 12d for a call to a
 // functional alias: authorise a first-to-answer call and determine its invitees. Returns the rejection, or
 // nothing.
@@ -178,6 +240,8 @@ std::optional<SipResponse> McServer::first_to_answer_invitees(const User &user, 
     if (!private_policy_flag(caller_policy, "allow")) return reject(403, warn(Warning::private_call_not_authorised));
     if (!private_policy_flag(caller_policy, "first_to_answer"))
       return reject(403, warn(Warning::first_to_answer_not_authorised));
+    // Clauses 11.1.1.3.1.1 step 13 and 11.1.1.3.2 step 10: the functional alias call policy, 403 with 171 or 172.
+    if (const auto refused = functional_alias_call_refused(info, requested.front())) return reject(403, warn(*refused));
     invitees = functional_alias_users(requested.front());
     std::erase(invitees, user.id);
     list_exempt = true;
@@ -218,6 +282,12 @@ std::optional<SipResponse> McServer::private_call_target(const SipMessage &messa
   if (info.call_to_functional_alias == true && caller_policy.is_object()) caller_policy["any_target"] = true;
   const auto decision = authorize_private_call(caller_policy, request, svc_);
   if (!decision) return reject(decision.status, decision.warning);
+  // TS 24.379 clauses 11.1.1.3.1.1 step 13 and 11.1.1.3.2 step 10 (TS 24.281 clauses 10.2.2.3.1.1 step 11A and
+  // 10.2.2.3.2 step 6B): the functional alias call policy of a call to a functional alias (or, after its resolution,
+  // to the user it was resolved to, <called-functional-alias-URI>), 403 with warning 171 or 172.
+  if (const auto refused = functional_alias_call_refused(
+          info, info.call_to_functional_alias == true ? request.target : info.called_functional_alias))
+    return reject(403, warn(*refused));
   if (info.call_to_functional_alias == true) {
     // TS 24.379 clause 11.1.1.4.2 step 8a: resolve the alias and redirect with 300 Multiple Choices.
     auto users = functional_alias_users(request.target);
@@ -280,10 +350,19 @@ std::optional<SipResponse> McServer::private_call_replaced(const std::string &re
                                                            std::shared_ptr<Session> &replaced) {
   if (first_to_answer || !info.service.contains("call-transfer-ind")) return private_call_rejected(response, user, 403);
   const auto call_id = replaces.substr(0, replaces.find(';'));
-  if (const auto leg = legs_.find(call_id); leg != legs_.end() && leg->second->user == request.target &&
-                                            leg->second->session->private_call &&
-                                            leg->second->session->transfer_announced)
-    replaced = leg->second->session;
+  const auto announced = [&](const auto &leg) {
+    return leg != legs_.end() && leg->second->user == request.target && leg->second->session->private_call &&
+           leg->second->session->transfer_announced;
+  };
+  if (const auto leg = legs_.find(call_id); announced(leg)) replaced = leg->second->session;
+  // TS 24.379 clauses 6.2.3.1.1 step 7a and 11.1.1.2.1.3 step 5A over a pre-established session (clause 6.3.2.2.5.3):
+  // the target's dialog is its session's, and the call over the session (its leg) is the one replaced.
+  for (const auto &[dialog, session] : pre_sessions_) {
+    if (replaced) break;
+    const auto ids = sip_.dialog_identifiers(session->dialog);
+    if (session->user == request.target && !session->call_leg.empty() && ids && ids->call_id == call_id)
+      if (const auto leg = legs_.find(session->call_leg); announced(leg)) replaced = leg->second->session;
+  }
   if (!replaced) return private_call_rejected(response, user, 481);
   return std::nullopt;
 }
@@ -317,9 +396,10 @@ std::optional<SipResponse> McServer::private_call_emergency(const SipMessage &me
   }
   priority.emergency = true;
   priority.emergency_users.insert(user.id);
+  priority.emergency_deadline = private_emergency_deadline();
   if (info.alert == true) {
     const auto location = message_location(message);
-    if (!location) return reject(403, "emergency alert requires CurrentCoordinate location");
+    if (!location) return reject(403, "emergency alert requires an Emergency location report");
     const bool alert_allowed =
         first_to_answer
             ? std::all_of(invitees.begin(), invitees.end(),
@@ -360,6 +440,13 @@ std::optional<SipResponse> McServer::private_call_media_refusal(const SipMessage
   if (!message.remote_media) return reject(488);
   if (const auto refusal = protected_private_refusal(user, *message.remote_media, first_to_answer))
     return reject(488, *refusal);
+  // TS 24.484 clause 8.3.2.7 tables 22 and 23: the originating participating function lets a user protect the media and
+  // the floor control of private calls unless the profile denies it; a protected call here protects both.
+  if (message.remote_media->protected_media && user.peer.empty()) {
+    const auto policy = user_profile(user.id).value("private_call", Json::object());
+    if (private_policy_flag(policy, "deny_media_protection") || private_policy_flag(policy, "deny_floor_protection"))
+      return reject(403, warn(Warning::function_not_allowed, "user authorisation: protected private call not authorized"));
+  }
 
   // TS 33.180 clause 5.2.8.2.3 and annex D.4: a PCK keyed to a KMS that does not key the callee
   // is answered 488 with a KMS Redirect Response naming the one that does.
@@ -394,32 +481,40 @@ std::optional<SipResponse> McServer::private_invitee_check(const SipMessage &mes
     return private_call_rejected(response, user, status, warning);
   };
   const auto *callee = by_id(target);
-
-  // Forwarding applies to a private call not already forwarded (one forwarding per call).
-  const bool may_forward = !first_to_answer && !info.service.contains("call-forwarding-ind");
-  const auto forwarding = [&](const Json &policy, const char *key) {
-    return may_forward && policy.is_object() ? policy.value(key, std::string{}) : std::string{};
-  };
-  if (!callee || callee->expires <= std::time(nullptr)) {
-    // TS 24.379 clause 11.1.1.3.2 step 6: an unregistered user with forwarding on no answer
-    // is forwarded at once.
-    Json callee_policy;
-    try {
-      callee_policy = callee_private_policy(target);
-    } catch (const std::exception &) {
-      // No policy for the callee: no forwarding.
-    }
-    if (const auto no_answer = forwarding(callee_policy, "forward_no_answer"); !no_answer.empty()) {
-      forward_private_call(user.id, target, no_answer, "no-answer");
-      return reject(480, warn(Warning::call_forwarded));
-    }
-    callees.last_rejection = {480, ""};
-    return std::nullopt;
-  }
+  const bool registered = callee && callee->expires > std::time(nullptr);
   Json callee_policy;
+  bool policy_read = true;
   try {
     callee_policy = callee_private_policy(target);
   } catch (const std::exception &) {
+    policy_read = false; // no profile: no forwarding; a registered callee gets 404 below
+  }
+  // TS 24.379 clause 11.1.1.3.2 steps 4 and 6 and clause 6.3.2.5: the called user's call forwarding settings (TS
+  // 24.484 clause 8.3.2.7). A first-to-answer call is not forwarded: the steps name the private call. MCPTT only (TS
+  // 24.281 has no private call forwarding).
+  const auto forwarding =
+      first_to_answer || svc_.service != Service::mcptt ? std::nullopt : call_forwarding_of(callee_policy);
+  // The forwarding of steps 4 c) to e) and 6 c) to e): 480 with warning 175 to the caller, and the SIP MESSAGE of
+  // clause 6.3.2.6 that asks it to call the forwarding target; the forwarding lists of the request may refuse it with
+  // 403 and warning 174 instead (steps 4 a) and 6 a)).
+  const auto forward = [&](const char *reason) {
+    if (forwardings_exceeded(forwarding->condition, info, service_config_.value("max_immediate_forwardings", 1u))) {
+      event("private_call_forwardings_exceeded",
+            {{"user_id", user.id}, {"by", target}, {"condition", forwarding->condition}});
+      return reject(403, warn(Warning::forwardings_exceeded));
+    }
+    forward_private_call(user.id, target, *forwarding, reason, info.called_functional_alias);
+    return reject(480, warn(Warning::call_forwarded));
+  };
+  // TS 24.379 clause 11.1.1.3.2 step 4: immediate forwarding, before the binding of the called user is looked up.
+  if (forwarding && forwarding->condition == "immediate") return forward("immediate");
+  if (!registered) {
+    // TS 24.379 clause 11.1.1.3.2 step 6: an unregistered user with forwarding on no answer is forwarded at once.
+    if (forwarding && forwarding->condition == "no-answer") return forward("no-answer");
+    callees.last_rejection = {480, ""};
+    return std::nullopt;
+  }
+  if (!policy_read) {
     callees.last_rejection = {404, ""};
     return std::nullopt;
   }
@@ -427,17 +522,9 @@ std::optional<SipResponse> McServer::private_invitee_check(const SipMessage &mes
     callees.last_rejection = callee_decision;
     return std::nullopt;
   }
-  // TS 24.379 clause 11.1.1.3.2 step 4: immediate forwarding configured for the called user.
-  if (const auto immediate = forwarding(callee_policy, "forward_immediate"); !immediate.empty()) {
-    forward_private_call(user.id, target, immediate, "immediate");
-    return reject(480, warn(Warning::call_forwarded));
-  }
   // TS 24.379 clause 11.1.1.3.2 step 11 (clause 6.3.2.5): TNP1 for forwarding on no answer, from the called
   // user's profile.
-  if (const auto no_answer = forwarding(callee_policy, "forward_no_answer"); !no_answer.empty()) {
-    callees.no_answer_target = no_answer;
-    callees.no_answer_timeout = callee_policy.value("forward_no_answer_timeout_ms", 20000u);
-  }
+  if (forwarding && forwarding->condition == "no-answer") callees.no_answer_forwarding = forwarding;
   if (message.remote_media->protected_media)
     if (const auto refusal = protected_callee_refusal(*callee)) {
       callees.last_rejection = {488, *refusal};
@@ -477,12 +564,11 @@ McServer::make_private_session(const SipMessage &message, const User &user, cons
     session->called_alias = parse_resource_list_targets(resources.body).front();
   session->priority = priority;
   session->private_request = request;
-  session->transfer_announced =
-      info.service.contains("transfer-announced-ind") && info.service.at("transfer-announced-ind") == "true";
+  session->transfer_announced = transfer_announced(info);
   if (replaced) session->replaces_header = replaces;
-  if (!callees.no_answer_target.empty()) {
-    session->no_answer_target = callees.no_answer_target;
-    session->no_answer_deadline = monotonic_ms() + callees.no_answer_timeout;
+  if (callees.no_answer_forwarding) {
+    session->no_answer_forwarding = callees.no_answer_forwarding;
+    session->no_answer_deadline = monotonic_ms() + callees.no_answer_forwarding->no_answer_timeout_ms;
   }
   session->group = "private:" + random_id();
   session->uri = session_service_ + ";mcptt-session=" + random_id();
@@ -495,13 +581,24 @@ McServer::make_private_session(const SipMessage &message, const User &user, cons
   // The requested commencement mode (TS 24.379 clause 11.1.1.3.1.1 step 18, private_call_commencement_headers): a
   // Priv-Answer-Mode "Manual" of a forwarded or transferred call stays a manual commencement.
   session->answer_headers = private_call_commencement_headers(request, first_to_answer);
-  // TS 24.379 clause 6.3.3.1.2 step 11: the transfer and forwarding indications go on to the called user.
-  session->passed_service = private_call_passed_service(info.service);
+  // TS 24.379 clause 6.3.3.1.2 step 11: the transfer and forwarding indications, and the forwarding lists (clause
+  // 11.1.1.2.1.1 14C) e) ii) C), D)), go on to the called user.
+  session->passed_info = private_call_passed_info(info);
   session->arbitrator = make_media_control(session->members, floor_options());
 
   // TS 24.379 clause 11.1.2.4.2 and TS 24.281 clause 10.2.3: an offer without a media plane control
   // channel asks for a private call without floor (or transmission) control.
   session->no_media_control = message.remote_media->control == MediaControl::none;
+  for (const auto &id : session->members) {
+    try {
+      const auto *served = by_id(id);
+      if (served && served->peer.empty() &&
+          private_policy_flag(user_profile(id).value("private_call", Json::object()), "override_transmission"))
+        session->transmission_override.insert(id);
+    } catch (const std::exception &) {
+      // No user profile: no right.
+    }
+  }
   return session;
 }
 
@@ -706,21 +803,29 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
   info.functional_alias = session->initiator_alias;
   if (session->called_alias.size()) info.called_functional_alias = session->called_alias;
   populate_priority(info, session->priority);
-  info.service.insert(session->passed_service.begin(), session->passed_service.end());
+  add_private_call_passed_info(info, session->passed_info);
   if (session->transfer_announced) info.service["transfer-announced-ind"] = "true";
   auto headers = with_cached_answer_mode(session->answer_headers, *callee);
   for (const auto &header : priority_headers(cfg_.at(svc_.name), session->priority)) headers.push_back(header);
   headers.push_back({"Contact", focus_contact(*session)});
   if (!session->replaces_header.empty()) headers.push_back({"Replaces", session->replaces_header});
-  // TS 24.379 clause 11.1.1.3.2 (6.3.2.2.5.3, 6.3.2.2.6.3): over the callee's pre-established session.
-  if (pre_session_invite_member(session, leg, *callee, info)) {
+  // TS 24.379 clause 11.1.1.3.2 (6.3.2.2.5.3, 6.3.2.2.6.3): over the callee's pre-established session; a call with
+  // Replaces (RFC 3891) is an INVITE, as the dialog it names is the callee's.
+  if (session->replaces_header.empty() && pre_session_invite_member(session, leg, *callee, info)) {
+    // TS 24.379 clause 11.1.8.2.3 step 2 b) with clause 6.2.3.1.1 step 7a: a call announcing a transfer that reaches
+    // the target over its session (by Connect, or by a re-INVITE in the session's dialog) is in the session's
+    // dialog, which this function, answering for the client (clause 6.3.2.2.5.3), names for the requester:
+    // "callid;from-tag;to-tag", the from-tag this function's, the to-tag the client's.
+    if (const auto pre = pre_sessions_.find(leg->pre_session); session->transfer_announced && pre != pre_sessions_.end())
+      if (const auto ids = sip_.dialog_identifiers(pre->second->dialog))
+        session->replaces_value = replaces_header_value(replaces_for(*ids));
     event("private_call_invite", {{"user_id", target}, {"session_uri", session->uri}, {"pre_established", true}});
     return;
   }
   if (!leg->replaces.empty()) headers.push_back({"Replaces", leg->replaces});
   leg->local.key_mgmt = session->private_key_mgmt;
   leg->dialog = sip_.invite(
-      callee->sip, offer_media(*leg), priority_parts(info, &session->priority),
+      user_request_uri(*callee), offer_media(*leg), priority_parts(info, &session->priority),
       [this, weak = std::weak_ptr<Session>(session)](const SipResponse &response) {
         const auto session = weak.lock();
         if (!session) return;
@@ -753,6 +858,7 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
         if (response.status_code < 300) return;
         session->failure_status = response.status_code;
         session->failure_warning = std::string(get_header(response.headers, "Warning"));
+        session->failure_parts = relayed_failure_parts(!session->ambient.empty(), response.parts);
       },
       user_route(*callee, headers));
   leg->local.key_mgmt.clear(); // offered once; never in a re-INVITE or refresh
@@ -767,8 +873,9 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
 bool McServer::private_resource_priority_allowed(const SipMessage &message, const PriorityState &state,
                                                  bool emergency_requested) const {
   const auto requested = std::string(get_header(message.headers, "Resource-Priority"));
-  if (requested.empty()) return true;
   const auto values = service_resource_priority();
+  // Without provisioned values a client's header cannot be judged (it may have the values of an earlier document).
+  if (requested.empty() || values.empty()) return true;
   if (requested == values.value("emergency", std::string{})) return emergency_requested || state.emergency;
   return requested == values.value("normal", std::string{});
 }
@@ -838,11 +945,12 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
     if (!authorize_emergency_private(policy, peer))
       return reject(
           403, warn(Warning::function_not_allowed, "user authorisation: emergency private call not authorized"), true);
+    if (!next.emergency) next.emergency_deadline = private_emergency_deadline();
     next.emergency = true;
     next.emergency_users.insert(user.id);
     if (info.alert == true) {
       const auto location = message_location(message);
-      if (!location) return reject(403, "emergency alert requires CurrentCoordinate location");
+      if (!location) return reject(403, "emergency alert requires an Emergency location report");
       if (authorize_private_alert(policy, peer)) {
         next.alerts.insert(user.id);
         next.alert_locations[user.id] = *location;
@@ -860,6 +968,7 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
           true);
     next.emergency = false;
     next.emergency_users.clear();
+    next.emergency_deadline = 0;
     if (info.alert == false) {
       const auto origin = info.originated_by.empty() ? user.id : info.originated_by;
       if (private_policy_flag(policy, "alert_cancel")) {
@@ -872,6 +981,45 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
     }
   }
   return std::nullopt;
+}
+
+//------------------------------------------------------------------------------
+// The end of the in-progress emergency state of a private call that starts now: <private-cancel-timeout> of the
+// service configuration document (TS 24.484 clause 8.4.2.7 item 1 of <on-network>); 0, no end, without it.
+std::uint64_t McServer::private_emergency_deadline() const {
+  const auto limit = call_settings().value("private_emergency_ms", 0u);
+  return limit ? monotonic_ms() + limit : 0;
+}
+
+//------------------------------------------------------------------------------
+// The in-progress emergency state of a private call reached its time limit (private_emergency_deadline): the call goes
+// on as a normal one, and each party is told in a re-INVITE as of a cancellation by the other (TS 24.379 clause
+// 11.1.1.4.6).
+void McServer::expire_private_emergency(Session &session) {
+  auto &state = session.priority;
+  state.emergency = false;
+  state.emergency_users.clear();
+  state.emergency_deadline = 0;
+  session.normal_since = monotonic_ms();
+  event("private_emergency_timer_expired", {{"session_uri", session.uri}});
+  std::vector<SipHeader> headers;
+  try {
+    headers = priority_headers(cfg_.at(svc_.name), state);
+  } catch (const std::exception &error) {
+    event("priority_notification_retry", {{"reason", error.what()}});
+  }
+  for (const auto &leg : session_legs(session)) {
+    if (!leg->active) continue;
+    McpttInfo change;
+    change.session_type = "private";
+    change.request_uri = leg->user;
+    change.calling_user = leg->user == session.initiator ? session.private_request.target : session.initiator;
+    change.emergency = false;
+    const auto keep = leg->priority_notification_pending ? 1u : 0u;
+    while (leg->priority_notifications.size() > keep) leg->priority_notifications.pop_back();
+    leg->priority_notifications.push_back({std::move(change), headers});
+    send_priority_notification(leg);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -899,6 +1047,131 @@ void McServer::notify_private_priority_change(const Session &session, const std:
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.2.3 step 3 (the requester already has a call with the target): the re-INVITE of that call
+// with <transfer-announced-ind> "true" and the media as established (3) a)) is a re-INVITE of the private call from
+// the served user (clause 11.1.1.3.1.3, on demand or over the session), which goes on to the other party (step 5,
+// clause 6.3.2.1.9, with the calling user's MCPTT ID, step 6, and its activated functional alias, 6a) in the dialog of
+// its leg, or of its pre-established session with the session's media (priority_reinvite_dialog). That party's client
+// names its dialog in the 200 (OK) (clause 11.1.1.2.1.3 step 5A), whose <replaces-header-value> goes back to the
+// requester (clause 11.1.1.3.1.3, 200 (OK) step 1, clause 6.3.2.1.5.2) for its transfer request (3) c)); the call is
+// then one whose dialog the transferred user's call may replace (private_call_replaced). A refusal goes back as it
+// is. The requester's media stay as established (a direction change is its hold or resume, RFC 5359 section 2.1).
+SipResponse McServer::private_transfer_reinvite(const SipMessage &message, const User &user, const McpttInfo &info,
+                                                const std::shared_ptr<Leg> &leg) {
+  SipResponse response;
+  const auto session = leg->session;
+  const auto refuse = [&](int status, const std::string &warning = {}) {
+    response.status_code = status;
+    if (!warning.empty()) response.headers = {{"Warning", warning_value(warning)}};
+    event("private_transfer_reinvite_refused", {{"user_id", user.id}, {"status", status}, {"warning", warning}});
+    return response;
+  };
+  if (!session->private_call || leg->user != user.id || !leg->active || !session->established ||
+      session->first_to_answer || !session->ambient.empty() || !session->video_mode.empty())
+    return refuse(488, warn(Warning::function_not_allowed, "private call re-INVITE"));
+  if (!info.calling_user.empty() && info.calling_user != user.id) return refuse(403, warn(Warning::invalid_mime_combination));
+  // Clause 11.1.1.3.1.3 step 4 with clause 11.1.8.2.3 3) a) ii): the media as currently established.
+  const auto &offer = message.remote_media;
+  const auto &old = leg->remote;
+  if (!offer || !old || old->address != offer->address || old->audio_port != offer->audio_port ||
+      old->control != offer->control || old->floor_port != offer->floor_port || old->floor_ssrc != offer->floor_ssrc ||
+      old->payload_type != offer->payload_type ||
+      (offer->direction != "sendonly" && offer->direction != "sendrecv"))
+    return refuse(488);
+  std::shared_ptr<Leg> other;
+  for (const auto &candidate : session_legs(*session))
+    if (candidate != leg && candidate->active) other = candidate;
+  if (!other) return refuse(480);
+
+  McpttInfo change;
+  change.session_type = "private";
+  change.request_uri = other->user;
+  change.calling_user = user.id;
+  if (!info.functional_alias.empty() && functional_alias_active(info.functional_alias, user.id))
+    change.functional_alias = info.functional_alias;
+  change.service["transfer-announced-ind"] = "true";
+  auto other_offer = offer_media(*other);
+  std::string pre_session_dialog;
+  if (const auto pre = pre_sessions_.find(other->pre_session); !other->pre_session.empty() && pre != pre_sessions_.end()) {
+    pre_session_dialog = pre->second->dialog;
+    other_offer = pre->second->local;
+    other_offer.floor_priority = other->local.floor_priority;
+  }
+  const auto direction = offer->direction;
+  try {
+    sip_.reinvite(
+        priority_reinvite_dialog(other->dialog, pre_session_dialog), other_offer, service_parts(change),
+        [this, weak = std::weak_ptr<Leg>(leg), id = message.transaction_id, direction](const SipResponse &answer) {
+          if (answer.status_code < 200) return;
+          schedule([this, weak, id, direction, answer] {
+            const auto leg = weak.lock();
+            SipResponse reply;
+            if (!leg || !current_session(leg->session)) {
+              reply.status_code = 481; // the call ended meanwhile (RFC 3261 section 12.2.2)
+              sip_.respond(id, reply);
+              return;
+            }
+            const auto &session = leg->session;
+            if (answer.status_code >= 300) {
+              reply.status_code = answer.status_code;
+              reply.reason = answer.reason;
+              for (const auto &header : answer.headers)
+                if (header.name == "Warning") reply.headers.push_back(header);
+              event("private_transfer_reinvite_refused", {{"user_id", leg->user}, {"status", answer.status_code}});
+              sip_.respond(id, reply);
+              return;
+            }
+            std::string named;
+            for (const auto &part : answer.parts)
+              if (part.content_type == svc_.info_mime) {
+                try {
+                  const auto info = parse_service_info_(part.body);
+                  if (const auto value = info.service.find("replaces-header-value"); value != info.service.end())
+                    named = value->second;
+                } catch (const std::exception &) {
+                  // A malformed info body carries no Replaces value.
+                }
+              }
+            if (!named.empty()) {
+              session->transfer_announced = true;
+              session->replaces_value = named;
+            }
+            leg->held = direction == "sendonly";
+            if (leg->remote) leg->remote->direction = direction;
+            leg->local.direction = leg->held ? "recvonly" : "sendrecv";
+            reply.status_code = 200;
+            reply.local_media = answer_media(*leg);
+            McpttInfo current;
+            current.session_type = "private";
+            current.request_uri = leg->user;
+            if (!named.empty()) current.service["replaces-header-value"] = named;
+            reply.parts = service_parts(current);
+            // Clause 11.1.1.3.1.3 200 (OK) step 4: the Warning header fields of the 200 (OK).
+            for (const auto &header : answer.headers)
+              if (header.name == "Warning") reply.headers.push_back(header);
+            // Over the requester's pre-established session: the session's media (pre_session_call_reinvite).
+            if (const auto pre = pre_sessions_.find(leg->pre_session);
+                !leg->pre_session.empty() && pre != pre_sessions_.end()) {
+              reply.local_media = pre_session_call_answer(pre->second->local, reply.local_media);
+              reply.contact_uri = pre->second->uri;
+              reply.headers.push_back({"P-Asserted-Identity", "<" + pre_established_uri() + ">"});
+            }
+            event("private_transfer_reinvite_answered",
+                  {{"user_id", leg->user}, {"session_uri", session->uri}, {"replaces", named}});
+            sip_.respond(id, reply);
+          });
+        },
+        {{"Supported", "tdialog"}});
+  } catch (const std::exception &error) {
+    event("private_transfer_reinvite_failed", {{"user_id", user.id}, {"reason", error.what()}});
+    return refuse(491); // RFC 3261 section 14.2: a re-INVITE of the other party's dialog is pending
+  }
+  event("private_transfer_reinvite", {{"user_id", user.id}, {"target", other->user}, {"session_uri", session->uri}});
+  response.deferred = true;
+  return response;
+}
+
+//------------------------------------------------------------------------------
 // In-dialog upgrade to, or cancellation of, an emergency private call
 // (TS 24.379 clauses 11.1.1.4.3 to 11.1.1.4.6). Either party may request it with its
 // own ruleset; the other party is informed by a re-INVITE.
@@ -910,6 +1183,9 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   const auto reject = [&](int status, const std::string &warning, bool with_state = false) {
     return private_priority_rejected(response, user, info, state, status, warning, with_state);
   };
+  // TS 24.379 clause 11.1.8.2.3 step 3: the requester's call with the target announces a transfer.
+  if (transfer_announced(info) && !info.emergency && !info.imminent_peril)
+    return private_transfer_reinvite(message, user, info, leg);
   if (auto answer = private_hold_resume(message, user, info, leg, *session)) return *answer;
   if (!session->private_call || leg->user != user.id || !leg->active || !session->established || !info.emergency ||
       info.imminent_peril || (session->first_to_answer && session->private_request.target.empty()))
@@ -928,9 +1204,10 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   PriorityState next = state;
   if (auto refused = private_priority_request(message, user, info, *session, response, next, correction))
     return *refused;
+  const auto requested_priority = std::string(get_header(message.headers, "Resource-Priority"));
   if (!private_resource_priority_allowed(message, state, *info.emergency) ||
-      (!*info.emergency && std::string(get_header(message.headers, "Resource-Priority")) ==
-                               service_resource_priority().value("emergency", std::string{})))
+      (!*info.emergency && !requested_priority.empty() &&
+       requested_priority == service_resource_priority().value("emergency", std::string{})))
     return reject(403, warn(Warning::function_not_allowed, "Resource-Priority not authorized by call state"));
   std::vector<SipHeader> headers;
   try {

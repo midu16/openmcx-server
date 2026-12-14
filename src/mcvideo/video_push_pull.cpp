@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // One-to-server video push and one-from-server video pull, with this server as the far end (member functions
@@ -8,6 +8,8 @@
 // Specifications: TS 24.281 V19.6.0 (Rel-19), TS 24.581 V19.2.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19).
 
 #include "mcvideo_server.hpp"
+
+#include "mcx/private_call.hpp"
 
 namespace mcx {
 
@@ -96,6 +98,10 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   if (!authorised)
     return reject(403, warn(Warning::function_not_allowed,
                             push ? "video push to server not authorised" : "video pull from server not authorised"));
+  const auto *csk = floor_keys(user);
+  const auto protect_floor =
+      server_video_floor_protection(cfg_.value("security", Json()), keys_ != nullptr, csk && csk->floor_ready());
+  if (!protect_floor) return reject(488, warn(Warning::function_not_allowed, "transmission control key unavailable"));
   auto session = std::make_shared<Session>();
   session->private_call = true;
   session->group = "private:" + random_id();
@@ -104,8 +110,12 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   session->created = session->last_media = session->normal_since = monotonic_ms();
   session->members = {user.id};
 
-  // No call policy of its own: the defaults of the private call timers apply.
+  // No call policy of its own: the defaults of the private call timers apply. The transmission control is protected
+  // under the user's CSK as the server's keying configuration says (TS 24.581 clause 13.3.2 2., TS 33.180 clause 9.4;
+  // server_video_floor_protection), and the call refused when the CSK is missing (488, as a group call:
+  // group_call_admitted).
   session->policy = Json::object();
+  session->policy["protect_floor"] = *protect_floor;
   session->server_video = push ? "record" : "stream";
   session->arbitrator = make_media_control(session->members, floor_options());
   session->no_media_control = message.remote_media->control == MediaControl::none;
@@ -117,6 +127,7 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   leg->dialog = message.dialog_id;
   leg->origin = true;
   leg->incoming_offer = true;
+  reset_latch(*leg, *message.remote_media);
   leg->remote = *message.remote_media;
   leg->local.payload_type = message.remote_media->payload_type;
   leg->local.octet_aligned = message.remote_media->octet_aligned;
@@ -128,6 +139,8 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   // The pushing client asks to transmit in its offer (TS 24.581 clause 6.2.1), granted once
   // the call is up; for a pull only the server sends video.
   leg->local.implicit_request = push && message.remote_media->implicit_request;
+  // The pulling participant receives once told of the server's transmission (initial_service_state).
+  if (!push && !session->no_media_control) leg->receiving = false;
   leg->local.direction = push ? "recvonly" : "sendonly";
   response.status_code = 200;
   response.local_media = leg->local;
@@ -166,12 +179,16 @@ void McvideoServer::stream_tick(const std::shared_ptr<Session> &session, std::ui
   for (auto &candidate : session_legs(*session))
     if (candidate->active && eligible(*candidate)) leg = candidate.get();
   if (!leg || !leg->video || !leg->remote || !leg->remote->video) return;
+  // TS 24.581 clauses 6.3.7.3.3 and 6.3.7.3.4: with transmission control, media goes to a participant permitted to
+  // receive (automatic reception, or its Receive Media Request accepted); it would discard any sent earlier
+  // (clause 6.2.5.1), the first picture with it.
+  if (!session->no_media_control && !leg->receiving) return;
   if (!session->playback_start) session->playback_start = now;
   while (session->playback_next < session->playback.size() &&
          session->playback[session->playback_next].first <= now - session->playback_start) {
     auto packet = session->playback[session->playback_next++].second;
     packet.payload_type = leg->remote->video->payload_type;
-    leg->video->send(encode_rtp(packet), leg->remote->address, leg->remote->video->port);
+    send_to_peer(*leg, LatchStream::video, encode_rtp(packet));
     session->last_media = now;
     status_["video_streamed"] = status_.value("video_streamed", 0u) + 1;
   }

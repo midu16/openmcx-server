@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData message store: stored objects, their flags and payloads (TS 24.282 clauses 21.2.1, 21.2.3, 21.2.4,
@@ -76,6 +76,10 @@ func (svc *service) nmsCreateObject(writer http.ResponseWriter, request *http.Re
 				nmsError(writer, http.StatusBadRequest, "SVC0001", err.Error())
 				return
 			}
+			// OMA NMS clause 5.3.2.1 (PayloadPartInfo contentDisposition): the file name the part came with.
+			if name := part.FileName(); name != "" {
+				stored.Disposition = mime.FormatMediaType("attachment", map[string]string{"filename": name})
+			}
 			attachments = append(attachments, stored)
 		}
 	} else if !readJSON(writer, request, "object", &object) {
@@ -115,7 +119,7 @@ func (svc *service) nmsCreateObject(writer http.ResponseWriter, request *http.Re
 	created.Parts = append(created.Parts, attachments...)
 	box.ModSeq++
 	box.Creation++
-	created.ModSeq, created.Created = box.ModSeq, box.Creation
+	created.ModSeq, created.Created, created.Stored = box.ModSeq, box.Creation, svc.storedNow()
 	box.Objects[id] = created
 	svc.changedObject(request, box, created)
 	if !svc.commitLocked(writer, box) {

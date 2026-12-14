@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -21,13 +21,15 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 	no := false
 	user := User{MCPTTID: "sip:a@mcx.test", MCID: "sip:a.mc@mcx.test", SIPURI: "sip:a@mcx.test", ClientID: "urn:uuid:1",
 		Groups: []string{"sip:ops@mcx.test", "sip:fire@mcx.test"}, MaxAffiliations: 3,
-		FunctionalAliasTakeover: true, LocationWhenTalking: true, TriggerRemoteFloorRequest: true, MCDataID: "sip:a.data@mcx.test",
+		FunctionalAliasTakeover: true, FunctionalAliasQuery: true, LocationWhenTalking: true, TriggerRemoteFloorRequest: true, MCDataID: "sip:a.data@mcx.test",
 		RemoteGroupSelection: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
 		PrivateCall: &PrivateCallPolicy{Allow: true, AutomaticCommencement: true, Targets: []string{"sip:b@mcx.test"},
 			IncomingFrom: []string{"sip:c@mcx.test"}, Emergency: true, EmergencyRecipients: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
-			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, ForwardImmediate: "sip:d@mcx.test", Callable: &no},
-		AdhocCall: &AdhocCallPolicy{Allow: true, Participation: true, Modify: true},
-		GroupCall: &GroupCallPolicy{Emergency: true, EmergencyGroup: "sip:ops@mcx.test", Imminent: true, ImminentCancel: true,
+			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, OverrideTransmission: true, DenyMediaProtection: true, AllowForwarding: true, ForwardingOn: true, ForwardingCondition: "no-answer",
+			ForwardingTarget: "sip:d@mcx.test", NoAnswerTimeout: 3500, Callable: &no},
+		AdhocCall:            &AdhocCallPolicy{Allow: true, Participation: true, Modify: true, AlertParticipants: true},
+		RecommendAffiliation: true, AliasManagement: true,
+		GroupCall: &GroupCallPolicy{MaxCalls: 3, Emergency: true, EmergencyGroup: "sip:ops@mcx.test", Imminent: true, ImminentCancel: true,
 			Alert: true, AlertCancel: true},
 		MCData: &MCDataPolicy{TransmitData: true, Targets: []string{"sip:b.data@mcx.test"}, EmergencyAlert: true, EmergencyGroupCancel: true}}
 	rendered, _ := xml.Marshal(userProfileXML(user))
@@ -40,9 +42,24 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 	if string(again) != string(rendered) {
 		test.Fatalf("read back differs\n got %s\nwant %s", again, rendered)
 	}
+	// TS 24.484 clause 8.3.2.7: <MaxSimultaneousCallsN6>, the rights to override transmission, to recommend an affiliation
+	// and to create aliases, and a denied protection, which only "false" denies.
+	if back := applyProfile(User{}, doc); back.GroupCall.MaxCalls != 3 || !back.PrivateCall.OverrideTransmission ||
+		!back.RecommendAffiliation || !back.AliasManagement || !back.PrivateCall.DenyMediaProtection || back.PrivateCall.DenyFloorProtection {
+		test.Fatalf("limits and rights not read back: %+v %+v", back.PrivateCall, back.GroupCall)
+	}
+	if empty := applyProfile(User{}, profileXML{}); empty.PrivateCall.DenyMediaProtection {
+		test.Fatal("protection is allowed by default")
+	}
 	// <allow-location-info-when-talking> (TS 24.484 clause 8.3.2.7) is rendered and read back.
 	if !strings.Contains(string(rendered), "allow-location-info-when-talking") || !applyProfile(User{}, doc).LocationWhenTalking {
 		test.Fatalf("allow-location-info-when-talking lost: %s", rendered)
+	}
+	// <allow-query-functional-alias-other-user> (TS 24.484 clause 8.3.2.7, TS 24.379 clause 9A.2.2.2.10 step 1) is
+	// rendered and read back.
+	if !strings.Contains(string(rendered), "allow-query-functional-alias-other-user") ||
+		!applyProfile(User{}, doc).FunctionalAliasQuery {
+		test.Fatalf("allow-query-functional-alias-other-user lost: %s", rendered)
 	}
 	// <allow-trigger-remote-floor-request> (TS 24.484 clause 8.3.2.7) is rendered and read back.
 	if !strings.Contains(string(rendered), "allow-trigger-remote-floor-request") ||
@@ -66,9 +83,23 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 		test.Fatalf("PrivateEmergencyAlert LocallyDetermined not read back: %+v", back.PrivateCall)
 	}
 	// The configured parts the document cannot express stay.
-	if back := applyProfile(user, doc); back.PrivateCall.ForwardImmediate != "sip:d@mcx.test" ||
-		len(back.MCData.Targets) != 1 {
+	if back := applyProfile(user, doc); len(back.MCData.Targets) != 1 {
 		test.Fatalf("configured parts lost: %+v %+v", back.PrivateCall, back.MCData)
+	}
+	// TS 24.484 clauses 8.3.2.1 item 10 g) and 8.3.2.7: the call forwarding settings are rendered in the <anyExt> of
+	// <OnNetwork> (<allow-call-forwarding> in the ruleset) and read back from the document alone.
+	for _, want := range []string{"<call-forwarding-no-answer-timeout>PT3.5S</call-forwarding-no-answer-timeout>",
+		"<call-forwarding-condition>no-answer</call-forwarding-condition>",
+		"<call-forwarding-target>sip:d@mcx.test</call-forwarding-target>", "<call-forwarding-on>true</call-forwarding-on>",
+		`<allow-call-forwarding xmlns="urn:3gpp:mcptt:user-profile:1.0">true</allow-call-forwarding>`} {
+		if !strings.Contains(string(rendered), want) {
+			test.Fatalf("%s missing: %s", want, rendered)
+		}
+	}
+	if back := applyProfile(User{}, doc).PrivateCall; !back.AllowForwarding || !back.ForwardingOn ||
+		back.ForwardingCondition != "no-answer" || back.ForwardingTarget != "sip:d@mcx.test" || back.NoAnswerTimeout != 3500 ||
+		back.ForwardToFunctionalAlias {
+		test.Fatalf("call forwarding settings not read back: %+v", back)
 	}
 }
 
@@ -119,9 +150,9 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 		test.Fatalf("profile at its 3GPP document name: %d", rr.Code)
 	}
 	// Only the AUID and document name of TS 24.484 clauses 8.3.2.2 and 8.3.1A.
-	for _, other := range []string{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1),
-		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1)} {
-		if got := send(handler, http.MethodGet, other, ""); got.Code != http.StatusNotFound {
+	for other, want := range map[string]int{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1): http.StatusNotFound,
+		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1): http.StatusConflict} {
+		if got := send(handler, http.MethodGet, other, ""); got.Code != want {
 			test.Fatalf("%s: %d", other, got.Code)
 		}
 	}
@@ -132,7 +163,7 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 	if updated == rr.Body.String() {
 		test.Fatalf("the rights to withdraw are not in the profile: %s", updated)
 	}
-	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusNotFound {
+	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusConflict {
 		test.Fatalf("another document name: %d", rr.Code)
 	}
 	if rr = send(handler, http.MethodPut, bobPath, strings.Replace(updated, `user-profile-index="1"`, `user-profile-index="2"`, 1)); rr.Code != http.StatusConflict ||

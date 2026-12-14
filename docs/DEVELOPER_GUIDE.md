@@ -1,6 +1,6 @@
-# OpenMCX server developer guide
+# OpenMCS server developer guide
 
-How the OpenMCX server is built, how a request flows through it, and how to add or fix a 3GPP procedure. It is
+How the OpenMCS server is built, how a request flows through it, and how to add or fix a 3GPP procedure. It is
 written for a developer who knows C++, Go or Python and joins the project. What the system supports is in the
 [feature list](FEATURES.md); how to build the images is in [building](BUILD.md); how to run and drive a lab is in
 [using the lab](USAGE.md). The 3GPP functional entities and reference points are described in
@@ -27,7 +27,7 @@ Contents:
 
 ### 1.1 Programs and containers
 
-OpenMCX is one MC system with three MC service servers, the common services, a SIP core and a user database. Each
+OpenMCS is one MC system with three MC service servers, the common services, a SIP core and a user database. Each
 program runs in a container of its own ([images and containers](IMAGES.md)).
 
 | Program | Language | Source | What it is |
@@ -45,7 +45,7 @@ program runs in a container of its own ([images and containers](IMAGES.md)).
 The MCPTT and MCVideo servers are the same C++ core (`McServer`, `src/server/server.hpp`) with a different service
 profile and media plane control; the MCData server is a separate class (`DataServer`, `src/mcdata/data_server.hpp`)
 that shares only the service parts in `src/server/parts`. The clients (`mcx-client`, the Android app, the
-dispatcher) live in the [openmcx-client](https://github.com/openMCX/openmcx-client) repository and build against this
+dispatcher) live in the [openmcs-client](https://github.com/openMCS/openmcs-client) repository and build against this
 repository's libraries.
 
 An MCPTT or MCVideo server runs as `both` (combined participating and controlling functions, the default),
@@ -56,7 +56,7 @@ two participating servers (`mcptt-server`, `mcptt-part-1`, `mcptt-part-2`).
 
 ```mermaid
 flowchart LR
-  subgraph UE["MC client (openmcx-client)"]
+  subgraph UE["MC client (openmcs-client)"]
     C[mcx-client / Android / dispatcher]
   end
   subgraph Core["SIP core"]
@@ -100,14 +100,25 @@ flowchart LR
   (`sip:mcptt@<domain>`, `sip:mcvideo@<domain>`, `sip:mcdata@<domain>`) to its server. Between the participating and
   controlling functions of a split system the servers send SIP directly to each other with an explicit `Route`
   (`src/server/parts/peers.hpp`, `McServer::route_to`). A server accepts requests only from the SIP core's address
-  (`trusted_core`) and from its configured peers (`McServer::incoming`).
+  (`trusted_core`) and from its configured peers (`McServer::incoming`). The link follows TS 24.379 (TS 24.281 for
+  MCVideo): the participating server publishes each served user's affiliation to the server owning the group, one
+  PUBLISH per user and group (clause 9.2.2.2.6, `PeerRegistration`, `src/server/parts/peer_registration.cpp`), and
+  every request it passes on asserts its own PSI with the user in `<mcptt-calling-user-id>` (clause 6.3.2.1.3,
+  `McServer::relayed_to`, `with_calling_user`). The controlling server takes the user from that element
+  (`McServer::peer_requester`) and learns which peer serves it (`peer_served`: a peer's user is keyed by its MC service
+  ID), or knows it beforehand from `mcptt.participating_servers` (`configured_peer_users`). MCPTT requests towards such
+  a user go to the peer's PSI with the user in `<mcptt-request-uri>` (TS 24.379 clauses 10.1.1.4.1.1 step 2, 6.3.3.1.7
+  step 2, 6.3.3.1.11 step 4; `McServer::user_request_uri`), and the participating server takes the user from there
+  (`psi_target`, `psi_request_user` in `parts/peers.cpp`: a controlling peer's INVITE with a focus Contact or MESSAGE
+  at its PSI), or from a Request-URI naming the user, as MCVideo still sends (`served_target`).
 - **Media.** Speech (AMR-WB in RTP), video (H.264 in RTP) and the RTCP APP floor or transmission control messages go
   directly between client and server over UDP; the server relays them between the legs of a call. MCData uses MSRP
   (`src/media/msrp.cpp`) and, for IP connectivity, a GRE-in-UDP tunnel (`src/media/ipconn.cpp`).
 - **HTTP.** Clients authenticate at the IdMS (OIDC authorisation code with PKCE) and reach the other common services
-  through `mcx-http-proxy`. The servers read group documents, user profiles and the service configuration from the
-  common services' internal interface (`/internal/...`, HTTP Basic with the server's client ID and secret,
-  `src/server/parts/common_services.cpp`) and check access tokens themselves against the IdMS's keys, the JWKS its
+  through `mcx-http-proxy`. The servers read the group documents (TS 24.481 clause 6.3.3.2.3) and the service
+  configuration documents (TS 24.484 clause 6.3.3.2.3) over XCAP, and the users' rights and the group keys from the
+  common services' internal interface (`/internal/...`), all with HTTP Basic and the server's client ID and secret
+  (`src/server/parts/common_services.cpp`). They check access tokens themselves against the IdMS's keys, the JWKS its
   discovery document names (TS 33.180 annex B.11.2, `AccessTokens` in the same file), so any IdMS that follows annex
   B can issue them.
 - **Diameter.** The MCPTT server pulls the user profile from `mcx-user-db` at service authorisation (MCPTT-2,
@@ -116,7 +127,8 @@ flowchart LR
 - **No push from the common services.** The GMS and CMS do not notify the servers. The servers poll the internal
   interface and compare entity tags (`McServer::docsub_tick`, `src/server/group_documents.cpp`,
   `src/server/configuration.cpp`); the MCPTT server is the SIP front (subscription proxy function) of the GMS and CMS
-  for the clients' `xcap-diff` subscriptions.
+  for the clients' `xcap-diff` subscriptions, and for the MCS servers' subscriptions to group documents (TS 24.481
+  clause 6.3.13.2.2) and to their service configuration documents (TS 24.484 clause 6.3.13.3.2.4).
 
 ## 2. Source tree
 
@@ -124,11 +136,11 @@ flowchart LR
 |---|---|---|
 | `include/mcx/` | Public headers of the libraries the servers and the client share | `sip.hpp` (SIP engine API), `floor.hpp` and `media_control.hpp` (floor control codec and arbitration), `transmission.hpp` (MCVideo transmission control codec), `mbms.hpp` (MBMS and 5G MBS subchannel control and notification messages, TS 24.380 clauses 8.4 to 8.6 and TS 24.581 clauses 9.3 to 9.5; the code points the specifications leave open are listed in its header), `mbms_usage.hpp` (MBMS usage information bodies of TS 24.379 and TS 24.281 annex F.2), `protocol.hpp` (SIP bodies), `mcdata.hpp`, `msrp.hpp`, `warning.hpp`, `service.hpp` (service profiles), `runtime.hpp` |
 | `src/sip/` | SIP user agent and application server core over reSIProcate's stack (`SipEngine`, private implementation `resip_impl.hpp`); the stack-independent helpers are in `src/sip_common/` | `lifecycle.cpp` (start, stop, poll, the SIP message log), `incoming.cpp` (received requests), `requests.cpp` (requests outside dialogs, registration), `dialogs.cpp` (INVITE and subscription dialogs, the engine's own dialog layer), `messages.cpp` (bodies and their protection hooks), `ims_aka.cpp` and `aka_transports.cpp` (IMS AKA), `tls_security.cpp` (the TLS profile) |
-| `src/server/` | `McServer`, the shared core of the MCPTT and MCVideo servers, one topic per file | `server.hpp` (the class), `server.cpp` (construction, run loop, tick, status), `sip_dispatch.cpp` (request dispatch), `group_call.cpp`, `private_call.cpp`, `adhoc.cpp`, `ambient.cpp`, `priority.cpp`, `affiliation.cpp`, `regroup.cpp`, `functional_alias.cpp`, `split.cpp`, `split_relay.cpp`, `pre_session.cpp` (pre-established sessions: setup, modification, release, REFER, Connect and Disconnect), `xml_protection.cpp`, `policy.cpp` |
-| `src/server/parts/` | Service parts shared by `McServer` and `DataServer`, reached through small host interfaces (`ServiceHost`) | `task_queue.hpp`, `served_users.hpp`, `location_service.*`, `peer_registration.*`, `peers.*`, `alias_registry.*`, `common_services.*`, `program.*` (shared `serve` entry point) |
+| `src/server/` | `McServer`, the shared core of the MCPTT and MCVideo servers, one topic per file | `server.hpp` (the class), `server.cpp` (construction, run loop, tick, status), `sip_dispatch.cpp` (request dispatch), `group_call.cpp`, `private_call.cpp`, `adhoc.cpp`, `ambient.cpp`, `priority.cpp`, `affiliation.cpp`, `regroup.cpp`, `functional_alias.cpp`, `split.cpp`, `split_relay.cpp`, `pre_session.cpp` (pre-established sessions: setup, modification, release, REFER, Connect and Disconnect), `pre_session_split.cpp` (calls over a pre-established session relayed to a controlling function elsewhere), `xml_protection.cpp`, `policy.cpp` |
+| `src/server/parts/` | Service parts shared by `McServer` and `DataServer`, reached through small host interfaces (`ServiceHost`) | `task_queue.hpp`, `served_users.hpp`, `location_service.*`, `peer_registration.*`, `peers.*`, `peer_protection.*`, `alias_registry.*`, `common_services.*`, `program.*` (shared `serve` entry point) |
 | `src/mcptt/` | `McpttServer`: the MCPTT service hooks of `McServer` and the floor control server interface | `mcptt_server.hpp`, `floor_control.cpp` |
 | `src/mcvideo/` | `McvideoServer`: transmission and reception control, video relay, video push and pull with the server, recording | `transmission_control.cpp`, `video_media.cpp`, `video_push_pull.cpp`, `recording.cpp` |
-| `src/mcdata/` | `DataServer`: the MCData server, one topic per file | `sip_dispatch.cpp`, `message.cpp`, `sds.cpp`, `delivery.cpp`, `file_distribution.cpp`, `media_session.cpp`, `media_delivery.cpp`, `release.cpp`, `ipconn.cpp`, `emergency_alert.cpp`, `protection.cpp` |
+| `src/mcdata/` | `DataServer`: the MCData server, one topic per file | `sip_dispatch.cpp`, `message.cpp`, `sds.cpp`, `delivery.cpp`, `file_distribution.cpp`, `media_session.cpp`, `media_delivery.cpp`, `release.cpp`, `ipconn.cpp`, `emergency_alert.cpp`, `protection.cpp`, `split.cpp` |
 | `src/media/` | Media plane codecs: floor control and its arbitrator, transmission control coding, AMR-WB and RTP, H.264, MSRP, GRE | `floor.cpp`, `transmission.cpp`, `media.cpp`, `video.cpp`, `msrp.cpp`, `ipconn.cpp` |
 | `src/protocol/` | XML and SDP documents of the MC services (libxml2) | `service_info.cpp` (mcptt-info, mcvideo-info), `sdp.cpp`, `mcdata.cpp` (mcdata-info and the binary messages of TS 24.282 clause 15), `affiliation.cpp`, `resource_lists.cpp`, `conference.cpp` |
 | `src/security/` | Keys and protection: MIKEY-SAKKE, ECCSI, SRTP/SRTCP, XML protection, the KMS client, HTTPS/OIDC client | `keying.cpp`, `security.cpp`, `xml_security.cpp`, `key_client.cpp`, `key_documents.cpp`, `http.cpp` |
@@ -249,8 +261,8 @@ own call types (`service_invite`: MCVideo push to and pull from the server), and
 ### 3.4 Answers, scheduled tasks and outgoing requests
 
 A procedure answers by filling the `SipResponse` it returns. Work that must follow the answer (a NOTIFY after the
-200 to a PUBLISH, the fan-out of a group call, a registration with the controlling servers after a service
-authorisation) is queued with `schedule(...)` and runs from `pending_` on the next pass of the run loop
+200 to a PUBLISH, the fan-out of a group call, the affiliations published to the controlling servers after an
+affiliation change) is queued with `schedule(...)` and runs from `pending_` on the next pass of the run loop
 (`src/server/parts/task_queue.hpp`). A task that throws is reported as `operation_failed`; the others still run.
 
 Some answers wait for other parties: a new prearranged group call is answered 100 and the originator's 200 is sent
@@ -271,6 +283,18 @@ and IP connectivity), `INFO` of the communication release package (`com_release_
 signalling, FD notification, FD HTTP termination). The answer's XML is protected again on the way out
 (`encrypt_xml`). An exception becomes 400 with the event `mcdata_request_rejected`.
 
+Separate participating and controlling MCData servers (`src/mcdata/split.cpp`): `mcdata.role` (`both`,
+`participating` or `controlling`), `mcdata.servers` (the other MCData servers, read by `configured_peer` as the MCPTT
+server's peers), `mcdata.controller` (required on a participating server, a configured controlling peer) and
+`mcdata.registration_refresh_ms` (60000). A request from a peer's address goes to `DataServer::peer_request`: a
+`PUBLISH presence` to the shared peer registration (TS 24.282 clause 8.3.3.3), an initial `MESSAGE` or `INVITE` to
+`peer_originating` (the controlling function: the user named in `<mcdata-calling-user-id>` gets an entry served by
+that peer, then `message_from` or `media_invite_from` as for a served user) or `peer_terminating` (the participating
+function: sent on to the user's client, the answer passed back). A participating server passes its users' requests on
+once its own checks are done (`relay_message`, `relay_invite`, with its PSI asserted) and keeps the two dialogs of a
+media plane communication paired (`DialogRelay`; the MSRP media go between the client and the controlling server).
+The controlling server sends to a user served by a peer at the peer's PSI (`request_target`, `request_headers`).
+
 ## 4. Walkthroughs
 
 ### 4.1 Service authorisation (MCPTT, MCVideo)
@@ -288,14 +312,14 @@ TS 24.379 clause 7.3.3 (TS 24.281 clause 7.3.3), with TS 24.379 clause 6.6.2.
    signature by a key of the IdMS's JWKS, `iss` and `aud` (the MC servers' audience) where the token has them
    (table B.2.2.2-1 requires neither; RFC 7519 sections 4.1.1 and 4.1.3), `exp`, the claims of tables
    B.2.2.2-1 and B.2.2.3-1 (`scope`, which must hold the service's scope, `client_id`, the MC service ID claim). A
-   token of OpenMCX's IdMS (it has `mc_id`) binds the SIP URI (`sip_uri`) and the MC client ID (`mc_client_id`) as
+   token of OpenMCS's IdMS (it has `mc_id`) binds the SIP URI (`sip_uri`) and the MC client ID (`mc_client_id`) as
    well, and `token_subject_valid` (a service hook) checks its subject; another IdMS's token has the annex B claims
    only. A failure is 403 with the service authorisation Warning (step 6 of the clause).
 6. The MCPTT server pulls the user profile over Diameter (`diameter_->pull`).
 7. `bind_authorized_user` stores the `User` (MC service ID, client ID, SIP URI, expiry from the token, the CSK as
    floor keys), answers 200 with `SIP-ETag` (or 412 for an unknown `SIP-If-Match`, RFC 3903), logs
-   `service_authorized`, and schedules the registration with the controlling servers
-   (`register_with_controllers`, TS 24.379 clause 9.2.2.2.6) and the location reporting configuration
+   `service_authorized`, and schedules the publication of the user's affiliations to the controlling servers
+   (`register_with_controllers`, TS 24.379 clause 9.2.2.2.6, one PUBLISH per group) and the location reporting configuration
    (`location_.configure`, TS 24.379 clause 13.2.2).
 
 Before binding, an ended authorisation of the user's (or of the public user identity) is removed (clause 7.3.3 step
@@ -331,7 +355,8 @@ own clients' and those of users whose profile grants `<allow-request-affiliated-
 `<allow-request-to-affiliate-other-users>`; a subscription to a user served by another server goes on to it (clause
 9.2.2.2.10). The affiliation status change request in negotiated mode (a MESSAGE with the annex F.4 affiliation
 command, clause 9.2.1.4) goes to the target's client after the check of clause 9.2.2.2.8, or to the server serving the
-target (`src/server/affiliation_requests.cpp`).
+target (`src/server/affiliation_requests.cpp`); so does a PUBLISH naming another user (mandatory mode, clause
+9.2.2.2.3 step 4 with `<allow-request-to-affiliate-other-users>`, clause 9.2.2.2.9 for a target served elsewhere).
 
 Implicit affiliation (chat, emergency, alerts; TS 24.379 clauses 9.2.2.3.6 and 9.2.2.3.7) uses the
 `ImplicitAffiliation` guard in `server.hpp`: it removes the affiliation again when the request finally fails
@@ -381,8 +406,11 @@ sequenceDiagram
 5. `fanout` (`src/server/group_call.cpp`) invites the affiliated members, required members first; `invite_member`
    sends each INVITE with the mcptt-info, the priority headers, `Answer-Mode` and the focus Contact.
 6. Each answer arrives as `media_answered` (SDP checks) and `state(..., confirmed)`, which calls `leg_confirmed`;
-   `complete_setup` sends the originator's 200 once `minimum_participants` and the required members have answered,
-   or 408/480 at `setup_timeout_ms` (TS 24.379 clause 6.3.3.3).
+   `complete_setup` sends the originator's 200 once `minimum_participants` have answered, or 408/480 at
+   `setup_timeout_ms`. With affiliated required members (`start_acknowledged_setup`: timer TNG1) the decision is
+   `acknowledged_decision` (`include/mcx/acknowledged_call.hpp`, TS 24.379 clause 6.3.3.3): the 200 once they have
+   answered; at the expiry of TNG1 or a required member's refusal the 200 with warning 111 (then
+   `send_non_acknowledged` after the ACK) or the failure with warning 112.
 7. `initial_floor_state` tells each new leg the floor state (Floor Idle or Floor Taken), then the floor control of
    section 5.2 runs per packet.
 
@@ -459,14 +487,14 @@ its service hooks (`src/mcvideo/mcvideo_server.hpp`):
 
 ## 5. State machines
 
-### 5.1 What the specifications define and what OpenMCX implements
+### 5.1 What the specifications define and what OpenMCS implements
 
 The stage 3 specifications describe some behaviour as formal state machines (named states, events, timers) and the
-rest as procedures (numbered steps per clause). OpenMCX implements the on-network server side. The client-side
-machines are the client's (openmcx-client), and the off-network machines (TS 24.379 clauses 10.2, 10.3, 11.2 and 12.2;
+rest as procedures (numbered steps per clause). OpenMCS implements the on-network server side. The client-side
+machines are the client's (openmcs-client), and the off-network machines (TS 24.379 clauses 10.2, 10.3, 11.2 and 12.2;
 TS 24.380 clause 7; TS 24.581 clause 7) are outside this build.
 
-| Specification state machine | Clause | OpenMCX file / type | Notes |
+| Specification state machine | Clause | OpenMCS file / type | Notes |
 |---|---|---|---|
 | Floor control server, general floor control: 'G: Floor Idle', 'G: Floor Taken', 'G: pending Floor Revoke' | TS 24.380 clause 6.3.4 | `FloorArbitrator` in `include/mcx/floor.hpp`, `src/media/floor.cpp`; `FloorState { Idle, Taken, PendingRevoke }` in `include/mcx/media_control.hpp` | The state is derived, not stored: no owner is 'G: Floor Idle', an owner with `revoked_at_ms_` set is 'G: pending Floor Revoke', otherwise 'G: Floor Taken' (`FloorArbitrator::state`). 'Start-stop' and 'Releasing' are the life of the `Session`. 'G: Floor Initialising' (clause 6.3.4.8), unicast media flow control and dual floor control (clause 6.3.6) are not implemented |
 | Floor control server towards the floor participant: 'U: not permitted and Floor Idle', 'U: not permitted and Floor Taken', 'U: permitted', 'U: pending Floor Revoke', 'U: not permitted but sends media', 'U: not permitted and initiating' | TS 24.380 clause 6.3.5 | `McpttServer::floor_packet`, `floor_request`, `send_floor_notice` (`src/mcptt/floor_control.cpp`); per leg `Leg::floor_granted`, `floor_sequence`, `floor_retries` (`FloorAckRetry`) | No per-participant state variable: the participant's state follows from the arbitrator (owner, queue, pending revoke) and the leg. Media from a participant that is not the owner is dropped in `McServer::audio_packet`; see section 5.6 |
@@ -514,7 +542,7 @@ stateDiagram-v2
 | Floor Request from the owner | `McpttServer::floor_request` resends Floor Granted with the T2 still running (`talk_time_remaining`), or Floor Revoke in 'G: pending Floor Revoke' | clause 6.3.4.4.8 |
 | Floor Release | `release`, then `finish_owner` | clauses 6.3.4.4.6, 6.3.4.5.4 |
 | RTP from the owner | `media_received`: T2 starts at the first packet, T1 restarts, T20 stops | clause 6.3.4.4.5 |
-| RTP from a participant without permission | `McServer::unpermitted_media`: not forwarded; Floor Revoke cause #3 and 'U: not permitted but sends media' while another participant has the floor, or after its own Floor Release; T8 repeats the revoke while the media goes on; Floor Release or a grant ends it | clauses 6.3.5.3.8, 6.3.5.4.6, 6.3.5.7 |
+| RTP from a participant without permission | `McServer::unpermitted_media`: not forwarded; Floor Revoke cause #3 and 'U: not permitted but sends media' while another participant has the floor, or after its own Floor Release; T8 repeats the revoke while the media goes on; Floor Release or a grant ends it. From a non-controlling function it is only dropped | clauses 6.3.5.3.8, 6.3.5.4.6, 6.3.5.7 |
 | Timers | `tick`: T7 (Floor Idle, counter C7), T20 (Floor Granted, counter C20), T1 (End of RTP media), T2 (Stop talking), T3 (Stop talking grace), Floor Revoke resent as for T8 | clauses 6.3.4.3.4, 6.3.4.4.3, 6.3.4.4.4, 6.3.4.4.9, 6.3.4.5.5, 6.3.4.5.6, 6.3.5.6.3 |
 | Participant joins or leaves | `add` (Taken or Idle to the new participant), `remove` | clause 6.3.5 on entering |
 | Priority change | `set_priority_class`, called by `apply_priority` (`src/server/priority.cpp`): 3 emergency, 2 imminent peril, 1 pre-emptive user, 0 normal; reorders the queue | TS 24.379 clause 4.6 |
@@ -525,6 +553,12 @@ Timer values (`FloorArbitratorOptions`): for MCPTT from the CMS service configur
 the server's `mcvideo` configuration block. Floor Ack retransmission of the server's own messages (TS 24.380 clause
 8.2.13) is per leg in `FloorAckRetry`, run by `retry_floor_messages`; `floor_ack: false` in the `mcptt` block turns
 the acknowledgement request off.
+
+The call values of the service configuration document (hang times, maximum durations, emergency limits, priority levels,
+MCVideo T2, T3, T4, C2 and C4) are `call_settings` of the polled values (`parse_service_call_settings`,
+`McServer::call_settings`); a value of the document stands before the server's own configuration, and a group document's
+before both. The elements nothing applies are listed in `settings_effect.go`: add an element there, or remove it when a
+function starts to apply it. `stored_settings_scenario.py` (lab `stored-settings`) measures the effect of each setting.
 
 Call-level timers are not in the arbitrator: T4 (Inactivity) and the maximum call duration (TNG3, or the private call
 timer) are in `McServer::supervise_call_timers` (`src/server/server.cpp`), with `inactivity_timeout_ms` and
@@ -543,7 +577,7 @@ timer) are in `McServer::supervise_call_timers` (`src/server/server.cpp`), with 
 
 ### 5.4 SIP call handling: procedures, not a machine
 
-TS 24.379 describes call setup and release as procedures. OpenMCX keeps their state in plain structures:
+TS 24.379 describes call setup and release as procedures. OpenMCS keeps their state in plain structures:
 
 - `Session` (one call at the controlling function, keyed by group, or `private:<id>` for a private call) holds the
   call type flags, members, policy, priority, the `MediaPlaneController`, `established`, `created`, `last_media` and
@@ -572,12 +606,13 @@ TS 24.379 describes call setup and release as procedures. OpenMCX keeps their st
 
 ### 5.6 Known gaps against the server state machines
 
-- 'G: Floor Initialising', the non-controlling function's floor control (clause 6.5), multi-talker and dual floor
-  control are not implemented ([limitations](LIMITATIONS.md)).
+- The non-controlling function's floor control (clause 6.5), and with it the floor requests of a temporary group's
+  constituent groups in 'G: Initialising' (clause 6.3.4.8.4 steps 1 and 2, unit tests only), multi-talker and dual
+  floor control are not implemented ([limitations](LIMITATIONS.md)).
 
 ## 6. Security and protection layers
 
-OpenMCX applies TS 33.180 in four layers. Where each applies in the request pipeline:
+OpenMCS applies TS 33.180 in four layers. Where each applies in the request pipeline:
 
 | Layer | Keys | Where | Code |
 |---|---|---|---|
@@ -598,13 +633,28 @@ OpenMCX applies TS 33.180 in four layers. Where each applies in the request pipe
   server never opens (the protected bit of the DATA PAYLOAD), and XML integrity, both as the MCData service
   configuration document's `<signalling-protection>` enables them (`DataServer::signalling_protection_`): the SIP
   engine's body filters `DataServer::sign_outgoing` and `verify_incoming`,
-  the service authorisation that uploads the CSK verified in `authorise_csk`.
+  the service authorisation that uploads the CSK verified in `authorise_csk`. Towards the other MCData servers
+  configured in `mcdata.servers` (their SPKs, as the MCPTT server's peers) the same filters protect under the SPK as
+  `<protection-between-mcdata-servers>` enables it: XML encrypted and signed, MCData Data signalling sealed
+  (`protect_for_peer`, `unprotect_from_peer` in `src/server/parts/peer_protection.cpp`), for the requests between
+  separate participating and controlling MCData servers (`src/mcdata/split.cpp`).
 - **Signatures.** Every XML MIME body is signed (TS 33.180 clause 9.3.5), with Canonical XML 1.0; a verifier
   canonicalises SignedInfo in its document by its CanonicalizationMethod (Canonical XML 1.0 or 1.1, Exclusive XML
   Canonicalization, with or without comments), refuses a SignedInfo without one and an HMACOutputLength below 128
   bits, and %-decodes the cid URLs (`xmlsec::sign`, `verify`).
 - **CSK key download.** `csk-download <MC service ID>` on the control FIFO of the MCPTT or MCVideo server
   (`McServer::send_csk_download`, TS 24.379 clause 7.3.7); the server uses the new CSK after the client's 200 (OK).
+- **CSK renewal.** A served user's CSK with an Expiry time is renewed by a key download `security.csk_renewal_lead_s`
+  (default 600, at most half the key period) before that time (`McServer::csk_renewal_tick`, TS 33.180 clauses 9.2.1.2
+  and 9.2.1.4), with confidentiality protection enabled (clause 7.3.7); the new CSK lasts to the end of the key period
+  that contains the old one's Expiry time (`KeyClient::make_csk`). The Linux client uploads a new CSK with each service
+  authorisation (TS 24.379 clause 7.2.2 step 3) and renews its authorisation itself 30 s before the Expiry time of a CSK
+  the server has not renewed. The MCData server sends no key download: the client's MCData authorisation carries a new
+  CSK each time (TS 24.282 clause 7.2.2 step 3), which replaces the one held (`DataServer::authorise`, `replace_csk` in
+  `src/server/parts/served_users.cpp`); the CSK replaced by a renewal still opens what the client sent under it for
+  `csk_replaced_grace_s` (30 s, `receiving_csk`). The labs `csk-renewal` and `csk-renewal-integrity` run with a
+  two-minute key period (the KMS's `security.kms_key_period_seconds`, fixture flag `--kms-key-period`) and cover the
+  three services.
 - **Wire profile.** TS 33.180 annex E.6 leaves the Key Parameters IEI unassigned; the protected labs use an explicitly
   configured value (`--key-parameters-iei 0x79` in `tools/regress.py`). See the [limitations](LIMITATIONS.md).
 
@@ -625,7 +675,7 @@ OpenMCX applies TS 33.180 in four layers. Where each applies in the request pipe
 overwrite an existing output; `tools/prepare-prearranged-test.py` generates a lab of its own in a new directory.
 `--certificate-days` sets how long the lab CA and the certificates it signs last (30 days by default).
 
-The validity and issue periods of OpenMCX's own CA are local policy (RFC 5280 sections 3.3 and 5.1.2.5); their
+The validity and issue periods of OpenMCS's own CA are local policy (RFC 5280 sections 3.3 and 5.1.2.5); their
 defaults are pending the maintainer's choice (no spec value). In the `credentials` block of `site.json`
 (`CredentialsConfig`): `certificate_days`, the lifetime of an issued device certificate (30); `certificate_backdate_s`,
 how far its notBefore lies before its issue (300); `crl_validity_days`, the time from a CRL's issue to its nextUpdate
@@ -643,10 +693,21 @@ then reads:
 - `service`: `mcptt` (default) or `mcvideo`; it must match the program (`McServer::configured_service`).
 - `trusted_core`: the SIP core host, the only non-peer source accepted.
 - The service block, named after the service (`mcptt`, `mcvideo`): `service_uri` (the PSI), `role`, `servers` (the
-  peers with their SPKs), `controller`, `group_controllers`, `functional_alias_controller`, `max_talk_ms`,
+  peers with their SPKs), `controller`, `group_controllers`, `participating_servers` (a server that controls calls:
+  {MC service ID: peer} for users served by peers, TS 24.379 clause 10.1.1.4.1.1 NOTE 4),
+  `functional_alias_controller`, `max_talk_ms`,
   `call_policy`, `private_call`, `adhoc_call`, `floor_ack`, `document_poll_ms`, `configuration_poll_ms`, and for
   MCVideo the `floor_*` timer settings and `reception_control`. A participating server without `controller`, or a
   controller that is not a configured peer, refuses to start.
+- `media.latching` (default `false`): symmetric RTP (RFC 4961) for clients behind a NAT. Each client leg keeps a
+  `MediaLatch` (`include/mcx/latching.hpp`, set from every negotiated SDP by `McServer::reset_latch`): a packet from
+  elsewhere than the SDP address is a candidate (`latch_check`) that latches its stream once it passed the checks the
+  stream applies anyway (`latch_source`; event `media_latched`), and the leg's packets go to the latched address
+  (`send_to_peer`; before a stream latches, to the SDP address only if it is the authenticated client's, else
+  nowhere: counter `media_unlatched_dropped`). `validate_remote` then accepts an SDP address that is not the
+  client's. Keepalives (RFC 6263): counters `media_keepalives`, `floor_keepalives`. Labs: `media-latching`,
+  `media-latching-protected`, `media-latching-off` (`tools/prepare-prearranged-test.py --media-latching
+  --unreachable-client`), `media-netem` (the Linux client's reordering, needs the host's `sch_netem`).
 - `mcptt.offer_floor_ssrc` (default `true`): the server's SDP offers carry `mc_floor_ssrc` (TS 24.380 clause 14.2.7:
   multiplexing supported). `false`, a lab setting (`tools/prepare-prearranged-test.py --no-offer-floor-ssrc`), leaves
   it out, so the invited clients answer without it (clause 14.3.8). Either way an offer without `mc_floor_ssrc` is
@@ -654,6 +715,17 @@ then reads:
   own SSRC and learns the client's from its first message, refusing one already in use under the CSK
   (`src/mcptt/floor_control.cpp`, `McServer::learned_floor_ssrc_refused`; relays: `McServer::relay_floor_ssrc`).
   Pre-established sessions still need it (488).
+- `mcptt.implicit_grant_in_answer` (default `false`): the local policy of TS 24.380 clause 14.3.4 ("may use the SIP
+  200 (OK) response to indicate that the implicit floor request is granted"). When `true`, the 200 (OK) to an initial
+  INVITE whose accepted implicit floor request offers `mc_granted` grants the floor with `mc_granted` and `mc_ssrc` if
+  the floor is free, not in a temporary group session, an ambient listening call or a call over a pre-established
+  session (`McpttServer::grant_implicit_in_answer`, `implicit_grant_in_answer` in `src/server/implicit_floor.hpp`):
+  the request is processed as the 200 (OK) is sent, the other participants get Floor Taken, and no Floor Granted is
+  sent (`Leg::granted_by_answer`). `false` grants by Floor Granted once the leg is active.
+- `mcptt.adhoc_call.auto_commencement` (default `false`): the local policy of TS 24.379 clause 17.3.2.1.2 step 7 ii;
+  `true` sends `Answer-Mode: Auto` (or the Connect of automatic commencement over a pre-established session) to
+  every invitee of an MCPTT ad hoc group call served here, whatever its Answer-Mode Indication
+  (`McServer::adhoc_auto_commencement`, `adhoc_answer_mode`).
 - `mcptt.resource_sharing` (`none`, `sip-core` or `rx`; default `none`): how TS 24.379 clause 8.1A resource sharing
   is supported. `none` refuses a pre-established session with 403 and warning 100; the others allow it
   (`src/server/pre_session.cpp`). `mcptt.pre_established_uri` is the PSI of pre-established session set-up (TS 24.379
@@ -695,11 +767,23 @@ then reads:
   `multicast_forwarded` (packets sent over subchannels), `multicast_listening` (users and sessions).
 - `common`: the common services' URLs and the server's client ID and secret; `issuer` (default: `idms`), the IdMS
   whose access tokens the server accepts, and `token_audience` (default: `client_id`), their audience.
+- `<service>.cms_psi` (optional): the PSI of the CMS (TS 24.484 clause 6.3.13.2.3 a) 1)), where the server subscribes
+  to its service configuration document; the labs give the MCVideo and MCData servers the MCPTT PSI, the MCPTT server
+  being the CMS's SIP front. `<service>.configuration_poll_ms` (5000): how often a server without a subscription
+  retrieves the document, and how often the MCPTT server's notifier checks the documents' entity tags.
+  `mcptt.mcs_servers`: the authorized MCS server list of the GMS and CMS SIP front (TS 24.481 clause 6.2.5.1, TS
+  24.484 clause 6.2.4.1), the PSIs whose `xcap-diff` subscriptions it accepts as an MCS server's; and `mcptt.cms_psi`
+  is also the PSI it answers them under (its `service_uri` by default).
+- `mcdata.seal_lm_psi` (optional): the public service identity of the SEAL location management server (TS 24.545
+  clause 6.2.6.1.1.1 a)), where the MCData server subscribes to users' location with SIP MESSAGE requests
+  (`seal-subscribe <MCPTT ID>[,...] [interval] [expiry]`, `seal-unsubscribe`; status `seal`); the labs give the MCPTT
+  PSI, the MCPTT server being the SIP front of the LMS (it needs `common.lms` and the subscriber in
+  `mcptt.mcs_servers`; its status has `seal.front`).
 - `diameter_config`: MCPTT-2; required by the MCPTT server (`McpttServer` constructor), not used by MCVideo.
 - `security`: the KMS client (`KeyClient`); its `protect_floor` also protects the floor control of ad hoc group calls
   under each user's CSK (`adhoc_floor_protected`; a prearranged group follows its group document). The XML protection is not configured here: `McServer::xml_protection` and
-  `integrity_protection` follow `<signalling-protection>` of the service configuration document as the CMS's
-  `/internal/service-config` gives it (an absent element enables it, TS 24.379 clauses 6.6.2.3.2 and 6.6.3.3.2), and
+  `integrity_protection` follow `<signalling-protection>` of the service configuration document as the server
+  retrieves it (`ServiceConfigClient`; an absent element enables it, TS 24.379 clauses 6.6.2.3.2 and 6.6.3.3.2), and
   server-to-server protection follows `<allow-signalling-protection>`; until the document is read nothing whose
   protection is unknown is sent (`protect_outgoing`), nor without the recipient's key.
   `mikey_clock_skew_s` (also read by the Linux client's `KeyClient`) is the allowable clock skew of received MIKEY
@@ -708,19 +792,29 @@ then reads:
   KeyProvision Request-URI of TS 33.180 annex D.2.4: `true` names the identity in a `keyprov` subdirectory, `false`
   sends the plain `…/keyprov` for the identity of the access token (another MC service ID, such as the MCData ID,
   is still named in the subdirectory).
+  `migration_kms` (optional, also read by the Linux client) lists the Migration KMSs (TS 33.180 clause 5.3.1.3) that
+  provision the same identity besides the Home KMS (`kms_uri`): each a KMS URI, or `{"kms_uri", "kms_id"}`. They are
+  provisioned with the Home KMS (one that fails is reported as a `key_warning` event, the Home KMS serving alone),
+  and a CSK or PCK whose IDRkmsr names one is opened with its key material (clause 5.2.8.2.2 2)): a user provisioned
+  by that KMS can upload its CSK to the server. `user_kms_file` (MCPTT and MCVideo servers; optional) names a site
+  configuration document (the `users[]` of the common services' `site.json`) whose entry for a user (matched by its
+  MC service ID: `mcptt_id`, `mcvideo_id`) gives the KMS that provisions that user in `kms_uri`; it is read at each
+  private call request, so it can change at any time. The terminating side answers an I_MESSAGE whose IDRkmsr is
+  not the callee's KMS with a 488 KMS Redirect Response naming it (`McServer::kms_redirect`, TS 33.180 clause
+  5.2.8.2.3 Case D); without the file, the entry or its `kms_uri`, the callee's KMS is the server's Home KMS.
 - `pcf`, `rx`: policy control ([QoS for call media](POLICY.md)).
 
 `DataServer` reads its own `mcdata` block (aggregation, redelivery, release, media, IP connectivity, protection
-switches, and `disposition_wait_ms`: how long a sent SDS waits for its disposition notifications, 86400000 (24 hours) by default;
+switches, `servers`: the other MCData servers with their SPKs, in the form of the MCPTT block's `servers`, and `disposition_wait_ms`: how long a sent SDS waits for its disposition notifications, 86400000 (24 hours) by default;
 a notification arriving later is refused 403 with warning 216, TS 24.282 clause 12.2.3 step 5).
 
 ### 7.3 What the servers read from the common services
 
 | Document | Source | When |
 |---|---|---|
-| Group document | GMS `GET /internal/group?id=` (`McServer::group_profile`, with regroups merged) | on each request that needs it, and polled for document subscriptions |
+| Group document (TS 24.481 clause 7.2) | the document over XCAP, `GET <common.gms>/xcap-root/org.openmobilealliance.groups/global/byGroupID/<group ID>` with the server's service URI in `X-3GPP-Asserted-Identity` (`group_document_response`), read by `parse_group_document` (`McServer::group_profile`, with regroups merged). The control command `group-document <group ID>` logs what the server takes from it (event `group_document_read`) | on each request that needs it, and polled for document subscriptions |
 | User profile | MCPTT: Diameter pull from `mcx-user-db` at service authorisation; all services: CMS `GET /internal/user?<id>=` (`McServer::user_profile`) for rulesets | on each request that needs it |
-| Service configuration (TS 24.484 clauses 8.4 and 9.4: Resource-Priority values, floor timers and queue) | CMS `GET /internal/service-config?service=` (`McServer::refresh_service_config`) | every 30 s, every 2 s until the first answer |
+| Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/<name>` with the server's credentials (`service-config.xml`, `mcvideo-service-config.xml` or `mcdata-service-config.xml`; TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
 | IdMS's keys, for the access tokens | the JWKS of the issuer's discovery document (`AccessTokens`, over HTTPS trusting `tls.ca_file` and the system's CAs, `HttpTrust::configured_and_system`) | at the first access token, then for a token of a new key |
 | Keys | KMS (`provision_server_keys`: the annex D.2 requests with the access token of the server's key management client, `security.key_client`, from the IdMS's client credentials grant) and GMS (GKTP documents) | at start, at a new key period and per key subscription |
 
@@ -736,7 +830,7 @@ Every C++ program logs one JSON object per line to stdout with `mcx::event(kind,
 (`"log_level"` in the configuration, overridden by `MCX_LOG`; `mcx::log_level()`) is `info` by default; `debug` adds
 a human-readable line on stderr per SIP message (`mcx::debug_line`, from a logging handler on every transport of the
 SIP stack, set only at that level, `src/sip/lifecycle.cpp`) and, in the Go services, per HTTP request (`services/internal/common/request_log.go`), each
-starting with the date, time and `OpenMCX DEBUG [<program>]`. stdout stays the JSON event stream. See
+starting with the date, time and `OpenMCS DEBUG [<program>]`. stdout stays the JSON event stream. See
 [using the lab](USAGE.md#7-troubleshooting-logs-and-readable-sip). For example:
 
 ```json
@@ -804,7 +898,7 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --all --tran
 are in `artifacts/regress-<stamp>/` (`summary.md`, `summary.json`, per lab the generated configuration, logs,
 `status.json` and captures). `tools/lab-clean` reports anything left behind.
 
-`--android CLIENT_TREE` runs, after these labs, the Android client's regression of that openmcx-client checkout
+`--android CLIENT_TREE` runs, after these labs, the Android client's regression of that openmcs-client checkout
 (`android/tools/regress.py`, its `android/docs/REGRESSION.md`) on the same `--image`, this checkout's fixture
 generator and SIP core image, with `--client-image` as its Linux peer. `--android-select`, `--android-scenarios` and
 `--android-jobs` pass its `--select`, `--scenarios` and `--jobs`; without `--all` or `--select` only the Android units
@@ -867,7 +961,7 @@ The convention is in [CODING_STYLE.md section 2](CODING_STYLE.md#2-specification
 
 ### 10.3 Strict 3GPP compliance
 
-OpenMCX follows the Release 19 texts at the versions in [SPECS.md](SPECS.md). When the code and the text differ, the
+OpenMCS follows the Release 19 texts at the versions in [SPECS.md](SPECS.md). When the code and the text differ, the
 text wins, unless the text itself is wrong:
 
 1. Check the clause, its steps and the related tables in the pinned version.

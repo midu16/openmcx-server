@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Validation of a group document before it is stored: the schema, then the validation constraints of the OMA
@@ -204,7 +204,7 @@ func qn(space, local string) xml.Name { return xml.Name{Space: space, Local: loc
 // schema stops the GMS at start-up instead of being served.
 func (svc *service) checkGroupDocuments() error {
 	for _, group := range svc.cfg.Groups {
-		raw, err := groupDocument(group, true)
+		raw, err := svc.cfg.groupDocument(group, true)
 		if err == nil {
 			err = validateGroupDocument(raw, "")
 		}

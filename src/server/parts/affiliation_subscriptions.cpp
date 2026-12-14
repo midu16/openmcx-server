@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The affiliation of a user as other users see and change it (affiliation_subscriptions.hpp).
@@ -36,11 +36,31 @@ bool may_request_affiliation(const Json &profile) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 table 8.3.2.7-26.
+bool may_recommend_affiliation(const Json &profile) {
+  return may_request_affiliation(profile) || (profile.is_object() && profile.value("recommend_affiliation", false));
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.2.2.4 steps 4 and 5.
 int affiliation_subscribe_status(std::string_view served, std::string_view originating, bool authorised) {
   if (served.empty() || originating.empty()) return 403;
   if (served != originating && !authorised) return 403; // step 4
   return 200;                                           // step 5
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.3 step 4.
+int affiliation_publish_status(std::string_view served, std::string_view originating, bool authorised) {
+  if (served.empty() || originating.empty()) return 403;
+  return served == originating || authorised ? 200 : 403;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3903 section 6 with the local choice of affiliation_subscriptions.hpp for another user's PUBLISH.
+std::string affiliation_entity_tag(bool own, bool removing, const std::string &current, const std::string &fresh) {
+  if (own) return removing ? std::string{} : fresh;
+  return current.empty() && !removing ? fresh : current;
 }
 
 //------------------------------------------------------------------------------

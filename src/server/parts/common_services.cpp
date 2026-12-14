@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // What the MC servers read from the common services (common_services.hpp).
@@ -7,6 +7,8 @@
 // Specifications: TS 33.180 V19.4.0 (Rel-19), TS 24.379 V19.7.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), RFC 7519.
 
 #include "parts/common_services.hpp"
+
+#include "mcx/group_document.hpp"
 
 namespace mcx {
 
@@ -16,6 +18,25 @@ Json common_document(const HttpClient &http, const Json &common, const std::stri
   return http
       .request("GET", common.at(role).get<std::string>() + path, {}, {}, common.at("client_id"), common.at("secret"))
       .json();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.3.2.3.
+HttpResponse group_document_response(const HttpClient &http, const Json &common, const std::string &identity,
+                                     const std::string &group) {
+  return http.request("GET",
+                      common.at("gms").get<std::string>() +
+                          "/xcap-root/org.openmobilealliance.groups/global/byGroupID/" + xcap_segment(group),
+                      {}, {{"X-3GPP-Asserted-Identity", "\"" + identity + "\""}}, common.at("client_id"),
+                      common.at("secret"));
+}
+
+//------------------------------------------------------------------------------
+// Helper: the group of the document.
+Json group_from(const HttpResponse &response) {
+  if (response.status != 200)
+    throw std::runtime_error("group document unavailable (HTTP " + std::to_string(response.status) + ")");
+  return parse_group_document(response.body);
 }
 
 //------------------------------------------------------------------------------
@@ -59,11 +80,11 @@ std::optional<Json> AccessTokens::verify(const std::string &token, const Service
 }
 
 //------------------------------------------------------------------------------
-// Helper: OpenMCX's IdMS names the user's MC ID.
+// Helper: OpenMCS's IdMS names the user's MC ID.
 bool openmcx_token(const Json &claims) { return claims.contains("mc_id"); }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 5.1.2: the access token's claims bind the MC service ID; an OpenMCX token binds the client and the
+// TS 33.180 clause 5.1.2: the access token's claims bind the MC service ID; an OpenMCS token binds the client and the
 // asserted identity as well.
 std::optional<Json> service_claims(AccessTokens &tokens, const std::string &token, const ServiceProfile &svc,
                                    const std::string &asserted, const std::string &client_id) {

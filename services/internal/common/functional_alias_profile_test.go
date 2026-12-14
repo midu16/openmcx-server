@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -78,5 +78,62 @@ func TestFunctionalAliasListInProfiles(test *testing.T) {
 	bobVideo, _ := svc.mcvideoProfileXML(cfg.Users[1])
 	if raw, _ := xml.Marshal(bobVideo); strings.Contains(string(raw), "FunctionalAliasList") {
 		test.Fatalf("bob's MCVideo profile lists an alias:\n%s", raw)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.379 clauses 11.1.1.3.1.1 step 13 and 11.1.1.3.2 step 10: the functional alias call policy of an alias goes in
+// its <FunctionalAliasList> entry as <ListOfAllowedFAsToCall> and <ListOfAllowedFAsToBeCalledFrom>, schema-valid; an
+// alias without a policy has neither.
+func TestFunctionalAliasCallPolicyInProfile(test *testing.T) {
+	cfg := testConfig()
+	cfg.FunctionalAliases = []FunctionalAlias{
+		{ID: "sip:dispatcher@mcx.test", Users: []string{cfg.Users[0].MCPTTID}, MaxSimultaneousActivations: 1,
+			AllowedToCall: []string{"sip:medic@mcx.test"}, AllowedCalledFrom: []string{"sip:chief@mcx.test"}},
+		{ID: "sip:medic@mcx.test", Users: []string{cfg.Users[0].MCPTTID}, MaxSimultaneousActivations: 1},
+	}
+	svc := &service{cfg: cfg}
+	raw, err := xml.Marshal(svc.servedProfileXML(cfg.Users[0]))
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := userProfileSchema.validate(raw); err != nil {
+		test.Fatalf("MCPTT profile fails its schema: %v\n%s", err, raw)
+	}
+	want := "<entry><uri-entry>sip:dispatcher@mcx.test</uri-entry><anyExt><ListOfAllowedFAsToCall><entry><uri-entry>" +
+		"sip:medic@mcx.test</uri-entry></entry></ListOfAllowedFAsToCall><ListOfAllowedFAsToBeCalledFrom><entry>" +
+		"<uri-entry>sip:chief@mcx.test</uri-entry></entry></ListOfAllowedFAsToBeCalledFrom></anyExt></entry>"
+	if !strings.Contains(string(raw), want) {
+		test.Fatalf("MCPTT profile lacks %s:\n%s", want, raw)
+	}
+	if !strings.Contains(string(raw), "<entry><uri-entry>sip:medic@mcx.test</uri-entry></entry>") {
+		test.Fatalf("an alias without a call policy got one:\n%s", raw)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TestMCDataGroupCallInProfile: <MCData-group-call> in the anyExt of the MCData profile's actions (TS 24.484 clause
+// 10.3.2.1 item 11 b xx H)), with the <MCDataGroupInitiation> entries of TS 24.282 clause 6.2.8.1.8 and the ad hoc
+// alert rights of clause 6.2.8.1.19; schema-valid; "none" leaves the element out.
+func TestMCDataGroupCallInProfile(test *testing.T) {
+	cfg := mcvideoConfig(testConfig())
+	cfg.Users[0].MCDataID = "sip:alice.mcdata@mcx.test"
+	cfg.Users[0].MCData = &MCDataPolicy{EmergencyGroup: true, EmergencyGroupEntry: "sip:ops@mcx.test", AdhocAlert: true,
+		AdhocAlertCancel: true}
+	svc := &service{cfg: cfg}
+	data, _ := xml.Marshal(svc.mcdataProfileXML(cfg.Users[0]))
+	if err := mcdataProfileSchema.validate(data); err != nil {
+		test.Fatalf("MCData profile fails its schema: %v\n%s", err, data)
+	}
+	for _, want := range []string{`<MCData-group-call><EmergencyCall><MCDataGroupInitiation><entry entry-info="DedicatedGroup"><uri-entry>sip:ops@mcx.test</uri-entry>`,
+		`<ImminentPerilCall><MCDataGroupInitiation><entry entry-info="UseCurrentlySelectedGroup">`,
+		`allow-activate-adhoc-group-emergency-alert>true<`, `allow-cancel-adhoc-group-emergency-alert>true<`} {
+		if !strings.Contains(strings.ReplaceAll(string(data), ` xmlns="`+mcdataProfileNS+`"`, ""), want) {
+			test.Fatalf("MCData profile lacks %s:\n%s", want, data)
+		}
+	}
+	cfg.Users[0].MCData.EmergencyGroupEntry = "none"
+	if data, _ := xml.Marshal(svc.mcdataProfileXML(cfg.Users[0])); strings.Contains(string(data), "MCData-group-call") {
+		test.Fatalf("MCData-group-call despite none:\n%s", data)
 	}
 }

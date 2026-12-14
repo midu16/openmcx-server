@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MSRP (RFC 4975) as the MCData media plane uses it (TS 24.582): SEND requests carrying the MCData bodies of TS 24.282
@@ -69,11 +69,35 @@ std::size_t decode(std::string_view buffer, Message &out);
 std::string random_ident();
 
 //------------------------------------------------------------------------------
-// RFC 4975 section 14: MSRP over TLS ("msrps"): certificates from a trusted CA on both sides. The connecting side
-// checks that the listener's certificate names expected_name; the listening side requires a certificate from the
-// connector.
+// RFC 4975 section 14: MSRP over TLS ("msrps"): certificates from a trusted CA on both sides. The listening side
+// requires a certificate from the connector. The connecting side checks the listener's identity: with
+// expected_fingerprint (the "a=fingerprint" of the peer's SDP, RFC 8122 section 5: "<hash function> <hex:hex...>"), the
+// certificate the peer presents must have that fingerprint and its subjectAltName is not checked (RFC 4975 section
+// 14.4); without it, the certificate must name expected_name, the host of the peer's MSRP URI (RFC 4975 section 5.4):
+// a DNS name in a dNSName, an IPv4 or IPv6 literal in an iPAddress subjectAltName. A listening side given
+// expected_fingerprint checks the connector's certificate against it too.
 struct TlsConfig {
   std::string ca_file, cert_file, key_file, expected_name;
+  std::string expected_fingerprint;
+};
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: the fingerprint of a PEM certificate file, "sha-256 AB:CD:...", for this endpoint's own SDP.
+std::string certificate_fingerprint(const std::string &cert_file);
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: whether two fingerprint attribute values name the same certificate: the hash function's name
+// case-insensitively, the hex octets case-insensitively. Malformed values never match.
+bool same_fingerprint(std::string_view first, std::string_view second);
+
+//------------------------------------------------------------------------------
+// Other conformant forms of a SEND than the default: RFC 4975 section 7.1.2 "Success-Report: yes"; TS 24.582 clause
+// 6.4.1 (RFC 2046 section 5.1.1) the bodies of a multipart/mixed body in reverse order and its boundary parameter as
+// a quoted string.
+struct SendForm {
+  bool success_report = false;
+  bool reverse_parts = false;
+  bool quoted_boundary = false;
 };
 
 //------------------------------------------------------------------------------
@@ -92,6 +116,10 @@ public:
     // chunk of a complete SEND (an intermediate chunk is answered 200), decided before the message is delivered: a
     // status other than 200 refuses it (no success report, no message callback). Unset: 200 OK.
     std::function<std::pair<unsigned, std::string>(const Message &)> accept;
+    // RFC 4975 section 7.1.1 with TS 24.582 clauses 6.1.1.2.1 5., 6.1.2.5.1 3. and 7.1.2.1 4.: a non-200 response to a
+    // SEND this endpoint issued (its status and comment): the message failed and `sent` does not follow for it. Unset:
+    // every response counts as an answer for `sent`.
+    std::function<void(unsigned, std::string_view)> refused;
   };
 
   Endpoint();
@@ -105,9 +133,9 @@ public:
   // the connection with an empty SEND. A peer with an "msrps" URI is connected over TLS, which needs tls.
   void connect(const Uri &peer, const Uri &local, Callbacks callbacks, const TlsConfig *tls = nullptr);
   // RFC 4975 sections 7.1.1 and 5.1: sends one message to the peer, chunked when it is larger than the chunk size.
-  void send(const std::string &content_type, const std::string &body);
+  void send(const std::string &content_type, const std::string &body, const SendForm &form = {});
   // TS 24.582 clauses 6.1.1.2.4 and 6.4.1: sends the two MCData bodies as one multipart/mixed body.
-  void send_parts(const std::vector<std::pair<std::string, std::string>> &parts);
+  void send_parts(const std::vector<std::pair<std::string, std::string>> &parts, const SendForm &form = {});
   void poll(); // accepts, reads and writes without blocking
   void close();
   // TS 24.582 clause 12: a listening endpoint that keeps listening when its connection ends (the peer closed it or it
@@ -116,6 +144,18 @@ public:
   void keep_listening();
   // Replaces the callbacks given to listen() or connect(): the communication now using the endpoint.
   void set_callbacks(Callbacks callbacks);
+  // RFC 4975 sections 5.4 and 7.3 with RFC 6135 section 4 (TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1
+  // 2.b, 7.1.2.1 2)b)): a listening endpoint whose peer is known from the SDP (its "a=path") takes a connection only
+  // when the first request on it is a SEND whose To-Path names this endpoint's session and whose From-Path names the
+  // peer's session (session matching by session-id); another first request is answered 481 (unless Failure-Report
+  // "no") and its connection closed, the listener waiting for the next one (refused_connections() counts them).
+  // Without it, the peer is learnt from the first request's From-Path. fingerprint: the "a=fingerprint" of the peer's
+  // SDP (RFC 4975 section 14.4, RFC 8122 section 5), which the certificate of an msrps connector must then have.
+  void expect_peer(const Uri &peer, const std::string &fingerprint = {});
+  std::size_t refused_connections() const;
+  // The connection alone ends; the listener, if there is one, waits for the next connection (TS 24.582 clause 12.1:
+  // the communication over a pre-established session ends, the session stays).
+  void disconnect();
   bool connected() const; // ready to send: connected, TLS handshake done, peer known
   bool secure() const;    // the connection runs over TLS and its handshake completed
   std::uint16_t port() const;

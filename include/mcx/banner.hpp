@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The OpenMCX startup banner, printed by every long-running OpenMCX program (OpenMCX, no 3GPP specification).
+// The OpenMCS startup banner, printed by every long-running OpenMCS program (OpenMCS, no 3GPP specification).
 #pragma once
 
 #include <iostream>
@@ -26,11 +26,11 @@ inline void print_banner(std::string_view program) {
     if (name.starts_with(prefix)) name.erase(0, prefix.size());
   log_program() = name;
   std::cerr << R"(
-  ___                   __  __  ______  __
- / _ \ _ __   ___ _ __ |  \/  |/ ___\ \/ /
-| | | | '_ \ / _ \ '_ \| |\/| | |    \  /
-| |_| | |_) |  __/ | | | |  | | |___ /  \
- \___/| .__/ \___|_| |_|_|  |_|\____/_/\_\
+  ___                   __  __  ____ ____
+ / _ \ _ __   ___ _ __ |  \/  |/ ___/ ___|
+| | | | '_ \ / _ \ '_ \| |\/| | |   \___ \
+| |_| | |_) |  __/ | | | |  | | |___ ___) |
+ \___/| .__/ \___|_| |_|_|  |_|\____|____/
       |_|
 )" << "  3GPP Release 19 "
             << program << " - MCX Services\n\n"

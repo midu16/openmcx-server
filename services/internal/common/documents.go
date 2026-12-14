@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // HTTP routes of the GMS and the CMS: group documents addressed by group ID, user profile documents, the bearer
@@ -10,6 +10,7 @@
 package common
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -40,12 +41,15 @@ type publicUser struct {
 	GroupCall    *GroupCallPolicy   `json:"group_call,omitempty"`
 	// <allow-takeover-functional-alias-other-user>.
 	FunctionalAliasTakeover bool `json:"functional_alias_takeover,omitempty"`
+	FunctionalAliasQuery    bool `json:"functional_alias_query,omitempty"`
 	FunctionalAliasBinding  bool `json:"functional_alias_binding,omitempty"`
 	MaxAffiliations         int  `json:"max_affiliations,omitempty"`
 	// <allow-request-affiliated-groups> and <allow-request-to-affiliate-other-users> (TS 24.484 tables 8.3.2.7-24
 	// and 8.3.2.7-25).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
 	AffiliateOthers         bool `json:"affiliate_others,omitempty"`
+	// <allow-recommend-to-affiliate-other-users> (table 8.3.2.7-26).
+	RecommendAffiliation bool `json:"recommend_affiliation,omitempty"`
 	// <allow-regroup> (TS 24.379 clause 16.2.2.2 step 3).
 	Regroup bool `json:"regroup,omitempty"`
 	// <allow-location-info-when-talking> (TS 24.484 clause 8.3.2.7).
@@ -59,12 +63,15 @@ type publicUser struct {
 	MCVideoID            string          `json:"mcvideo_id,omitempty"`
 	MCVideo              map[string]any  `json:"mcvideo,omitempty"`
 	Location             *LocationPolicy `json:"location,omitempty"`
+	// TS 24.484 clause 8.3.2.1 item 8g: the user profile's <MissionCriticalOrganization> (the system's organisation),
+	// which the servers send as <mc-org> (TS 24.379 clauses 6.3.3.1.12 and 6.3.3.1.23).
+	Organization string `json:"organization,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.10.2: the GMS routes of the group documents addressed by a group ID (retrieval, TS 24.481
 // clause 6.3.3.3; retrieval excluding members, clause 6.3.16.3; element, attribute and namespace fetch, clause
-// 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3), the group key routes and the internal group routes.
+// 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3), the group key routes and the internal temporary group route.
 func (svc *service) routesGMS(mux *http.ServeMux) {
 	svc.routesGroupKeys(mux)
 	mux.HandleFunc("GET /xcap-root/org.openmobilealliance.groups/global/byGroupID/{group}", svc.getGroupDocument)
@@ -78,7 +85,6 @@ func (svc *service) routesGMS(mux *http.ServeMux) {
 		}
 		svc.xcapGet(writer, request, target)
 	})
-	mux.HandleFunc("GET /internal/group", svc.getInternalGroup)
 	mux.HandleFunc("GET /internal/temporary-groups", svc.getInternalTemporaryGroups)
 }
 
@@ -87,22 +93,38 @@ func (svc *service) routesGMS(mux *http.ServeMux) {
 // the location user configuration data documents, the MCPTT UE configuration documents and the MCPTT, MCVideo and
 // MCData user profile documents (application unique IDs) and the internal user routes.
 func (svc *service) routesCMS(mux *http.ServeMux) {
+	documents := http.NewServeMux()
+	mux.HandleFunc("/xcap-root/", svc.checkCMSDocumentURI(svc.cmsNodes(documents)))
 	// The AUID "org.3gpp.mcptt.user-profile" (TS 24.484 clause 8.3.2.2) and the document
 	// mcptt-user-profile-<index>.xml (clause 8.3.1A).
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
-	mux.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
+	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
+	// TS 24.484 clauses 6.3.2.3, 6.3.4.3 and 6.3.5.3: documents stored and deleted by an administrator.
+	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, ueInitConfigAUID, mcpttUEConfigAUID, mcvideoUEConfigAUID,
+		mcdataUEConfigAUID} {
+		documents.HandleFunc("PUT /xcap-root/"+auid+"/users/{xui}/{document}", svc.putCMSDocument(auid))
+	}
+	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, ueInitConfigAUID,
+		mcpttUEConfigAUID, mcvideoUEConfigAUID, mcdataUEConfigAUID} {
+		documents.HandleFunc("DELETE /xcap-root/"+auid+"/users/{xui}/{document}", svc.deleteCMSDocument(auid))
+	}
+	documents.HandleFunc("DELETE /xcap-root/{auid}/global/{document}", svc.deleteServiceConfig)
 	mux.HandleFunc("GET /internal/user-profile", svc.getInternalUserProfile)
 	mux.HandleFunc("GET /internal/user", svc.getInternalUser)
 	mux.HandleFunc("GET /internal/functional-alias", svc.getInternalFunctionalAlias)
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.getMCVideoProfile)
-	mux.HandleFunc("PUT /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.putMCVideoProfile)
-	mux.HandleFunc("GET /xcap-root/org.3gpp.mcdata.user-profile/users/{mcdataID}/{document}", svc.getMCDataProfile)
-	// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: the global service configuration documents.
-	mux.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
-	mux.HandleFunc("GET /internal/service-config", svc.getInternalServiceConfig)
-	mux.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
-	// TS 24.484 clause 8.2.1A: the MCPTT UE configuration document of a user's UE.
-	mux.HandleFunc("GET /xcap-root/"+mcpttUEConfigAUID+"/users/{mcpttID}/{document}", svc.getMCPTTUEConfig)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.getMCVideoProfile)
+	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcvideo.user-profile/users/{mcvideoID}/{document}", svc.putMCVideoProfile)
+	documents.HandleFunc("GET /xcap-root/org.3gpp.mcdata.user-profile/users/{mcdataID}/{document}", svc.getMCDataProfile)
+	// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: the global service configuration documents, read by the users
+	// and the servers (clause 6.3.3.3) and replaced by an administrator (clause 6.3.4.3).
+	documents.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
+	documents.HandleFunc("PUT /xcap-root/{auid}/global/{document}", svc.putServiceConfig)
+	documents.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
+	documents.HandleFunc("GET /xcap-root/"+ueInitConfigAUID+"/users/{xui}/{document}", svc.getUEInitConfig)
+	// TS 24.484 clauses 8.2.1A, 9.2.1A and 10.2.1A: the UE configuration documents of a user's UE.
+	for auid := range ueConfigUsages {
+		documents.HandleFunc("GET /xcap-root/"+auid+"/users/{xui}/{document}", svc.getUEConfig(auid))
+	}
 	// TS 24.484 clause 6.3.13.3.2.2 step e: the entity tags of the documents of a configuration subscription.
 	mux.HandleFunc("GET /internal/configuration-document", svc.getInternalConfigurationDocument)
 }
@@ -240,7 +262,7 @@ func bearerDenied(writer http.ResponseWriter, withToken bool) {
 // TS 24.481 clause 6.3.3.3: the GMS answers a retrieval of a group document addressed by its group ID (TS 24.481
 // clause 7.2.10.2), reduced to what the authenticated identity may read (TS 24.481 clause 7.2.12.1).
 func (svc *service) getGroupDocument(writer http.ResponseWriter, request *http.Request) {
-	svc.serveGroupDocument(writer, request, true)
+	svc.serveGroupDocument(writer, request, request.PathValue("group"), true)
 }
 
 // ------------------------------------------------------------------------------
@@ -261,24 +283,54 @@ func (svc *service) postGroupDocument(writer http.ResponseWriter, request *http.
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "unsupported_gmop_request"})
 		return
 	}
-	svc.serveGroupDocument(writer, request, false)
+	svc.serveGroupDocument(writer, request, request.PathValue("group"), false)
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 6.3.14.3.1 and 6.3.16.3: an HTTP POST with a GMOP document at an address in the users tree: the
+// retrieval of the group document there without its members, else the forming of a temporary group.
+func (svc *service) postUsersTree(writer http.ResponseWriter, request *http.Request) {
+	raw, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 64<<10))
+	if err != nil {
+		writeJSON(writer, http.StatusRequestEntityTooLarge, map[string]string{"error": "too_large"})
+		return
+	}
+	request.Body = io.NopCloser(bytes.NewReader(raw))
+	exclude, err := gmopGetExcludingMemberList(raw)
+	if err != nil || !exclude || !strings.EqualFold(mediaType(request.Header.Get("Content-Type")), gmopMIME) {
+		svc.createTemporaryGroup(writer, request)
+		return
+	}
+	target, err := svc.usersTarget(request)
+	if err != nil {
+		writeXCAPError(writer, err)
+		return
+	}
+	id := "" // no such document
+	if target.doc != nil && target.selector == "" {
+		id = target.doc.ID
+	}
+	svc.serveGroupDocument(writer, request, id, false)
 }
 
 // ------------------------------------------------------------------------------
 // TS 24.481 clause 6.3.3.3 and clause 6.3.16.3: the GMS serves a group document, with or without its member list,
-// reduced by the authorization policy of TS 24.481 clause 7.2.12.1.
-func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http.Request, withList bool) {
-	claims, ok := svc.authenticateBearer(writer, request)
+// reduced by the authorization policy of TS 24.481 clause 7.2.12.1; an MCS server of the authorized MCS server list
+// reads all of it.
+func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http.Request, id string, withList bool) {
+	claims, server, ok := svc.groupReader(writer, request)
 	if !ok {
 		return
 	}
-	group, ok := svc.group(request.PathValue("group"))
+	group, ok := svc.group(id)
 	if !ok {
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
 	// The owner and the managers of a document read all of it (TS 24.481 clause 7.2.12.1).
-	if doc, stored := svc.documentOf(group.ID); stored && svc.mayManage(claims.MCPTTID, doc) && withList {
+	doc, stored := svc.documentOf(group.ID)
+	manages := stored && (server || svc.mayManage(claims.MCPTTID, doc))
+	if manages && withList {
 		writeDocument(writer, request, doc.XML, groupDocumentMIME)
 		return
 	}
@@ -295,11 +347,14 @@ func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http
 			readable = onlyMembers(expanded, func(id string) bool { return id == claims.MCPTTID || (id != "" && slices.Contains(own, id)) })
 		}
 	}
+	if manages {
+		readable, ok = group, true
+	}
 	if !ok {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 		return
 	}
-	raw, err := groupDocument(readable, withList)
+	raw, err := svc.cfg.groupDocument(readable, withList)
 	if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 		return
@@ -330,6 +385,10 @@ func (svc *service) getUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	if user, known := svc.siteUser("mcptt_id", id); known && !profileDocumentAddressed(request.PathValue("document"), user) {
+		if raw, ok := svc.furtherProfileNamed(mcpttProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, raw, userProfileMIME)
+			return
+		}
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
 		return
 	}
@@ -356,10 +415,15 @@ func (svc *service) userProfileDocument(id string) ([]byte, int) {
 	if !ok {
 		return nil, http.StatusNotFound
 	}
+	if svc.mcpttProfileDeleted(user) {
+		return nil, http.StatusNotFound
+	}
 	if stored, updated := svc.uploadedProfile(user); updated {
 		return stored, http.StatusOK
 	}
-	raw, err := xml.Marshal(svc.servedProfileXML(user))
+	doc := svc.servedProfileXML(user).completed(user)
+	doc.Preselected = svc.generatedPreselected(mcpttProfileAUID, user)
+	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, http.StatusInternalServerError
 	}
@@ -382,22 +446,27 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	id := request.PathValue("mcpttID")
-	if !svc.configManager(claims.MCPTTID) {
+	if !svc.mayStoreDocument(request, claims) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	if err := profileNameConstraint(request.PathValue("document"), "mcptt-user-profile-"); err != nil {
+		writeXCAPError(writer, err)
 		return
 	}
 	user, known := svc.siteUser("mcptt_id", id)
 	if known && !profileDocumentAddressed(request.PathValue("document"), user) {
-		// One MCPTT user profile document per user, at its index (TS 24.484 clause 8.3.2.8).
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": http.StatusText(http.StatusNotFound)})
+		request.SetPathValue("xui", id)
+		svc.putCMSDocument(mcpttProfileAUID)(writer, request) // a further profile of the user
 		return
 	}
 	current, status := svc.userProfileDocument(id)
-	if status != http.StatusOK {
+	created := known && status == http.StatusNotFound // deleted before (cms_documents.go)
+	if status != http.StatusOK && !created {
 		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
 		return
 	}
-	if match := request.Header.Get("If-Match"); match != "" && match != "*" && match != documentETag(current) {
+	if match := request.Header.Get("If-Match"); match != "" && (created || match != "*" && match != documentETag(current)) {
 		writeJSON(writer, http.StatusPreconditionFailed, map[string]string{"error": "precondition_failed"})
 		return
 	}
@@ -416,6 +485,9 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 	err = schemaError(userProfileSchema.validate(raw))
 	if err == nil {
 		err = profileConstraints(raw, id, profileDocumentName(user.profileIndex()))
+	}
+	if err == nil {
+		err = svc.preselectedConstraint(mcpttProfileAUID, user, profileDocumentName(user.profileIndex()), raw)
 	}
 	if err != nil {
 		svc.logEvent("user_profile_refused", map[string]any{"user_id": id, "by": claims.MCPTTID, "error": err.Error()})
@@ -456,8 +528,18 @@ func (svc *service) putUserProfile(writer http.ResponseWriter, request *http.Req
 		return
 	}
 	svc.mu.Unlock()
+	if err := svc.setStoredDocument(cmsDocumentKey(mcpttProfileAUID, id, ""), nil); err != nil {
+		svc.logEvent("user_profile_save_failed", map[string]any{"user_id": id, "error": err.Error()})
+		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage_unavailable"})
+		return
+	}
+	svc.reportSettingsWithoutEffect(mcpttProfileAUID+" "+id, claims.MCPTTID, raw, generated)
 	svc.logEvent("user_profile_updated", map[string]any{"user_id": id, "by": claims.MCPTTID})
 	writer.Header().Set("ETag", documentETag(raw))
+	if created {
+		writer.WriteHeader(http.StatusCreated)
+		return
+	}
 	writer.WriteHeader(http.StatusOK)
 }
 
@@ -565,6 +647,37 @@ func (svc *service) internalAuthorized(request *http.Request) bool {
 }
 
 // ------------------------------------------------------------------------------
+// TS 24.482 annex A.2.1.3: the header field with which an HTTP client in a network entity names itself.
+const assertedIdentityHeader = "X-3GPP-Asserted-Identity"
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 6.2.5.1: the authorized MCS server list of the GMS: the public service identities of this system's
+// MCPTT, MCVideo and MCData servers.
+func (cfg Config) authorizedMCSServers() []string {
+	servers := []string{cfg.ServiceURI, cfg.MCVideoService.ServiceURI, cfg.MCDataService.ServiceURI}
+	return slices.DeleteFunc(servers, func(uri string) bool { return uri == "" })
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.482 annex A.2.3: the sender of a request for a group document: the user of its bearer access token, else the
+// MCS server its X-3GPP-Asserted-Identity header field names (server). Any client of the GMS could send that header
+// field: it is taken only with the credentials of this system's servers, and for an identity of the authorized MCS
+// server list; otherwise the answer is 403.
+func (svc *service) groupReader(writer http.ResponseWriter, request *http.Request) (claims TokenClaims, server, ok bool) {
+	asserted := request.Header.Values(assertedIdentityHeader)
+	if _, bearer := bearerToken(request.Header.Get("Authorization")); bearer || len(asserted) == 0 {
+		claims, ok = svc.authenticateBearer(writer, request)
+		return claims, false, ok
+	}
+	identity := strings.Trim(strings.TrimSpace(asserted[0]), `"`)
+	if len(asserted) > 1 || !svc.internalAuthorized(request) || !slices.Contains(svc.cfg.authorizedMCSServers(), identity) {
+		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "not_an_authorized_mcs_server"})
+		return TokenClaims{}, false, false
+	}
+	return TokenClaims{}, true, true
+}
+
+// ------------------------------------------------------------------------------
 // Helper: answers 401 to a request of the internal interface without the server client credentials.
 func (svc *service) requireInternal(writer http.ResponseWriter, request *http.Request) bool {
 	if svc.internalAuthorized(request) {
@@ -573,39 +686,6 @@ func (svc *service) requireInternal(writer http.ResponseWriter, request *http.Re
 	writer.Header().Set("WWW-Authenticate", `Basic realm="mcx-internal"`)
 	writeJSON(writer, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 	return false
-}
-
-// ------------------------------------------------------------------------------
-// Helper: the internal interface serves a group with its document version and entity tag to the MC service servers.
-func (svc *service) getInternalGroup(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
-		return
-	}
-	id := request.URL.Query().Get("id")
-	group, ok := svc.group(id)
-	if !ok {
-		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
-		return
-	}
-	// The document version lets the servers and the subscription front notice changes.
-	raw, err := json.Marshal(group)
-	var out map[string]any
-	if err == nil {
-		err = json.Unmarshal(raw, &out)
-	}
-	if err != nil {
-		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
-		return
-	}
-	out["document_version"] = svc.groupVersion(id)
-	// The entity tag of the complete document (RFC 4825 section 8.5), as xcap-diff carries it (TS 24.481 clause
-	// 6.3.13.3.3).
-	if svc.groupDocs != nil {
-		if doc, ok := svc.documentOf(id); ok {
-			out["document_etag"] = documentETag(doc.XML)
-		}
-	}
-	writeJSON(writer, http.StatusOK, out)
 }
 
 // ------------------------------------------------------------------------------
@@ -625,12 +705,25 @@ func (svc *service) getInternalUser(writer http.ResponseWriter, request *http.Re
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	// The rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
-	user = svc.effectiveUser(user)
-	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: user.profileIndex(), MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
-		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
-		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers,
-		Regroup: user.Regroup, LocationWhenTalking: user.LocationWhenTalking, TriggerRemoteFloorRequest: user.TriggerRemoteFloorRequest, RemoteGroupSelection: user.RemoteGroupSelection, MCDataID: user.MCDataID, MCData: user.MCData, MCVideoID: user.MCVideoID, MCVideo: user.MCVideo, Location: user.Location})
+	// The rights of the documents an administrator stored or deleted (TS 24.484 clauses 6.3.4.3 and 6.3.5.3).
+	// The profile the client selected is the active one of the service whose server asks.
+	auid, selected := mcpttProfileAUID, selectedProfileIndex(request)
+	if request.URL.Query().Get("mcdata_id") != "" {
+		auid = mcdataProfileAUID
+	}
+	if request.URL.Query().Get("mcvideo_id") != "" {
+		auid = mcvideoProfileAUID
+	}
+	_, active := svc.activeProfile(auid, user, selected)
+	regroup := svc.mcdataRegroup(user, selected)
+	user = svc.effectiveUserWith(user, map[string]*int{auid: selected})
+	if request.URL.Query().Get("mcdata_id") != "" {
+		user.Regroup = regroup // one record, two services
+	}
+	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: active, MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
+		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
+		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers, RecommendAffiliation: user.RecommendAffiliation,
+		Regroup: user.Regroup, LocationWhenTalking: user.LocationWhenTalking, TriggerRemoteFloorRequest: user.TriggerRemoteFloorRequest, RemoteGroupSelection: user.RemoteGroupSelection, MCDataID: user.MCDataID, MCData: user.MCData, MCVideoID: user.MCVideoID, MCVideo: user.MCVideo, Location: user.Location, Organization: svc.cfg.organization()})
 }
 
 // ------------------------------------------------------------------------------

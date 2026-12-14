@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Group provisioning by MCX Admin through the GMS: an internal interface that stores a group as an XCAP write of
@@ -65,7 +65,7 @@ func (svc *service) listProvisionedGroups(writer http.ResponseWriter, request *h
 		if _, stored := out[group.ID]; stored {
 			continue
 		}
-		if raw, err := groupDocument(group, true); err == nil {
+		if raw, err := svc.cfg.groupDocument(group, true); err == nil {
 			provisioned := group
 			out[group.ID] = provisionedGroup{ID: group.ID, ETag: documentETag(raw), Group: &provisioned}
 		}
@@ -93,7 +93,7 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": "a group in the site.json form, whose id is the id parameter"})
 		return
 	}
-	raw, err := groupDocument(group, true)
+	raw, err := svc.cfg.groupDocument(group, true)
 	if err != nil {
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -126,7 +126,7 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 		version = previous.Version + 1 // created again after a deletion
 	default:
 		if configured, ok := svc.cfg.groupByID(id); ok {
-			if rendered, err := groupDocument(configured, true); err == nil && bytes.Equal(rendered, raw) {
+			if rendered, err := svc.cfg.groupDocument(configured, true); err == nil && bytes.Equal(rendered, raw) {
 				writeJSON(writer, http.StatusOK, map[string]any{"id": id, "version": 0, "etag": documentETag(raw), "changed": false})
 				return
 			}
@@ -139,7 +139,11 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 	}
 	doc := &storedGroupDocument{ID: id, Owner: owner, Document: name, XML: raw, Version: version}
 	svc.groupDocs.groups[id] = doc
-	if err := svc.saveDocumentLocked(doc); err != nil {
+	err = svc.saveDocumentLocked(doc)
+	if err == nil {
+		err = svc.updateRegroupMarksLocked(group)
+	}
+	if err != nil {
 		writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "storage unavailable"})
 		return
 	}

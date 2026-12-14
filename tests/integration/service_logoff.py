@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Service authorisation limit, log-off and the end of a binding, on the wire; run inside the lab's network with a
@@ -66,8 +66,9 @@ def access_token(cfg):
 
     # ------------------------------------------------------------------------------
     def call(method, url, data=None):
+        # Accept: application/json: the IdMS's request ID, not its sign-in form (TS 24.482 clause 6.3.1 item 2).
         request = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode() if data else None,
-                                         method=method)
+                                         method=method, headers={"Accept": "application/json"})
         try:
             with opener.open(request, timeout=10) as response:
                 return response.status, response.headers, response.read()
@@ -164,7 +165,7 @@ def main():
     try:
         cfg = json.loads(pathlib.Path(args.config).read_text())
         token = access_token(cfg)
-        # The MC client ID the OpenMCX IdMS bound to the token (mc_client_id, the account's first one; client_id is the
+        # The MC client ID the OpenMCS IdMS bound to the token (mc_client_id, the account's first one; client_id is the
         # OAuth client, TS 33.180 table B.2.2.2-1); a server refuses another one in the PUBLISH (TS 24.379 clause
         # 7.3.3 step 6).
         payload = token.split(".")[1]

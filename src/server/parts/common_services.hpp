@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// What the MC servers read from the common services: a document of the GMS or CMS (their OpenMCX internal
+// What the MC servers read from the common services: a document of the GMS or CMS (their OpenMCS internal
 // interface), and the check of access tokens against IdMS's keys. Shared by the MCPTT and MCVideo servers (McServer)
 // and the MCData server (DataServer).
 //
@@ -22,6 +22,18 @@ namespace mcx {
 // Helper: GET of a document from the internal interface of the common service of the given role ("gms", "cms", ...)
 // in the configuration's "common" section, authenticated as this server.
 Json common_document(const HttpClient &http, const Json &common, const std::string &role, const std::string &path);
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 5.2A, 6.2.4 and 6.3.3.2.3: the answer of the GMS to this MCS server's HTTP GET of a group document
+// by its group ID (the XCAP URI of clause 7.2.10.2). As an HTTP client in a network entity the server names itself in
+// the X-3GPP-Asserted-Identity header field (TS 24.482 annex A.2.1.3), by its public service identity, which the GMS
+// has in its authorized MCS server list (clause 6.2.5.1); the server's credentials let the GMS trust it.
+HttpResponse group_document_response(const HttpClient &http, const Json &common, const std::string &identity,
+                                     const std::string &group);
+
+//------------------------------------------------------------------------------
+// Helper: the group read from that answer (parse_group_document); throws when the GMS does not give the document.
+Json group_from(const HttpResponse &response);
 
 //------------------------------------------------------------------------------
 // TS 33.180 annex B.11.2: the MC server's check of access tokens (RFC 7519) against IdMS's JWKS (oidc_jwks), fetched
@@ -46,12 +58,12 @@ private:
 
 //------------------------------------------------------------------------------
 // TS 33.180 clause 5.1.2 with TS 24.379 clause 7.3.3 (TS 24.282 clause 7.3.3): the claims of the access token of a
-// service authorisation (AccessTokens::verify), or none. A token of OpenMCX's IdMS (it has "mc_id") binds the
+// service authorisation (AccessTokens::verify), or none. A token of OpenMCS's IdMS (it has "mc_id") binds the
 // asserted public user identity ("sip_uri") and the client ("mc_client_id") as well.
 std::optional<Json> service_claims(AccessTokens &tokens, const std::string &token, const ServiceProfile &svc,
                                    const std::string &asserted, const std::string &client_id);
 
 //------------------------------------------------------------------------------
-// Helper: an access token of OpenMCX's IdMS, with its binding claims (service_claims).
+// Helper: an access token of OpenMCS's IdMS, with its binding claims (service_claims).
 bool openmcx_token(const Json &claims);
 } // namespace mcx

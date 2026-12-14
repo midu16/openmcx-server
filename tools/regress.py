@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Lab tooling: runs the integration scenarios of the lab matrix below. It implements no 3GPP
@@ -36,14 +36,14 @@ Examples:
   tools/regress.py --image openmcx:0.72 --client-image openmcx-client:0.72 --select mcdata --tls
   tools/regress.py --image openmcx:0.72 --client-image openmcx-client:0.72 --select smoke,mcdata --duration 4h   # soak
   tools/regress.py --image openmcx-all:0.72 --client-image openmcx-client:0.72 --select smoke \
-      --android ../openmcx-client --android-select =base                # then the Android client's units
+      --android ../openmcs-client --android-select =base                # then the Android client's units
 
---android CLIENT_TREE runs, after these labs, the Android client's regression of that openmcx-client checkout
+--android CLIENT_TREE runs, after these labs, the Android client's regression of that openmcs-client checkout
 (android/tools/regress.py) against the same server image, this checkout's fixture generator and SIP core image, with
 the client image as its Linux peer; its summary is included in summary.json and summary.md, and a failure there fails
 the run.
 
-The client image is built from the openmcx-client repository (linux/tools/build-image).
+The client image is built from the openmcs-client repository (linux/tools/build-image).
 """
 
 import argparse
@@ -97,6 +97,16 @@ def lab(name, kind, flags, scenarios, tags, call_types=False, no_payload=False):
 # the IP connectivity labs (its tunnel limits), and --priority needs --floor-queue.
 LABS = [
     lab('smoke', 'single', [], ['prearranged_scenario'], ['smoke', 'mcptt']),
+    # TS 33.203 clause O.2.1: the SIP core asks the clients for no certificate ("sip_core": {"client_certificates":
+    # "none"}): they register by SIP digest (annex N) under its access name and make a group call; the servers' side of
+    # the SIP core stays mutually authenticated (digest_access_scenario.py).
+    lab(
+        'digest-access',
+        'single',
+        ['--no-client-certificates'],
+        ['digest_access_scenario', 'sip_negative_scenario', 'prearranged_scenario'],
+        ['mcptt', 'digest'],
+    ),
     # MBMS delivery of group call speech over a pre-activated bearer (TS 24.379 clause 14, TS 24.380 clause 10):
     # three clients over the MBMS subchannel, one by unicast, clear and with media protected by the GMK.
     lab('multicast', 'single', ['--multicast'], ['multicast_scenario'], ['mcptt', 'multicast']),
@@ -171,7 +181,7 @@ LABS = [
         ['mcdata_sds_scenario', 'outbound_flow_scenario'],
         ['smoke', 'mcdata'],
     ),
-    # mcx-agent, the MCData plumbing for AI agents (openmcx-client agent/): client-a runs as the agent with the chat
+    # mcx-agent, the MCData plumbing for AI agents (openmcs-client agent/): client-a runs as the agent with the chat
     # bot and the alias front-desk, client-c chats with it. Needs the openmcx-agent image as --client-image; with a
     # plain client image the scenario reports itself skipped.
     lab('mcdata-agent', 'single', ['--private-call', '--mcdata'], ['mcdata_agent_scenario'], ['agent', 'mcdata']),
@@ -214,6 +224,38 @@ LABS = [
         ],
         ['mcptt', 'mcdata', 'failure'],
     ),
+    # TS 24.379 clauses 9.2.2.2.3 and 9.2.2.2.9: client-a, with <allow-request-to-affiliate-other-users>, changes the
+    # affiliations of a user of its own participating server and of one of the other (passed on); the others' 403 and
+    # an unknown target's 404 (raw PUBLISH from the clients' containers).
+    lab(
+        'affiliation-other-split',
+        'single',
+        ['--split', '--remote-affiliation'],
+        ['affiliation_other_scenario'],
+        ['mcptt', 'split', 'failure'],
+    ),
+    # TS 24.282 clauses 8.3.2.3, 8.3.2.4, 8.3.2.5 and 8.3.2.8: client-a, with <allow-request-affiliated-groups> and
+    # <allow-request-to-affiliate-other-users> in its MCData user profile, subscribes to client-c's affiliation status,
+    # changes it in mandatory mode and asks client-c in negotiated mode; the others' 403 and an unknown target's 404
+    # (the Linux client's commands, raw requests for the refusals; verify_mcdata_affiliation_other.py over TCP).
+    lab(
+        'affiliation-other-mcdata',
+        'single',
+        ['--mcdata', '--remote-affiliation'],
+        ['affiliation_other_scenario'],
+        ['mcdata', 'failure'],
+    ),
+    # TS 24.282 clauses 8.3.2.9 and 8.3.2.10: the same on separate MCData servers, the target (client-d) served by the
+    # other participating server than client-a: the PUBLISH, the SUBSCRIBE with its NOTIFY requests and the MESSAGE of
+    # negotiated mode forwarded by mcdata-part-1 and mcdata-server to mcdata-part-2
+    # (verify_mcdata_affiliation_split.py over TCP, at mcdata-server).
+    lab(
+        'affiliation-other-mcdata-split',
+        'single',
+        ['--mcdata', '--split-mcdata', '--remote-affiliation'],
+        ['affiliation_other_scenario'],
+        ['mcdata', 'split', 'failure'],
+    ),
     # TS 24.379 clause 8, TS 24.380 clause 9: a pre-established session (with ICE) set up, modified and released by
     # either side; group and private calls over it by REFER, and a terminating call received over it (--priority: its
     # emergency state set and cancelled, PE-10).
@@ -223,6 +265,32 @@ LABS = [
         ['--pre-established', '--private-call', '--priority'],
         ['pre_established_scenario'],
         ['mcptt', 'pre-established'],
+    ),
+    # The same with separate participating and controlling servers (TS 24.379 clauses 10.1.1.3.1.2, 11.1.1.3.1.2,
+    # 6.3.2.2.5.3; TS 24.380 clause 9.3.2): mcptt-part-1 keeps client-a's session and relays its calls to mcptt-server
+    # (verify_pre_established_split.py over TCP, at mcptt-part-1).
+    lab(
+        'pre-established-split',
+        'single',
+        ['--split', '--pre-established', '--private-call', '--priority'],
+        ['pre_established_scenario'],
+        ['mcptt', 'pre-established', 'split'],
+    ),
+    # TS 24.379 clauses 17.3.2.2.1, 17.3.3.2.1 and 17.3.4.2.1: ad hoc group calls over a pre-established session (by
+    # list and by criteria), their release and the rejoin over the session (needs a client with these REFERs).
+    lab(
+        'adhoc-pre-established',
+        'single',
+        ['--pre-established', '--private-call', '--adhoc'],
+        ['adhoc_pre_established_scenario'],
+        ['mcptt', 'pre-established', 'adhoc'],
+    ),
+    lab(
+        'adhoc-pre-established-split',
+        'single',
+        ['--split', '--pre-established', '--private-call', '--adhoc'],
+        ['adhoc_pre_established_scenario'],
+        ['mcptt', 'pre-established', 'adhoc', 'split'],
     ),
     # TS 24.282 clause 18.3, TS 24.582 clause 12: MCData pre-established sessions set up, modified and released by
     # either side; one-to-one and group standalone SDS and SDS sessions over them by REFER, and communications offered
@@ -244,9 +312,31 @@ LABS = [
         ['mcdata_pre_established_scenario'],
         ['mcdata', 'pre-established', 'protected'],
     ),
+    # The same with separate participating and controlling MCData servers (TS 24.282 clause 18.3 with clause 9.2.5):
+    # mcdata-part-1 and mcdata-part-2 keep the sessions and pass the communications the clients start over them on to
+    # mcdata-server; those offered to a client go on demand (verify_mcdata_pre_established.py --split over TCP, at
+    # mcdata-part-1).
+    lab(
+        'mcdata-pre-established-split',
+        'single',
+        ['--private-call', '--mcdata', '--split-mcdata', '--mcdata-pre-established'],
+        ['mcdata_pre_established_scenario'],
+        ['mcdata', 'pre-established', 'split'],
+    ),
     # TS 24.379 clauses 6.3.5.2, 6.3.5.3, 6.3.8.2 and 10.1.1.4.2: group calls refused by the group document and its
     # call policy (warnings 115, 119, 121 and 112).
     lab('group-admission', 'single', ['--admission-groups'], ['group_admission_scenario'], ['mcptt', 'failure']),
+    # TS 24.379 clause 6.3.3.3 (TS 24.481 clause 7.2.4.2): the acknowledged group call: timer TNG1 stopped by the
+    # required member's answer, its expiry and the member's refusal with the actions "proceed" (200 with warning 111,
+    # the SIP INFO request with the <non-acknowledged-user> list) and "abandon" (warning 112, BYE and CANCEL)
+    # (verify_acknowledged_call.py over TCP).
+    lab(
+        'acknowledged-call',
+        'single',
+        ['--acknowledged-groups'],
+        ['acknowledged_call_scenario'],
+        ['mcptt', 'failure'],
+    ),
     # TS 24.379 clauses 7.2.1 and 7.3.2: the clients authorise in their REGISTER; the SIP core's third-party REGISTER
     # takes it to the MCPTT server.
     lab(
@@ -273,6 +363,15 @@ LABS = [
         ['--register-auth', '--mcvideo'] + KEYS + ['--xml-protection', '--integrity-protection', '--token-ttl', '120'],
         ['register_authorisation_scenario'],
         ['mcptt', 'mcdata', 'mcvideo', 'common', 'protected'],
+    ),
+    # TS 33.310 clauses 6.3.1, 7.1 and 7.6: every certificate of the lab CA names a CRL distribution point served
+    # over HTTP; the programs fetch its CRL, and (TLS) the MCPTT server refuses the client certificate it revokes.
+    lab(
+        'crl-distribution-point',
+        'single',
+        ['--crl-distribution-point', '--private-call', '--mcdata'],
+        ['crl_distribution_point_check', 'prearranged_scenario', 'mcdata_sds_scenario'],
+        ['crl', 'security', 'mcptt', 'mcdata'],
     ),
     lab(
         'smoke-mcvideo',
@@ -315,7 +414,32 @@ LABS = [
         ['mcvideo', 'protected'],
     ),
     lab('mcvideo-regroup', 'single', ['--mcvideo'], ['mcvideo_regroup_scenario'], ['mcvideo']),
+    # TS 24.281 clauses 9.2.1.4.1.2 and 9.2.1.5, TS 24.581 clause 6.5: south controlled by mcvideo-south, which is the
+    # non-controlling MCVideo function of south in the calls on temporary groups of north and south; combined and split.
+    lab(
+        'mcvideo-temporary-group-merge',
+        'single',
+        ['--mcvideo', '--regroup', '--mcvideo-temporary-merge'],
+        ['mcvideo_temporary_group_merge_scenario'],
+        ['mcvideo', 'regroup'],
+    ),
+    lab(
+        'mcvideo-temporary-group-merge-split',
+        'single',
+        ['--split', '--mcvideo', '--regroup', '--mcvideo-temporary-merge'],
+        ['mcvideo_temporary_group_merge_scenario'],
+        ['mcvideo', 'regroup', 'split'],
+    ),
     lab('mcvideo-functional-alias', 'single', ['--mcvideo'], ['mcvideo_functional_alias_scenario'], ['mcvideo']),
+    # TS 24.281 clause 20.2.2.2.10: the serving servers pass a subscription to the users of an alias on to
+    # mcvideo-server, which owns the aliases, and relay its answer and NOTIFYs.
+    lab(
+        'mcvideo-functional-alias-split',
+        'single',
+        ['--split', '--mcvideo'],
+        ['mcvideo_functional_alias_scenario'],
+        ['mcvideo', 'split'],
+    ),
     lab('mcvideo-group-selection', 'single', ['--mcvideo'], ['mcvideo_group_selection_scenario'], ['mcvideo']),
     lab(
         'mcvideo-location',
@@ -352,6 +476,15 @@ LABS = [
         ['mcvideo', 'protected'],
     ),
     lab('call-types', 'single', ['--private-call', '--broadcast', '--chat', '--adhoc'], [], ['mcptt'], call_types=True),
+    # TS 24.379 clause 17.3.2.1.2 step 7 ii: ad hoc group calls commenced automatically by local policy
+    # (mcptt.adhoc_call.auto_commencement): every invitee's INVITE has Answer-Mode Auto (verify_adhoc_call.py).
+    lab(
+        'adhoc-auto-commencement',
+        'single',
+        ['--private-call', '--broadcast', '--chat', '--adhoc', '--adhoc-auto-commencement'],
+        ['adhoc_call_scenario'],
+        ['mcptt'],
+    ),
     # TS 24.379 clauses 17.2.2.1.1 step 10 c) iii), 17.4.2.2 step 11 and 17.4.2.1.1 step 4 d) with TS 33.180 clauses
     # 5.7 and 7.3: end-to-end protected ad hoc group calls, their speech under the GMK of the preconfigured group the
     # controlling function names in <preconfigured-group-id>; floor control under each user's CSK (clause 9.4.2).
@@ -361,6 +494,15 @@ LABS = [
         # The groups of call-types (--broadcast's user-broadcast group is AH-18's other group).
         ['--private-call', '--broadcast', '--chat', '--adhoc', '--protected', '--key-parameters-iei', '0x79'],
         ['adhoc_call_scenario'],
+        ['mcptt', 'protected'],
+    ),
+    # TS 33.180 clauses 7.3.4 and 7.3.5: protected group-broadcast and user-broadcast calls, their speech under the
+    # broadcast group's own GMK, which each receiver subscribes to on the invitation (TS 24.481 clause 6.3.13.2.1).
+    lab(
+        'broadcast-protected',
+        'single',
+        ['--broadcast'] + KEYS,
+        ['protected_broadcast_scenario'],
         ['mcptt', 'protected'],
     ),
     lab(
@@ -408,14 +550,28 @@ LABS = [
         ['functional_alias_scenario'],
         ['mcptt', 'split'],
     ),
+    # --pre-established: the announced transfer over the requester's pre-established session (PS-18).
     lab(
-        'private-services', 'single', ['--private-call', '--private-services'], ['private_services_scenario'], ['mcptt']
+        'private-services',
+        'single',
+        ['--private-call', '--private-services', '--pre-established'],
+        ['private_services_scenario'],
+        ['mcptt'],
     ),
     # TS 24.380 clauses 14.2.5, 14.3.5, 6.3.5.2.2 and 6.2.4.2.2: calls set up with an implicit floor request.
     lab(
         'implicit-floor',
         'single',
         ['--private-call', '--chat', '--adhoc', '--priority'],
+        ['implicit_floor_scenario'],
+        ['mcptt'],
+    ),
+    # TS 24.380 clauses 14.2.4 and 14.3.4: the same with the clients offering "mc_granted" and the server granting an
+    # implicit floor request by it in the 200 (OK) when the floor is free (mcptt.implicit_grant_in_answer).
+    lab(
+        'implicit-floor-granted',
+        'single',
+        ['--private-call', '--chat', '--adhoc', '--priority', '--grant-in-answer'],
         ['implicit_floor_scenario'],
         ['mcptt'],
     ),
@@ -439,11 +595,29 @@ LABS = [
         ['mcptt', 'split', 'location'],
     ),
     lab('regroup', 'single', ['--regroup'], ['regroup_scenario', 'temporary_group_scenario'], ['mcptt']),
+    # TS 24.379 clauses 10.1.1.4.1.2 and 10.1.1.5, TS 24.380 clause 6.5: south controlled by mcptt-south, which is the
+    # non-controlling function of south in the calls on temporary groups of north and south; combined and split. With
+    # floor request queues: the active queue of a joined call moves to the controlling function (clause 6.5.2.3.3).
+    lab(
+        'temporary-group-merge',
+        'single',
+        ['--regroup', '--temporary-merge', '--floor-queue'],
+        ['temporary_group_merge_scenario'],
+        ['mcptt', 'regroup'],
+    ),
+    lab(
+        'temporary-group-merge-split',
+        'single',
+        ['--split', '--regroup', '--temporary-merge', '--floor-queue'],
+        ['temporary_group_merge_scenario'],
+        ['mcptt', 'regroup', 'split'],
+    ),
     # RFC 4825 section 8.2.5 with TS 24.481 clause 7.2.4 and TS 24.484 clause 8.3.2.3: schema validation of the documents.
+    # With a KMS: the clients' group documents have no protection elements, so these groups are protected (clause 7.2.8).
     lab(
         'group-management',
         'single',
-        ['--group-management'],
+        ['--group-management'] + KEYS,
         ['group_management_scenario', 'xcap_schema_scenario'],
         ['mcptt', 'common'],
     ),
@@ -492,6 +666,23 @@ LABS = [
         ['mcdata_group_subscription_scenario'],
         ['common', 'mcdata'],
     ),
+    # TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3: the MC servers follow their service configuration documents, which
+    # an administrator replaces (clause 6.3.4) while they run.
+    lab(
+        'service-config',
+        'single',
+        ['--private-call', '--mcdata', '--mcvideo', '--group-management'],
+        ['service_config_scenario'],
+        ['common', 'mcdata', 'mcptt', 'mcvideo'],
+    ),
+    # TS 24.484 and TS 24.481: the settings of the stored documents change what the servers and the client do.
+    lab(
+        'stored-settings',
+        'single',
+        ['--private-call', '--priority', *KEYS, '--mcdata', '--mcvideo', '--group-management'],
+        ['stored_settings_scenario'],
+        ['common', 'mcdata', 'mcptt', 'mcvideo'],
+    ),
     # TS 24.481 clause 6.3.13.2.2: the MCData server subscribing to group documents.
     lab(
         'group-management-mcdata',
@@ -530,6 +721,29 @@ LABS = [
     # is answered without it and its floor control messages, with its own SSRC, are taken (nomux_floor_scenario.py
     # with nomux_probe.py); with the server offering without it (mcptt.offer_floor_ssrc false), the invited clients'
     # floor control with their own SSRC under their CSK (TS 33.180 clause 9.4.2, RFC 7714 section 9.4).
+    # RFC 4961 (media.latching): client-b offers and answers with a media address it cannot be reached at, as behind
+    # a NAT. With latching the server learns its address from its packets (its keepalives first, RFC 6263), in the
+    # clear and with protected floor control and media (the SRTCP under the CSK authenticates the source); without,
+    # the server refuses its SDP and the call goes on without it (media_latching_scenario.py).
+    lab(
+        'media-latching',
+        'single',
+        ['--media-latching', '--unreachable-client'],
+        ['media_latching_scenario'],
+        ['mcptt', 'media-nat'],
+    ),
+    lab(
+        'media-latching-protected',
+        'single',
+        ['--media-latching', '--unreachable-client'] + KEYS,
+        ['media_latching_scenario'],
+        ['mcptt', 'media-nat'],
+    ),
+    lab('media-latching-off', 'single', ['--unreachable-client'], ['media_latching_scenario'], ['mcptt', 'media-nat']),
+    # RTP loss and reordering (the host's sch_netem on the server's speech towards the clients): client-b decodes in
+    # order and conceals the losses (media.reorder_ms, the default); client-c, with media.reorder_ms 0, shows what
+    # the network did (media_netem_scenario.py).
+    lab('media-netem', 'single', ['--media-netem'], ['media_netem_scenario'], ['mcptt', 'netem']),
     lab('nomux-floor', 'single', ['--private-call'], ['nomux_floor_scenario'], ['mcptt']),
     lab(
         'nomux-protected',
@@ -550,6 +764,9 @@ LABS = [
     # TS 33.180 clauses 9.4.2 and 9.4.5: a participating function's relay refuses a floor SSRC it may not send with
     # under the client's CSK (488 before relaying).
     lab('split-ssrc', 'single', ['--split'] + KEYS, ['split_ssrc_scenario'], ['mcptt', 'protected', 'split']),
+    # TS 33.180 clauses 5.7.1, 5.7.2 and 7.4.2: a new GMK of the group during a protected group call; each receiver
+    # opens a packet under the GMK its MKI names, so the talker's packets under the old GMK, late, are not lost.
+    lab('gmk-rekey-call', 'single', KEYS, ['gmk_rekey_call_scenario'], ['mcptt', 'protected']),
     # RFC 3711 section 3.4: a call held during an announced transfer goes on under a downloaded CSK with its SRTCP
     # index (TS 33.180 clause 5.8.2).
     lab(
@@ -558,6 +775,34 @@ LABS = [
         # The key download needs XML protection (McServer::send_csk_download).
         ['--private-call', '--private-services'] + KEYS + ['--xml-protection'],
         ['held_rekey_scenario'],
+        ['mcptt', 'protected'],
+    ),
+    # TS 33.180 clauses 9.2.1.2 and 9.2.1.4, annex E.6.10: with a two-minute KMS key period the CSKs expire at its end
+    # and are renewed before: by the server's key download with confidentiality protection (TS 24.379 and TS 24.281
+    # clause 7.3.7), by the client's renewed service authorisation with integrity protection only (clause 7.2.2 step
+    # 3); XML-protected MCPTT and MCVideo signalling goes on after the old CSKs' Expiry time. The MCData CSK is renewed
+    # by the client's service authorisation in both labs (TS 24.282 clause 7.2.2 step 3; no MCData key download), and
+    # MCData signalling and XML protection go on after the old CSKs' Expiry time.
+    lab(
+        'csk-renewal',
+        'single',
+        ['--private-call', '--mcvideo', '--mcdata'] + KEYS + ['--xml-protection', '--kms-key-period', '120'],
+        ['csk_renewal_scenario'],
+        ['mcptt', 'mcvideo', 'mcdata', 'protected'],
+    ),
+    lab(
+        'csk-renewal-integrity',
+        'single',
+        ['--private-call', '--mcvideo', '--mcdata'] + KEYS + ['--integrity-protection', '--kms-key-period', '120'],
+        ['csk_renewal_scenario'],
+        ['mcptt', 'mcvideo', 'mcdata', 'protected'],
+    ),
+    # TS 24.481 clause 7.2.8 NOTE 4, TS 33.180 clause 9.4.2: a group with protected floor control and clear media.
+    lab(
+        'floor-protection',
+        'single',
+        KEYS + ['--floor-protection-only'],
+        ['floor_protection_scenario'],
         ['mcptt', 'protected'],
     ),
     lab(
@@ -671,6 +916,40 @@ LABS = [
     ),
     lab('mcdata', 'single', ['--private-call', '--mcdata', '--mcdata-release'], MCDATA_SIX, ['mcdata']),
     lab('mcdata-ipconn', 'single', ['--private-call', '--mcdata'], ['mcdata_ipconn_scenario'], ['mcdata']),
+    # Separate participating and controlling MCData servers (TS 23.282 clause 6.4.3.1.2): affiliations published per
+    # user and group, SDS and FD on both planes relayed with the PSI asserted, the message store at the participating
+    # servers (mcdata_split_scenario.py; verify_mcdata_split.py over TCP); the media plane, release and enhanced status
+    # scenarios of the combined lab run unchanged through the participating servers.
+    lab(
+        'mcdata-split',
+        'single',
+        ['--private-call', '--mcdata', '--split-mcdata', '--msgstore', '--mcdata-release'],
+        ['mcdata_split_scenario', 'mcdata_media_scenario', 'mcdata_release_scenario', 'mcdata_status_scenario'],
+        ['mcdata', 'split'],
+    ),
+    # The same with protected MCData (CSKs towards the clients) and the protection between the MCData servers under
+    # their SPKs (TS 24.282 clauses 6.5 and 6.6.3.3; verify_mcdata_split.py --protected over TCP); without the media
+    # plane, which CSK-protected signalling keeps from split servers (docs/LIMITATIONS.md).
+    lab(
+        'mcdata-split-protected',
+        'single',
+        ['--private-call', '--mcdata', '--split-mcdata', '--msgstore'] + KEYS + ['--integrity-protection'],
+        ['mcdata_split_scenario'],
+        ['mcdata', 'split', 'protected'],
+        no_payload=True,
+    ),
+    # The end-to-end security of ad hoc groups on split MCData servers (TS 24.282 clauses 24.1, 24.3.7.2 and 24.4.7.2):
+    # the lab above with protected payloads and the preconfigured group of the ad hoc groups (SP-07A;
+    # verify_mcdata_split.py --adhoc-security over TCP).
+    lab(
+        'mcdata-split-adhoc-protected',
+        'single',
+        ['--private-call', '--mcdata', '--split-mcdata', '--msgstore']
+        + KEYS
+        + ['--integrity-protection', '--mcdata-adhoc-security'],
+        ['mcdata_split_scenario'],
+        ['mcdata', 'split', 'protected'],
+    ),
     lab(
         'mcdata-xml',
         'single',
@@ -700,7 +979,7 @@ LABS = [
     lab(
         'mcdata-protected',
         'single',
-        ['--private-call', '--mcdata'] + KEYS + ['--sign-payloads'],
+        ['--private-call', '--mcdata'] + KEYS + ['--sign-payloads', '--mcdata-adhoc-security'],
         ['mcdata_protected_scenario'],
         ['mcdata', 'protected'],
     ),
@@ -1158,7 +1437,7 @@ def android_command(args, output, listing=False):
     """The Android client's regression (android/tools/regress.py of the --android checkout) with this run's images."""
     tool = Path(args.android).resolve() / 'android/tools/regress.py'
     if not tool.exists():
-        sys.exit(f'{tool} not found: --android names an openmcx-client checkout')
+        sys.exit(f'{tool} not found: --android names an openmcs-client checkout')
     command = ['python3', str(tool)]
     if listing:
         command.append('--list')
@@ -1208,7 +1487,7 @@ def main():
         help='per-program images openmcx-<program>:TAG instead of --image (tools/build-images TAG)',
     )
     parser.add_argument(
-        '--client-image', help='mcx-client image (built by linux/tools/build-image in the openmcx-client repository)'
+        '--client-image', help='mcx-client image (built by linux/tools/build-image in the openmcs-client repository)'
     )
     parser.add_argument(
         '--select',
@@ -1239,7 +1518,7 @@ def main():
         help='debug TCP (default), TLS, or both at once in one pool (results under <output>/tcp and /tls)',
     )
     parser.add_argument(
-        '--admin-image', help='the MCX Admin image, for the admin labs (built from the openmcx-admin repository)'
+        '--admin-image', help='the MCX Admin image, for the admin labs (built from the openmcs-admin repository)'
     )
     parser.add_argument(
         '--standard-db',
@@ -1253,7 +1532,7 @@ def main():
     parser.add_argument(
         '--android',
         metavar='CLIENT_TREE',
-        help='then run the Android regression of this openmcx-client checkout (android/tools/regress.py)',
+        help='then run the Android regression of this openmcs-client checkout (android/tools/regress.py)',
     )
     parser.add_argument('--android-select', help='its --select (default: every Android unit)')
     parser.add_argument('--android-scenarios', help='its --scenarios, e.g. S1,S2,S3')

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // SDP offers and answers: the MCPTT and MCVideo media (AMR-WB speech, H.264 video) with their floor or transmission
@@ -9,9 +9,9 @@
 // TS 24.581 V19.2.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0, TS 24.229, RFC 4566, RFC 3264,
 // RFC 4567, RFC 4867, RFC 6184, RFC 5576, RFC 3605, RFC 4975, RFC 4145, RFC 5547.
 
-#include <algorithm>
-
 #include "protocol_internal.hpp"
+
+#include <algorithm>
 
 namespace mcx {
 
@@ -194,6 +194,7 @@ std::string msrp_sdp(const MsrpMedia &media, std::uint64_t session_id) {
   for (std::size_t index = 0; index < media.accept_types.size(); ++index)
     out << (index ? " " : "") << media.accept_types[index];
   out << "\r\na=" << media.direction << "\r\n";
+  if (!media.fingerprint.empty()) out << "a=fingerprint:" << media.fingerprint << "\r\n";
   if (!media.file_selector.empty()) out << "a=file-selector:" << media.file_selector << "\r\n";
   if (!media.file_transfer_id.empty()) out << "a=file-transfer-id:" << media.file_transfer_id << "\r\n";
   if (!media.file_date.empty()) out << "a=file-date:" << media.file_date << "\r\n";
@@ -245,6 +246,11 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
           invalid("unsupported or duplicate key management");
         key_mgmt_data(fields[1]);
         out.key_mgmt = fields[1];
+        break;
+      }
+      // RFC 8122 section 5: the session-level fingerprint applies to the media unless the media gives its own.
+      if (value.starts_with("fingerprint:")) {
+        if (message || out.fingerprint.empty()) out.fingerprint = std::string(value.substr(12));
         break;
       }
       if (!message) break;
@@ -467,7 +473,7 @@ void parse_format(const std::string &value, MediaDescription &out, const SdpStat
   if (section == "application" && format != state.control_name) invalid("conflicting floor format");
   const bool transmission = section == "application" && out.control == MediaControl::transmission;
   // TS 24.581 clause 12.1.2.3 lists the MCVideo parameters with COLON between them;
-  // ';' as in TS 24.380 clause 12.1.2.3 is accepted as well, and is what OpenMCX sends.
+  // ';' as in TS 24.380 clause 12.1.2.3 is accepted as well, and is what OpenMCS sends.
   auto parameters = tokens(value.substr(space + 1), ';');
   if (transmission) {
     std::vector<std::string> split;
@@ -623,6 +629,31 @@ MediaDescription session_media_keeping_control(const MediaDescription &negotiate
   if (out.ice && previous->ice) out.ice->control = previous->ice->control;
   out.control_removed = false;
   return out;
+}
+
+//------------------------------------------------------------------------------
+MediaDescription pre_session_call_offer(const MediaDescription &session, const std::optional<MediaDescription> &entry,
+                                        bool session_implicit) {
+  auto media = session;
+  media.implicit_request = entry ? entry->implicit_request : session_implicit;
+  if (entry && entry->floor_priority) media.floor_priority = entry->floor_priority;
+  if (entry) {
+    media.direction = entry->direction; // TS 24.379 clause 6.2.1 item 2c: an ambient listening call's direction
+    media.control = entry->control;
+    if (!entry->key_mgmt.empty()) media.key_mgmt = entry->key_mgmt;
+    if (entry->control == MediaControl::none || entry->no_floor_control) {
+      media.control = MediaControl::none;
+      media.audio_ssrc = entry->audio_ssrc;
+      media.floor_ssrc = 0;
+      media.granted = media.implicit_request = media.queueing = false;
+      media.granted_audio_ssrc = media.granted_video_ssrc = 0;
+      media.floor_priority.reset();
+      media.reception_priority.reset();
+      media.no_floor_control = media.control_removed = false;
+    }
+  }
+  media.ice.reset();
+  return media;
 }
 
 //------------------------------------------------------------------------------

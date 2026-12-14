@@ -1,14 +1,14 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -78,6 +78,57 @@ func TestXCAPSelectorsAndOperations(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
+// RFC 4825 sections 6.3 and 6.4: attributes of a namespace, by a prefix of the query or "xml": fetched, replaced,
+// created, deleted and used in a predicate; the one without namespace and the same name is another attribute.
+func TestXCAPAttributesWithPrefix(test *testing.T) {
+	root, err := parseXMLTree([]byte(`<a xmlns="urn:a" xmlns:n="urn:n" xmlns:o="urn:a" new="0" n:new="1" o:same="2"><b xml:lang="en"/><b n:id="7"/></a>`))
+	if err != nil {
+		test.Fatal(err)
+	}
+	selector := func(text string) nodeSelector {
+		test.Helper()
+		parsed, err := parseNodeSelector(text, map[string]string{"x": "urn:n", "d": "urn:a"}, "urn:a")
+		if err != nil {
+			test.Fatalf("%s: %v", text, err)
+		}
+		return parsed
+	}
+	get := func(text string) string {
+		_, body, err := xcapFetch(root, selector(text))
+		if err != nil {
+			return err.Error()
+		}
+		return string(body)
+	}
+	for text, want := range map[string]string{`a/@new`: "0", `a/@x:new`: "1", `a/@d:same`: "2", `a/b[1]/@xml:lang`: "en", `a/b[@x:id="7"]/@x:id`: "7"} {
+		if got := get(text); got != want {
+			test.Errorf("%s: %q, not %q", text, got, want)
+		}
+	}
+	if created, err := xcapPut(root, selector(`a/@x:new`), []byte("3")); err != nil || created {
+		test.Errorf("replaced: %v %v", created, err)
+	}
+	if created, err := xcapPut(root, selector(`a/b[1]/@x:more`), []byte("4")); err != nil || !created {
+		test.Errorf("created: %v %v", created, err)
+	}
+	// What is written reads back the same, the attribute in the namespace of the root too.
+	if root, err = parseXMLTree(root.serialize()); err != nil {
+		test.Fatal(err)
+	}
+	if get(`a/@x:new`) != "3" || get(`a/b[1]/@x:more`) != "4" || get(`a/@d:same`) != "2" || get(`a/@new`) != "0" {
+		test.Errorf("after the changes: %s", root.serialize())
+	}
+	if err := xcapDelete(root, selector(`a/@x:new`)); err != nil || get(`a/@new`) != "0" || get(`a/@x:new`) == "3" {
+		test.Errorf("deleted: %v %s", err, root.serialize())
+	}
+	for _, text := range []string{`a/@u:new`, `a/b[@u:id="7"]`, `a/@`, `a/@x:`, `a/@x:y:z`} {
+		if _, err := parseNodeSelector(text, map[string]string{"x": "urn:n"}, "urn:a"); err == nil || err.(*xcapError).Status != 400 {
+			test.Errorf("%s: %v", text, err)
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
 // The XCAP writes of the GMS on group documents: creation in the creator's own users tree and its refusal without
 // the right (TS 24.481 clause 6.3.2.3 steps b and c, with the <uniqueness-failure> and <alt-value> of step c),
 // element creation (clause 6.3.6.3) seen by the servers, attribute fetch by a member (clause 6.3.11.3), the
@@ -132,14 +183,8 @@ func TestGroupDocumentXCAPWrites(test *testing.T) {
 		test.Fatalf("element create status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	etag := rr.Header().Get("ETag")
-	internal := httptest.NewRequest("GET", "/internal/group?id="+url.QueryEscape("sip:squad@mcx.test"), nil)
-	internal.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	irr := httptest.NewRecorder()
-	handler.ServeHTTP(irr, internal)
-	var group map[string]any
-	_ = json.Unmarshal(irr.Body.Bytes(), &group)
-	if irr.Code != http.StatusOK || len(group["members"].([]any)) != 2 || group["document_version"].(float64) != 2 {
-		test.Fatalf("internal view status=%d body=%s", irr.Code, irr.Body.String())
+	if group, irr := groupAsServer(handler, cfg, "sip:squad@mcx.test"); irr.Code != http.StatusOK || len(group.Members) != 2 || irr.Header().Get("ETag") != etag {
+		test.Fatalf("an MCS server's view status=%d body=%s", irr.Code, irr.Body.String())
 	}
 	// TS 24.481 clause 6.3.11.3: attribute fetch by a member.
 	if rr = send("GET", global+"/~~/"+url.PathEscape(`group/list-service/@uri`), bob, "", ""); rr.Code != http.StatusOK || rr.Body.String() != "sip:squad@mcx.test" {
@@ -196,11 +241,8 @@ func TestProvisionedGroupManagedByPolicy(test *testing.T) {
 	}
 	// The change survives a restart of the GMS.
 	handler = roleHandler(test, RoleGMS, cfg, key, dir)
-	internal := httptest.NewRequest("GET", "/internal/group?id="+url.QueryEscape("sip:team@mcx.test"), nil)
-	internal.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
-	rr = httptest.NewRecorder()
-	handler.ServeHTTP(rr, internal)
-	if !strings.Contains(rr.Body.String(), `"members":["sip:bob@mcx.test"]`) || !strings.Contains(rr.Body.String(), `"document_version":1`) {
+	group, rr := groupAsServer(handler, cfg, "sip:team@mcx.test")
+	if !slices.Equal(group.Members, []string{"sip:bob@mcx.test"}) {
 		test.Fatalf("after restart: %s", rr.Body.String())
 	}
 }

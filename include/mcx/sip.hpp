@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The SIP user agent of the MC services: its configuration, the messages it hands to the application, the
@@ -33,6 +33,10 @@ struct SipTlsConfig {
   std::string ca_file;
   std::string cert_file;
   std::string key_file;
+  // TS 33.180 clause 6.1.1 with TS 33.310 clauses 6.1.1 and 6.1a: a PEM file of CRLs that check every certificate of
+  // the peer's chain, read again at each handshake (mcx/crl.hpp); empty: only the CRLs of the distribution points the
+  // certificates name.
+  std::string crl_file;
 };
 
 //------------------------------------------------------------------------------
@@ -130,6 +134,11 @@ struct SipConfig {
   // [62] and RFC 5688 [120] for all supported streaming media types" in the REGISTER Contact, clause 5.1.3.1 in the
   // initial INVITE and clause 5.1.4.1 in the responses to an INVITE other than 100 (Trying). Empty for servers.
   std::string media_feature_tags;
+  // A UE's Accept header field value for its initial INVITE requests: TS 24.229 clause 5.1.3.1 "Upon generating an
+  // initial INVITE request, the UE shall include the Accept header field with "application/sdp", the MIME type
+  // associated with the 3GPP IM CN subsystem XML body (see subclause 7.6.1) and any other MIME type the UE is willing
+  // and capable to accept". A request that names its own Accept keeps it. Empty for servers: no Accept.
+  std::string invite_accept;
   // A UE's P-Access-Network-Info header field value (RFC 7315 section 5.4, TS 24.229 clause 7.2A.4), given by its
   // configuration for a test system (TS 24.229 clause 5.1.2A.1.1: "If available to the UE ... the UE shall insert" it;
   // the access technology specific annexes define when it is available, and none does for plain IP or a VPN). When
@@ -229,6 +238,9 @@ struct SipResponse {
   // On a provisional answer to an initial INVITE, local_media may be absent: the
   // SDP answer is then given with the final SipEngine::answer.
   bool deferred = false;
+  // A provisional answer (other than 100) to an initial INVITE carries the parts as its body (without SDP); by
+  // default a provisional answer has no body, and the parts wait for the final answer.
+  bool provisional_parts = false;
   // As SipMessage::protection_error, for a received response.
   std::string protection_error;
   // Body parts of a 2xx INVITE answer that depend on the dialog, built once its
@@ -275,7 +287,22 @@ struct SipCallbacks {
   std::function<void(const SipResponse &)> on_response;
   std::function<void(std::string_view)> on_error;
   std::function<void(std::string_view)> on_ack;
+  // RFC 6665 section 4.2.2: a NOTIFY of this side (the notifier) failed in a way that removes the subscription (see
+  // notify_failure_ends_subscription); its dialog is gone, and a later notify() on it throws. The application drops
+  // what it holds for the subscription. Given the dialog and the status (408 for a transaction timeout). A NOTIFY
+  // with Subscription-State "terminated" ends the dialog too, without this call.
+  std::function<void(std::string_view, int)> on_subscription_ended;
 };
+
+//------------------------------------------------------------------------------
+// RFC 6665 section 4.2.2: whether the final response to a NOTIFY removes the subscription: "If the NOTIFY request
+// fails due to expiration of SIP Timer F (transaction timeout), the notifier SHOULD remove the subscription" (the
+// stack's own 408, and a received 408, which RFC 5057 section 5.1 treats as a timeout), and "If the NOTIFY
+// transaction fails due to the receipt of a 404, 405, 410, 416, 480-485, 489, 501, or 604 response to the NOTIFY
+// request, the notifier MUST remove the corresponding subscription". 481 is the subscriber's answer to a NOTIFY of a
+// subscription it does not know (RFC 6665 section 4.1.3), for example after it restarted. Other failures (RFC 5057
+// section 5.1 "Transaction Only") and 2xx leave it.
+[[nodiscard]] bool notify_failure_ends_subscription(int status) noexcept;
 
 //------------------------------------------------------------------------------
 // RFC 3261, RFC 4028, TS 24.229: the SIP user agent of an MC client or server, client and server transactions,
@@ -361,6 +388,12 @@ public:
   // A re-INVITE whose offer is supplied as SDP text (the MCData media plane).
   void reinvite_sdp(std::string_view dialog_id, std::string_view sdp, const std::vector<BodyPart> &parts,
                     SipResponseHandler handler = {}, const std::vector<SipHeader> &headers = {});
+  // RFC 3261 sections 14.1 and 13.2.1: a re-INVITE without an offer (the body only the parts, if any): the peer
+  // offers in its 2xx, and the ACK carries answer_sdp as the answer (RFC 3264 section 4); a 2xx without an offer is
+  // acknowledged without a body. TS 24.282 clause 9.2.5.1.2: the re-INVITEs in an MCData pre-established session.
+  void reinvite_without_offer(std::string_view dialog_id, std::string_view answer_sdp,
+                              const std::vector<BodyPart> &parts, SipResponseHandler handler = {},
+                              const std::vector<SipHeader> &headers = {});
   // Send the final response to a request whose handler returned deferred.
   // A response after the dialog has ended is dropped.
   void respond(std::string_view transaction_id, const SipResponse &response);

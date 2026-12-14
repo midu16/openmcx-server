@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The 3GPP TLS profile of the services' TLS clients and servers: TS 33.210 clause 6.2, which TS 33.180 clause 6.1
@@ -22,8 +22,13 @@ var TLS12CipherSuites = []uint16{
 }
 
 // TLSProfile applies the profile to a client or server configuration and returns it.
+// It also checks the revocation of the peer's certificates by the CRLs of their distribution points (TS 33.310
+// clause 6.3.1; crl_distribution.go), unless the configuration has a VerifyConnection of its own.
 func TLSProfile(config *tls.Config) *tls.Config {
 	config.MinVersion = tls.VersionTLS12
 	config.CipherSuites = TLS12CipherSuites
+	if config.VerifyConnection == nil {
+		config.VerifyConnection = verifyRevocation
+	}
 	return config
 }

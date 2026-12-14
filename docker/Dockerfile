@@ -1,8 +1,8 @@
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
-# OpenMCX server images: one build stage, then one slim image per program (docs/BUILD.md, docs/IMAGES.md).
+# OpenMCS server images: one build stage, then one slim image per program (docs/BUILD.md, docs/IMAGES.md).
 #
 #   tools/build-images [TAG]                                   all targets, tagged openmcx-<target>:TAG
 #   docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:TAG -f docker/Dockerfile .
@@ -13,7 +13,7 @@
 # image is Ubuntu with only its program's run-time packages and the program stripped of its debug information (the
 # machine code is the same -O2 build), plus curl and Python for the lab's health checks.
 
-ARG DEV_IMAGE=openmcx-dev:0.5
+ARG DEV_IMAGE=openmcx-dev:0.6
 ARG RUNTIME_BASE=ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
 # The Ubuntu release of RUNTIME_BASE and of the development image; its package names are in docker/packages.
 ARG UBUNTU=24.04
@@ -46,7 +46,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends $(packages "$UB
     && rm -rf /var/lib/apt/lists/*
 COPY tools/healthcheck.py /healthcheck.py
 WORKDIR /workspace
-# The licence of OpenMCX and the third-party notices, in every image (NOTICE lists the sources).
+# The licence of OpenMCS and the third-party notices, in every image (NOTICE lists the sources).
 COPY LICENSE NOTICE /usr/share/doc/openmcx/
 # hostap's licence (BSD), which its MILENAGE (dependencies/hostap) in the SIP library asks binaries to carry.
 COPY dependencies/hostap/README /usr/share/doc/openmcx/hostap-README
@@ -57,7 +57,7 @@ COPY --from=build /usr/local/share/doc/libsrtp/LICENSE /usr/share/doc/openmcx/li
 # rutil, resip and dum of the build stage statically (dependencies/resiprocate).
 COPY --from=build /opt/resiprocate/share/doc/resiprocate/LICENSE.md /usr/share/doc/openmcx/resiprocate-LICENSE.md
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later" \
-      org.opencontainers.image.source="https://github.com/openMCX/openmcx-server"
+      org.opencontainers.image.source="https://github.com/openMCS/openmcs-server"
 
 #------------------------------------------------------------------------------
 # MCPTT server (TS 24.379, TS 24.380): SIP and media, HTTP to the common services, Diameter to the user database.

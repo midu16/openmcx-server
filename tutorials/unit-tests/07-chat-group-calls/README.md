@@ -1,6 +1,6 @@
 # Unit Test Tutorial 7: MCPTT chat group calls: joining, capacity and implicit affiliation
 
-One computer runs the OpenMCX system from the published images, with four headless clients in place of phones.
+One computer runs the OpenMCS system from the published images, with four headless clients in place of phones.
 A script takes them through on-network chat group calls (TS 24.379 clause 10.1.2):
 
 - members joining one by one, the first creating the session and nobody being invited;
@@ -11,7 +11,7 @@ A script takes them through on-network chat group calls (TS 24.379 clause 10.1.2
 A capture of the lab network records every SIP message and every speech and floor control packet, so you can follow
 each step in Wireshark.
 
-The tutorial is built on a scenario of the OpenMCX regression tests, `tests/integration/chat_call_scenario.py`, and
+The tutorial is built on a scenario of the OpenMCS regression tests, `tests/integration/chat_call_scenario.py`, and
 uses the same images. [Unit Test Tutorial 1](../01-group-call-basics/README.md) explains the prearranged group call
 that a chat group call is compared with.
 
@@ -20,7 +20,7 @@ that a chat group call is compared with.
 > floor control are not encrypted in this tutorial in either mode. The HTTPS traffic to the common services
 > (sign-in, configuration, keys) stays encrypted and is not captured.
 
-<p align="center"><img src="images/architecture.svg" width="900" alt="Unit Test Tutorial 7: client-a to client-d join the chat group operations-chat one by one (at most three at a time); the OpenMCX system (SIP core, MCPTT server, MCData server, common services) on one computer, on the lab network 172.31.7.0/24"></p>
+<p align="center"><img src="images/architecture.svg" width="900" alt="Unit Test Tutorial 7: client-a to client-d join the chat group operations-chat one by one (at most three at a time); the OpenMCS system (SIP core, MCPTT server, MCData server, common services) on one computer, on the lab network 172.31.7.0/24"></p>
 
 ## Chat and prearranged group call
 
@@ -36,7 +36,7 @@ that a chat group call is compared with.
 
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
-- No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCX images from Docker Hub**
+- No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
   (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
@@ -120,7 +120,7 @@ docker compose exec client-b mcx-client --config /config/client-b.json --command
 | 8 | `client-d: chat` | client-d joins alone; nobody joins it and nobody talks, and after 20 s the server releases the session. |
 | 9 | `client-a: call`, `client-a: group sip:operations@mcx.test`, `client-a: chat` | The call type must match the group: a prearranged call on a chat group gets 404 (Not Found) with warning 118, a chat call on a prearranged group 404 with warning 117 (clause 6.3.5.2 steps 5c and 5d). |
 | 10 | `client-d: deaffiliate`, `client-d: call force`, `client-d: chat` | client-d is no longer affiliated: a normal call gets 403 with warning 120 "user is not affiliated to this group", but the chat join is accepted and the server affiliates client-d itself (implicit affiliation, clauses 9.2.2.3.6 to 9.2.2.3.8), telling it by an affiliation NOTIFY. |
-| 11 | `client-c: group …preconfigured`, `chat`; `client-c: group …regrouped`, `chat` | A chat call on a group for preconfigured use only gets 403 with warning 167, on a regrouped group 403 with warning 148 (clause 10.1.2.4.1.1 steps 4 b) and 4 c)). |
+| 11 | `client-c: group …preconfigured`, `chat`; `client-c: group …regrouped`, `chat` | On a group for preconfigured use only, client-c's own client refuses the chat call: the user is told that calls are not allowed and nothing is sent (clause 10.1.2.2.1.1 step 1A; the server would answer 403 with warning 167, clause 10.1.2.4.1.1 step 4 b)). On a regrouped group the server refuses it: 403 with warning 148 (step 4 c)). |
 
 ## 4. Look at the capture
 
@@ -141,7 +141,7 @@ Useful display filters:
 | Filter | Shows |
 |---|---|
 | `sip.Method == "INVITE" \|\| sip.CSeq.method == "INVITE"` | The joins and their answers; the server never sends an INVITE here. |
-| `sip.Warning` | The refusals: warnings 122, 118, 117, 120, 167 and 148. |
+| `sip.Warning` | The refusals: warnings 122, 118, 117, 120 and 148 (and 167 in the reference run). |
 | `sip.Event contains "conference"` | The conference rosters: every join and every leave updates them. |
 | `rtcp.app.name == "MCPT"` | Floor control. |
 | `rtp` | Speech: AMR-WB, one talker at a time. |
@@ -175,7 +175,8 @@ What to look for, in the reference run:
 - **Release when nobody talks** (frames 2284 to 2346): client-d's lone session starts at 2298 (26.1 s) and the
   server's BYE comes at 2346 (46.1 s), 20 s later.
 - **Call type and group checks** (frames 2359 to 2587): 404 with warning 118 (2370) and 117 (2407), then 403 with
-  warning 120 (2445), 167 (2546) and 148 (2583).
+  warning 120 (2445), 167 (2546) and 148 (2583). The reference run predates the client's own check of step 11: in
+  your run client-c sends no INVITE on the preconfigured group, so there is no warning 167.
 - **Implicit affiliation** (frames 2454 to 2504): client-d's chat INVITE (2460) is accepted (200 OK 2464), and the
   server tells client-d of its new affiliation with a presence NOTIFY (2466). client-d leaves (2503).
 
@@ -198,7 +199,7 @@ The compose file names every image in full, all from Docker Hub:
 | `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
 | `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
 | `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`OpenMCX/openmcx-client` repository) |
+| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
 | `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |

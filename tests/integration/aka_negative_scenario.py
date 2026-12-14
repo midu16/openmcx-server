@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """IMS AKA refusals (aka_negative.py) in a running aka lab, from client-c's container (a SIP digest client).
@@ -24,7 +24,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-TOOLS = 'openmcx-dev:0.5'
+TOOLS = 'openmcx-dev:0.6'
 
 
 # ------------------------------------------------------------------------------

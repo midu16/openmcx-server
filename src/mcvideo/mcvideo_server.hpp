@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The MCVideo server of OpenMCX: the controlling and participating MCVideo functions (TS 24.281) on the shared MC
+// The MCVideo server of OpenMCS: the controlling and participating MCVideo functions (TS 24.281) on the shared MC
 // server core (McServer, src/server/server.hpp), with the transmission control server of TS 24.581 as its media
 // plane control, the H.264 video relay, video push to and pull from this server with its recordings, and the
 // MCVideo-only rules of the core's service hooks.
@@ -15,6 +15,10 @@
 
 #include "mcx/transmission.hpp"
 #include "server.hpp"
+
+#include <map>
+#include <set>
+#include <string>
 
 namespace mcx {
 //------------------------------------------------------------------------------
@@ -32,11 +36,48 @@ class McvideoServer final : public McServer {
 
   Leg *transmitter_leg(const std::shared_ptr<Session> &session);
 
+  // TS 24.581 clauses 6.3.7.3.7 and 6.3.7.4.7: the transmission each participant was last told of with a Media
+  // Transmission Notification (by leg dialog), for the Transmission End Notify once it ends (end_notify).
+  struct NotifiedTransmission {
+    std::string user;
+    std::uint32_t audio_ssrc = 0, video_ssrc = 0;
+  };
+  std::map<std::string, NotifiedTransmission> notified_;
+
+  void end_notify(Leg &leg);
+
+  // ---- Lab-only transmission control commands (lab_commands.cpp): off unless the operator sends one ----
+  // One-shot stimuli of a conformance bench, by MCVideo ID: the x bit on the next message of a type (tc_ack_), the
+  // next Transmission Request or Receive Media Request rejected with a cause (tc_reject_, tc_reject_receive_), the
+  // next implicit Transmission Request granted before the SIP 200 (OK) (tc_early_), a revoke with cause #7 whose
+  // Queue Position Request queues the participant again (tc_requeue_), a server-initiated Transmission End Request
+  // awaiting its response (tc_ending_).
+  std::map<std::string, std::set<mcx::transmission::Type>> tc_ack_;
+  std::map<std::string, std::uint16_t> tc_reject_, tc_reject_receive_;
+  std::set<std::string> tc_early_, tc_requeue_, tc_ending_;
+
+  Leg *participant_leg(const std::string &user, bool transmitting);
+
+  bool service_command(const std::string &command) override;
+
+  void early_grant(Leg &leg);
+
   std::vector<FloorField> transmitter_fields(const std::shared_ptr<Session> &session);
 
   void transmission_packet(Leg &leg, const Datagram &datagram);
 
   void remote_transmission(Leg &leg, const mcx::transmission::Packet &packet);
+
+  // ---- Non-controlling MCVideo function of an MCVideo group (non_controlling.cpp): TS 24.581 clause 6.5 ----
+  // TS 24.581 clauses 6.5.4 and 6.5.5: a transmission control message at the non-controlling function, from a client
+  // of the group or from the controlling function; the relayed messages are sent on (non_controlling_send).
+  void non_controlling_transmission(Leg &leg, const mcx::transmission::Packet &packet);
+  void non_controlling_send(const Session &session, mcx::transmission::NonControllingTransmission::Output output);
+  // TS 24.581 clauses 6.5.4.12 and 6.5.4.13: video at the non-controlling function.
+  void non_controlling_video(Leg &leg, const Datagram &datagram);
+  // At the controlling function: a transmission control message on the leg to a non-controlling function names the
+  // client behind it; false when it was answered or dropped here.
+  bool link_transmission(Leg &leg, const mcx::transmission::Packet &packet);
 
   // ---- Video relay (video_media.cpp): TS 24.581 clause 6.3 ----
   void video_packet(Leg &leg, const Datagram &datagram);
@@ -82,14 +123,15 @@ class McvideoServer final : public McServer {
   void check_service_media(const MediaDescription &media, bool uncontrolled_allowed) const override;
 
   //------------------------------------------------------------------------------
-  // TS 24.281 clause 6.4: the implicit Transmission Request of an MCVideo call is answered with the service's part
-  // of the answer (answer_service_media, TS 24.581 clause 14.3.5).
-  void accept_implicit_floor_request(Leg & /*leg*/, const MediaDescription & /*remote*/, bool /*initiates*/) override {}
+  // TS 24.581 clauses 14.3.5, 14.3.7 and 14.3.8: the accepted implicit Transmission Request of an initial INVITE
+  // (answer_service_media decides it, TS 24.281 clause 6.4) or of a re-INVITE upgrading the call (TS 24.581 clauses
+  // 6.3.5.3.9 and 6.3.5.4.8), and the "mc_audio_ssrc" and "mc_video_ssrc" its answer returns (video_media.cpp).
+  void accept_implicit_floor_request(Leg &leg, const MediaDescription &remote, bool initiates) override;
 
   //------------------------------------------------------------------------------
-  // TS 24.379 clause 6.4 is MCPTT's: an MCVideo upgrade's re-INVITE carries no implicit floor request.
-  void upgrade_floor_request(const std::shared_ptr<Leg> & /*leg*/,
-                             const std::shared_ptr<Session> & /*session*/) override {}
+  // TS 24.581 clauses 6.3.4.3.6 and 6.3.4.4.12: the implicit Transmission Request of an upgrade to an emergency or
+  // imminent peril call (transmission_control.cpp).
+  void upgrade_floor_request(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) override;
 
   std::unique_ptr<UdpSocket> service_media(MediaDescription &local, unsigned offset,
                                            const std::string &address) override;
@@ -99,6 +141,11 @@ class McvideoServer final : public McServer {
   void service_media_packets(Leg &leg) override;
 
   bool initial_service_state(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) override;
+  std::optional<InitiatorFloorRequest> initiator_floor_request(Leg &leg,
+                                                               const std::shared_ptr<Session> &session) override;
+  std::unique_ptr<NonControllingRelay> make_non_controlling() override;
+  void non_controlling_state(Leg &leg, const Session &session) override;
+  void non_controlling_unpermitted(Leg &leg) override;
 
   //------------------------------------------------------------------------------
   // TS 24.281 clause 12.2.3.2.5 step 2: a one-from-server video pull streams its recording.

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Exercise ambient listening calls (TS 24.379 clause 11.1.6, TS 23.379 clause 10.14).
@@ -298,14 +298,18 @@ def main():
         command('client-b', 'hangup')
         wait('AL-07 listened-to originator release ends the local-init call', idle)
 
-        # AL-08 administrator release (TS 24.379 clause 11.1.6.4.3).
+        # AL-08 administrator release (TS 24.379 clause 11.1.6.4.3). The listening user's BYE carries <release-reason>
+        # "administrator-action"; so does the listened-to user's (annex F.1.3 19) b) ii); TS 37.579-2 table
+        # 6.2.16.3.3-7/-8, the SS BYE to the listened-to UE), and the listened-to client shows no indication of it
+        # (clause 11.1.6.2.1.4 2)): it stays idle.
         listen('client-a', 'client-b')
         command('mcptt-server', f'ambient-release {ids["client-b"]}')
         wait('AL-08 administrator release ends the call', idle)
         check(
-            'AL-08 listening user told "administrator-action"; listened-to BYE has no reason',
+            'AL-08 both BYEs carry "administrator-action" (listening and listened-to users)',
             last_ambient('client-a').get('release_reason') == 'administrator-action'
-            and last_ambient('client-b').get('release_reason') == '',
+            and last_ambient('client-b').get('release_reason') == 'administrator-action'
+            and status('client-b').get('call_state') == 'idle',
         )
 
         # AL-09a a call command that fails before any INVITE is sent is no call
@@ -417,13 +421,14 @@ def main():
             )
             check(label + ': no ambient session', not ambient_sessions())
 
-        # AL-13 a listened-to target already in another call is busy: 480.
+        # AL-13 a listened-to target already in another call: the server forwards the INVITE, the busy client rejects it
+        # (TS 24.379 clause 11.1.6.2.1.2 1) a), 2) a)) and that rejection reaches the originator (clause 11.1.6.4.2).
         command('client-c', f'private {ids["client-b"]} auto')
         wait('AL-13 target in a private call', lambda: status('client-b').get('call_state') == 'active')
         command('client-a', f'ambient remote {ids["client-b"]}')
         wait(
-            'AL-13 ambient request to a busy user rejected with 480',
-            lambda: failure('client-a').get('status') == 480 and status('client-a').get('call_state') == 'idle',
+            "AL-13 ambient request to a busy user rejected by that user's client",
+            lambda: (failure('client-a').get('status') or 0) >= 300 and status('client-a').get('call_state') == 'idle',
         )
         check(
             'AL-13 the busy user call is undisturbed',

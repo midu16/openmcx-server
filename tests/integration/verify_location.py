@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Verify location signalling from a clear-SIP server-side capture.
@@ -153,6 +153,9 @@ def main():
 
     located = []
     for message in messages:
+        # A SEAL location-info body (TS 24.545) is another document: verify_seal_subscription.py checks those.
+        if 'seal-location-info' in header(message, 'content-type'):
+            continue
         if message['request'] and message['method'] == 'MESSAGE':
             try:
                 doc = location_body(message)

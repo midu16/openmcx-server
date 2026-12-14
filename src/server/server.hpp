@@ -1,8 +1,8 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The shared core of the MCPTT and MCVideo servers of OpenMCX: the controlling and participating functions
+// The shared core of the MCPTT and MCVideo servers of OpenMCS: the controlling and participating functions
 // common to MCPTT (TS 24.379) and MCVideo (TS 24.281) on TS 23.280, driving the media plane control of a call
 // through MediaPlaneController, and the security of both (TS 33.180). The MCPTT server (src/mcptt, floor
 // control of TS 24.380) and the MCVideo server (src/mcvideo, transmission control of TS 24.581, video push and
@@ -16,6 +16,7 @@
 // TS 24.484 V19.6.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), TS 24.545, TS 29.283, RFC 3891, RFC 5359, RFC 5874.
 #pragma once
 
+#include "mcx/acknowledged_call.hpp"
 #include "mcx/adhoc_call.hpp"
 #include "mcx/admission.hpp"
 #include "mcx/af.hpp"
@@ -26,12 +27,15 @@
 #include "mcx/ice.hpp"
 #include "mcx/key_client.hpp"
 #include "mcx/key_documents.hpp"
+#include "mcx/latching.hpp"
 #include "mcx/location.hpp"
 #include "mcx/mbms.hpp"
 #include "mcx/mbms_usage.hpp"
 #include "mcx/media.hpp"
 #include "mcx/multicast.hpp"
+#include "mcx/non_controlling.hpp"
 #include "mcx/pre_established.hpp"
+#include "mcx/priority_receipt.hpp"
 #include "mcx/refer.hpp"
 #include "mcx/private_call.hpp"
 #include "mcx/protected_call.hpp"
@@ -45,6 +49,7 @@
 #include "parts/alias_registry.hpp"
 #include "parts/common_services.hpp"
 #include "parts/counters.hpp"
+#include "parts/service_config_client.hpp"
 #include "parts/location_service.hpp"
 #include "parts/message_parts.hpp"
 #include "parts/peer_registration.hpp"
@@ -86,6 +91,10 @@ protected:
   struct User : ServedUser {
     std::string handled_pid;
     std::shared_ptr<ProtectedCall> protection;
+    // TS 33.180 clause 9.2.1.4: the CSK-ID a renewal key download was sent for (0: none), and when another may be
+    // sent for it if it has not been replaced by then (monotonic ms).
+    std::uint32_t csk_renewing = 0;
+    std::uint64_t csk_renewal_retry_ms = 0;
   };
 
   //------------------------------------------------------------------------------
@@ -102,7 +111,8 @@ protected:
   struct PriorityState {
     bool emergency = false, imminent = false;
     std::set<std::string> emergency_users, imminent_users, alerts;
-    std::uint64_t emergency_deadline = 0;
+    // The ends of the in-progress emergency and imminent peril states, 0 without one.
+    std::uint64_t emergency_deadline = 0, imminent_deadline = 0;
     Json profile = Json::object();
     std::map<std::string, EmergencyLocation> alert_locations;
   };
@@ -115,6 +125,9 @@ protected:
     // never collide with a group URI; target is the called MCPTT ID.
     std::string group, uri, initiator;
     bool private_call = false;
+    // The participants of a private call whose profile lets them override the other's transmission
+    // (<allow-override-of-transmission>, TS 24.484 clause 8.3.2.7).
+    std::set<std::string> transmission_override;
     PrivateCallRequest private_request;
     // First-to-answer call (TS 24.379 clause 11.1.1): every permitted invitee rings;
     // the first to answer becomes private_request.target and the others are
@@ -144,8 +157,8 @@ protected:
     bool transfer_announced = false;
     std::string replaces_value, replaces_header;
     // The caller's transfer and forwarding indications passed on to the called user (TS 24.379 clause 6.3.3.1.2
-    // step 11, private_call_passed_service).
-    std::map<std::string, std::string> passed_service;
+    // step 11, private_call_passed_info): the service elements and the forwarding lists.
+    McpttInfo passed_info;
     // Ambient listening call (TS 24.379 clause 11.1.6), also a private_call session:
     // the ambient listening type ("remote-init" or "local-init"), the listening
     // and listened-to MCPTT IDs, and once a release is triggered by the server
@@ -171,14 +184,29 @@ protected:
     std::vector<SipHeader> answer_headers;
     int failure_status = 0;
     std::string failure_warning;
+    // The callee's failure response bodies passed on with it (relayed_failure_parts).
+    std::vector<BodyPart> failure_parts;
     // A callee leg found no free media ports: the caller gets 500 with Retry-After (see CapacityReached).
     bool capacity_reached = false;
     // Call forwarding on no answer (TS 24.379 clause 6.3.2.5): timer TNP1's expiry and
-    // the forwarding target of the called user.
+    // the call forwarding settings of the called user.
     std::uint64_t no_answer_deadline = 0;
-    std::string no_answer_target;
+    std::optional<CallForwarding> no_answer_forwarding;
     Json policy;
     std::vector<std::string> members;
+    // The acknowledged group call (TS 24.379 clause 6.3.3.3, TS 24.281 clause 6.3.3.3; acknowledged_call.hpp).
+    // required: the affiliated <on-network-required> members of the group document (call_policy required_members),
+    // set when the members are invited; with any, TNG1 (acknowledged call setup timer) runs until tng1_deadline
+    // (0: never started). invited: the members an invitation was sent to. refused: the final SIP 4xx, 5xx or 6xx
+    // status of each invited member that sent one. proceeded_without: the SIP 200 (OK) to the originator carried
+    // warning 111, so that the SIP INFO request with the <non-acknowledged-user> elements follows its ACK. At the
+    // controlling function of a temporary group session, required also holds each constituent group whose
+    // non-controlling function gave the indication of required group members while TNG1 ran (clause 10.1.1.4.2); the
+    // non-controlling function runs the timer for the required members of its own group (clause 10.1.1.5.2.2).
+    std::set<std::string> required, invited;
+    std::map<std::string, int> refused;
+    std::uint64_t tng1_deadline = 0;
+    bool proceeded_without = false;
     std::unique_ptr<MediaPlaneController> arbitrator; // floor or transmission control
     // A private call without media plane control: an MCVideo call without
     // transmission control (TS 24.281 clause 10.2.3) or an MCPTT call without floor control
@@ -214,6 +242,10 @@ protected:
     // <preconfigured-group-id>, and that group's document (its members hold the GMK). Empty: media in the clear.
     std::string security_group;
     Json security_document;
+    // An ad hoc group call's application priority (TS 24.379 clause 17.4.2.2 step 14C, TS 24.281 clause 22.4.2.2): the
+    // initiator's <user-requested-priority>, used as given (NOTE 4: how it may be modified is out of scope), sent as
+    // <used-priority> to every invitee (clause 17.4.2.1.1 4) f)) and to the initiator (2xx step 4 d)).
+    std::optional<unsigned> used_priority;
     // Broadcast group hierarchy (TS 23.379 clause 10.6.2.5.2; project profile, as TS
     // 24.379 clause 4.12 defines no stage-3 procedure): "group-broadcast" delivers via
     // the subordinate groups, "user-broadcast" to the group's users. Fan-out
@@ -228,6 +260,31 @@ protected:
     std::set<std::string> broadcast_overriders;
     std::uint64_t normal_since = 0;
     std::map<std::string, ConferenceSubscription> subscriptions;
+    // TS 24.380 clauses 6.3.4.2.2 step 4 and 6.3.4.8: a call on a temporary group formed by the GMS (a temporary group
+    // session) is in 'G: Initialising' until the initiator's leg is active and every constituent group invited has
+    // given its final SIP response (floor_initialising_check). temporary_group: the call is a temporary group session
+    // (its floor control messages carry the Floor Indicator bit H, TS 24.380 clause 8.2.3.15).
+    bool floor_initialising = false, temporary_group = false;
+    // TS 24.379 clauses 10.1.1.5.2.2 and 10.1.1.5.2.3, TS 24.380 clause 6.5: this server acts as the non-controlling
+    // MCPTT function of the group in the temporary group session nc_temporary, whose controlling function is reached
+    // over the leg nc_link: the floor control server interface (non_controlling) relays the floor control of the
+    // group's clients, and the arbitrator is not used. nc_merged: the group's call was ongoing and was joined to the
+    // temporary group session (clause 10.1.1.5.2.3); it is split again when that session ends (clause 10.1.1.5.2.4).
+    // nc_speaker: the current speaker, sent in a SIP INFO request once the ACK arrives (clause 10.1.1.5.2.3 step 9).
+    // nc_originated: the call was placed by a client of the group on the temporary group and this function sent the
+    // INVITE to the controlling function (clause 10.1.1.5.5); nc_origin_pending: that INVITE has no final response
+    // yet, and the client is answered when it comes. While nc_temporary is set, the call's priority is the one the
+    // controlling function gave in its INVITE (priority, call_priority), not the group's own.
+    std::unique_ptr<NonControllingRelay> non_controlling;
+    std::string nc_temporary, nc_link;
+    bool nc_merged = false, nc_originated = false, nc_origin_pending = false;
+    std::optional<FloorRequestBody> nc_speaker;
+    // TS 24.380 clauses 6.5.2.3.2 and 6.5.2.3.3 step 2: the active floor request queue of a call joined to the
+    // temporary group session, kept at the switch (step 1), and sent to the controlling function as Floor Requests
+    // once the ACK came (nc_acked) and the controlling function has given the floor state over the link
+    // (nc_floor_heard): it discards floor control messages in 'G: Initialising' (clause 6.3.4.1).
+    std::vector<QueuedFloorRequest> nc_queue;
+    bool nc_acked = false, nc_floor_heard = false;
   };
 
   //------------------------------------------------------------------------------
@@ -249,9 +306,53 @@ protected:
     std::unique_ptr<UdpSocket> audio, floor, video; // video: MCVideo only
     bool active = false, origin = false, fanned_out = false, floor_granted = false, incoming_offer = false;
     bool awaiting_answer = false;
+    // TS 24.380 clause 6.3.4.8.1: the constituent group of a temporary group session this leg's invitation was sent
+    // for while the call was in 'G: Initialising'; its final SIP response is awaited there.
+    std::string constituent;
+    // TS 24.379 clauses 10.1.1.4.1.2 and 10.1.1.5: a leg between two MCPTT functions of a temporary group session. At
+    // the controlling function, the leg to a constituent group's non-controlling function (user: the constituent
+    // group's ID, its floor participant in the arbitration); at the non-controlling function, the leg from the
+    // controlling function (user: the temporary group's ID). link_talker and link_track (controlling function): the
+    // user behind the non-controlling function who last asked for the floor and the Track Info of that request,
+    // returned with the arbitration's answer (TS 24.380 clauses 6.3.4.8.4 step 1c i and 6.5.4.6).
+    // awaiting_floor_info: its 200 (OK) said "floor-taken", and the SIP INFO with the floor request is awaited
+    // (TS 24.379 clause 10.1.1.4.1.2, 2xx step 3).
+    // link_required (controlling function): its SIP 183 (Session Progress) carried the indication of required group
+    // members (<required>, TS 24.379 clause 10.1.1.4.2 item 4), so that its SIP 200 (OK) is awaited while TNG1 runs;
+    // link_without_required: its SIP 200 (OK) carried warning 111 (it proceeded without all its required members).
+    bool function_link = false, awaiting_floor_info = false, link_required = false, link_without_required = false;
+    std::string link_peer; // the other function's server (peers_), for its SDP address
+    std::string link_talker;
+    std::optional<TrackInfo> link_track;
+
+    // At the controlling function: the Floor Requests of other clients behind the same non-controlling function, made
+    // while the constituent group's floor participant holds the floor or a queued request for another client (local
+    // policy, src/mcptt/floor_control.cpp); each is passed to the arbitration in turn once that one ends. Kept in
+    // arrival order. link_notice_track: the Track Info a notice to one of them carries (send_floor_notice).
+    struct LinkWaiting {
+      TrackInfo track;
+      std::string user;
+      std::uint8_t priority{};
+    };
+
+    std::vector<LinkWaiting> link_waiting;
+    std::optional<TrackInfo> link_notice_track;
+    // TS 24.380 clause 6.5.2.3.3 step 2a i: the client's last Floor Request, whose fields go to the controlling
+    // function if the request is queued when the call is joined to a temporary group session.
+    std::optional<FloorPacket> floor_request;
+    // This server answered the user's INVITE with a 2xx and waits for its ACK: the user, which offered, is ready to
+    // receive media (RFC 3264 section 5.1), and this server, having sent its answer, may send it media at once
+    // (section 6.1). The leg receives the call's media from then on; it takes part in it once confirmed (active).
+    bool answer_sent = false;
     // Put on hold by its user (RFC 5359 section 2.1, for an announced transfer, TS 24.379
     // clause 11.1.8.2.3 step 1): no media or floor control is sent to or taken from it.
     bool held = false;
+    // TS 24.379 clause 6.3.3.2.4 3A): the user's BYE (or, over a pre-established session, its REFER "BYE", client
+    // clause 17.2.3.2.1 1)) carried the Reason "User requested release": an ad hoc group call ends for all when the user
+    // is authorised (adhoc_release_authorised).
+    bool release_requested = false;
+    // TS 24.281 clause 6.2.4.1 4): the participant's BYE had the Reason "User migration" (clause 22.4.3.2 step 2).
+    bool leaving_migration = false;
     SipResponse answer;
     std::optional<McpttInfo> pending_priority_info;
 
@@ -273,6 +374,13 @@ protected:
     // "mc_ssrc" it returned, which the first Floor Granted assigns (0: none).
     bool implicit_floor = false;
     std::uint32_t implicit_audio_ssrc = 0;
+    // TS 24.380 clause 14.3.4: the 200 (OK) to the initial INVITE granted the floor with "mc_granted"
+    // (grant_implicit_in_answer); the grant sends no Floor Granted, and the leg, permitted from then on, is told no
+    // floor state when it becomes active (initial_floor_state).
+    bool granted_by_answer = false;
+    // MCVideo (TS 24.581 clauses 14.3.7 and 14.3.8): the "mc_video_ssrc" the answer returned with "mc_audio_ssrc"
+    // (implicit_audio_ssrc), which the first Transmission Granted assigns (0: none).
+    std::uint32_t implicit_video_ssrc = 0;
     // MCVideo reception control (TS 24.581 clause 4.1.1.2): whether this participant accepted
     // the current transmission (Receive Media Request) and gets its video relayed.
     bool receiving = true;
@@ -292,6 +400,9 @@ protected:
     // clause 6.3.5.3.8.
     bool sends_without_permission = false, released_floor = false;
     std::uint64_t unpermitted_revoke_ms = 0, unpermitted_media_ms = 0;
+    // RFC 4961 (media.latching, include/mcx/latching.hpp): the addresses the client's media, media plane control and
+    // video latched to; set from each negotiated SDP by set_leg_remote. Off (the SDP addresses) unless configured.
+    MediaLatch latch;
   };
 
   //------------------------------------------------------------------------------
@@ -309,6 +420,17 @@ protected:
   // How often the GKTP document of a key subscription is polled at the GMS (a local choice; TS 24.481 clause 7.7
   // gives no interval).
   static constexpr std::uint64_t key_poll_ms = 5000;
+  // The GMS's answer for one group, user and known key, shared by the subscriptions that ask the same within
+  // key_answer_ms: each poll is a blocking HTTP request, and a user may hold many subscriptions to one group's GKTP
+  // (TS 24.481 clause 7.7), such as those of an earlier client instance that no NOTIFY has yet shown to be gone (RFC
+  // 6665 section 4.2.2), which otherwise hold this server's loop up and delay the NOTIFY of a new group key.
+  struct KeyAnswer {
+    HttpResponse reply;
+    std::uint64_t until = 0;
+  };
+
+  std::map<std::string, KeyAnswer> key_answers_;
+  static constexpr std::uint64_t key_answer_ms = 1000;
   std::unique_ptr<KeyClient> keys_;
   // The MC service this server provides (TS 24.379 or TS 24.281): the profile its program passes, which the
   // configuration's "service" ("mcptt", the default, or "mcvideo") must name.
@@ -369,8 +491,14 @@ protected:
     ended_here_.insert(std::string(dialog));
     // TS 24.380 clause 9.3.2.4.5: the call of a leg over a pre-established session ends with Disconnect; the
     // session stays.
-    if (const auto found = legs_.find(std::string(dialog)); found != legs_.end() && !found->second->pre_session.empty())
+    if (const auto found = legs_.find(std::string(dialog)); found != legs_.end() && !found->second->pre_session.empty()) {
+      // MCVideo, TS 24.281 clause 15.3.2.3: the controlling function's BYE of an ambient viewing call with an
+      // mcvideo-info body becomes a SIP INFO in the session's dialog (pre_session_release_info).
+      if (pre_session_no_media_control() && !parts.empty()) return pre_session_release_info(found->second, parts);
       return pre_session_end_call(found->second);
+    }
+    // The same for the client side of a call relayed over a pre-established session (pre_session_split.cpp).
+    if (pre_session_relay_bye(dialog)) return;
     sip_.bye(dialog, std::move(handler), headers, parts);
   }
 
@@ -383,6 +511,7 @@ protected:
   std::map<std::string, std::shared_ptr<Session>> released_sessions_;
   TaskQueue pending_;
   std::uint64_t last_save_ = 0;
+  std::uint64_t csk_renewal_checked_ms_ = 0; // csk_renewal_tick, once a second
   unsigned next_port_ = 0;
   std::string core_address_, session_service_;
   std::map<std::string, PriorityState> priorities_;
@@ -418,8 +547,9 @@ protected:
   std::map<std::string, AliasSubscription> alias_subscriptions_;
 
   // Split servers (TS 24.379 clause 9A.2.2.2.2): the functional alias information entries of each served user whose
-  // aliases another server owns: user -> alias -> status ("activating", "activated", "deactivating"), the client's
-  // p-id-fa, the take-over request and the current p-id-fa of the status change passed on (clause 9A.2.2.2.6 step 7).
+  // aliases another server owns: user -> alias -> status ("activating", "activated", "deactivating"), the p-id-fa of
+  // the client's PUBLISH that set it (clause 9A.2.2.2.2 item 4; empty for a change of the server's own), the take-over
+  // request and the current p-id-fa of the status change passed on (clause 9A.2.2.2.6 step 7).
   struct ServedAlias {
     std::string status, publish_id, onward_id;
     bool take_over = false;
@@ -455,6 +585,13 @@ protected:
     std::set<std::string> recipients, matching;
     std::optional<EmergencyLocation> location;
     std::uint64_t last_check = 0;
+    // TS 24.379 clauses 12.1A.3.1 3) e) iii) D) and 12.1A.3.3 1) d): the <user-requested-priority> of the original
+    // SIP MESSAGE request, sent as <used-priority> (not modified by local policy).
+    std::optional<unsigned> used_priority;
+    // TS 24.379 clause 12.1A.3.3, "Upon receipt of SIP 2xx responses": acknowledged, the recipients that answered
+    // their alert with a 2xx (the others are the cached list of step 1); informed, the users already sent the
+    // participant lists of clause 6.3.3.1.24 (step 3: "each new user determined to be authorized").
+    std::set<std::string> acknowledged, informed;
   };
 
   std::map<std::string, AdhocAlert> adhoc_alerts_;
@@ -512,11 +649,22 @@ protected:
     // A group the user was implicitly affiliated to for this call (TS 24.379 clause 9.2.2.2.12).
     std::string implicit_group;
     bool ended = false;
+    // The group of a relayed group call, empty for another call (group_calls).
+    std::string group;
     // T12: an ambient listening or viewing call relayed for its listened-to or
     // viewed-to user, whom a call request controlled elsewhere may take away
     // (TS 24.379 clause 11.1.6.4.3, TS 24.281 clause 15.4.3); what waits for its release.
     bool ambient_party = false, ambient_releasing = false, client_released = false;
     std::vector<std::function<void()>> after_release;
+    // TS 24.379 clauses 10.1.1.3.1.2, 11.1.1.3.1.2 and 6.3.2.2.5.3 / 6.3.2.2.6.3 with separate controlling servers: the
+    // client side of the relay is the served user's pre-established session (the dialog of PreSession), not a SIP
+    // dialog: client_dialog is a local name, the relay holds the session's speech and control sockets while the call
+    // is over it (pre_session_split.cpp), and the call is set up and released by the media plane call control of
+    // TS 24.380 clause 9.3.2 (Connect, Disconnect). Empty for a call on demand.
+    std::string pre_session;
+    // The header fields of the BYE to the controlling function when the relay ends: the Reason of the client's REFER
+    // "BYE" over the session (TS 24.379 clause 6.3.2.1.7, the release of an ad hoc group call, clause 17.3.3.2.1).
+    std::vector<SipHeader> bye_headers;
   };
 
   std::map<std::string, std::shared_ptr<Relay>> relays_; // by either dialog
@@ -565,6 +713,14 @@ protected:
     return user.peer.empty() ? headers : route_to(user.peer, std::move(headers));
   }
 
+  // TS 24.379 clauses 10.1.1.4.1.1 step 2, 6.3.3.1.7 step 2 and 6.3.3.1.11 step 4 (and the other requests of the
+  // controlling function to a user): the Request-URI of a request to a user served by a peer is the PSI of that peer's
+  // participating function, the user being named in <mcptt-request-uri>; a user served here is reached at its public
+  // user identity. MCVideo (TS 24.281, the same clauses) still addresses the user's MC service ID to the peer.
+  std::string user_request_uri(const User &user) const {
+    return user.peer.empty() || svc_.service != Service::mcptt ? user.sip : peers_.at(user.peer).service_uri;
+  }
+
   std::string group_controller(const std::string &group) const;
 
   // Private, first-to-answer, ambient listening and ad hoc calls are controlled
@@ -575,7 +731,8 @@ protected:
 
   static std::string header_uri(std::string_view value);
 
-  // TS 24.379 clause 9.2.2.2.6: the user's registration with the controlling servers (parts/peer_registration.hpp).
+  // TS 24.379 clause 9.2.2.2.6: the user's affiliations published to the controlling servers owning the groups
+  // (parts/peer_registration.hpp).
   void register_with_controllers(const User &user, bool withdraw = false, bool refresh = false) {
     peer_registration_.publish(peer_user(user), withdraw, refresh);
   }
@@ -585,12 +742,16 @@ protected:
   PeerUser peer_user(const User &user) const {
     return {user.id,
             user.client,
-            user.sip,
             user.peer,
             user.expires,
             user.groups,
             !user.peer.empty() || affiliation_subscriptions_.own_live(user.id, std::time(nullptr))};
   }
+
+  // The entry of a user served by a peer, learned from its affiliations and requests (split.cpp).
+  User &peer_served(const std::string &id, const std::string &peer);
+  // The users served by peers from the configuration (<service>.participating_servers, split.cpp).
+  void configured_peer_users(const Json &servers);
 
   unsigned media_offset() const;
   // The media port pairs one server hands out from media.rtp_port (offsets 0 to 98 in steps of two): one per leg or
@@ -623,6 +784,21 @@ protected:
 
   static std::vector<SipHeader> relayed_headers(const std::vector<SipHeader> &headers);
 
+  // TS 24.379 clause 6.3.2.1.3 step 4: the header fields of a request passed on to a peer, with its route and this
+  // participating function's PSI asserted.
+  std::vector<SipHeader> relayed_to(const std::string &peer, std::vector<SipHeader> headers = {}) const;
+
+  // TS 24.379 clauses 10.1.1.3.1.1 step 5 and 10.1.3.3 step 5: the bodies of a served user's request passed on to a
+  // peer, the user in <mcptt-calling-user-id>; and the request with those bodies.
+  std::vector<BodyPart> with_calling_user(std::vector<BodyPart> parts, const std::string &id) const;
+  SipMessage relayed_for(const SipMessage &message, const std::string &id) const;
+
+  // The user served here a peer's request is for: its public user identity, or its MC service ID (the Request-URI a
+  // controlling server uses for a user served by a peer, peer_served); nullptr for none.
+  User *served_target(const std::string &uri);
+  // The user served here that a peer's controlling function addressed at this function's PSI (psi_target, split.cpp).
+  User *psi_target(const SipMessage &message, const std::string &peer);
+
   std::string session_alias(const std::string &peer, const std::string &remote);
 
   std::string focus_contact_header(const std::string &uri) const { return "<" + uri + ">;isfocus" + service_tags(); }
@@ -653,8 +829,8 @@ protected:
                     const Json &values);
 
   // ---- Relays between participating and controlling functions (split_relay.cpp): TS 24.379 clause 6.3.2 ----
-  void forward_private_call(const std::string &caller, const std::string &by, const std::string &target,
-                            const std::string &reason);
+  void forward_private_call(const std::string &caller, const std::string &by, const CallForwarding &forwarding,
+                            const std::string &reason, const std::string &by_alias);
 
   void expire_no_answer(const std::shared_ptr<Session> &session);
 
@@ -718,14 +894,15 @@ protected:
 
   std::vector<BodyPart> priority_parts(const McpttInfo &info, const PriorityState *state = nullptr) const;
 
-  void priority_message(User &target, McpttInfo info);
+  void priority_message(User &target, McpttInfo info, bool receipt = false);
 
   void send_priority_notification(const std::shared_ptr<Leg> &leg);
 
   // TS 24.379 clause 10.1.1.4.7 step 6: what an emergency request did to the group's in-progress emergency state.
   enum class EmergencyChange { none, new_state, additional };
   void priority_fanout(const std::string &group, const std::string &sender, McpttInfo change, bool alert_only = false,
-                       EmergencyChange emergency = EmergencyChange::none);
+                       EmergencyChange emergency = EmergencyChange::none, bool tell_sender = false,
+                       bool was_imminent = false);
   static EmergencyChange emergency_change(const McpttInfo &info, bool was_emergency, bool is_emergency);
 
   SipResponse &broadcast_priority_refused(SipResponse &response);
@@ -741,15 +918,25 @@ protected:
   FloorArbitratorOptions floor_options() const;
 
   // TS 24.379 clause 6.3.3.1.19 (TS 24.281 likewise) and TS 24.380 clause 11: the values of the service's service
-  // configuration document (TS 24.484 clauses 8.4 and 9.4) from the CMS, refreshed every 30 seconds.
+  // configuration document (TS 24.484 clauses 8.4 and 9.4, service_config_values), as the server subscribes to it
+  // and retrieves it (TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3, parts/service_config_client.hpp); the last known
+  // values stay while the CMS cannot be reached.
   Json service_config_ = Json::object();
-  std::uint64_t service_config_at_ = 0;
-  void refresh_service_config(std::uint64_t now);
+  ServiceConfigClient service_config_client_{
+      sip_, http_, cfg_, svc_,
+      ServiceConfigClient::Callbacks{[this](std::function<void()> task) { schedule(std::move(task)); },
+                                     [](const std::string &kind, const Json &detail) { event(kind, detail); },
+                                     [this](Json values, const ServiceProtection &protection) {
+                                       service_config_ = std::move(values);
+                                       signalling_protection_ = protection;
+                                     }}};
 
+  // The call settings the service configuration document has (TS 24.484 clauses 8.4.2.7 and 9.4.2.7).
+  Json call_settings() const { return service_config_.value("call_settings", Json::object()); }
   Json service_resource_priority() const { return service_config_.value("resource_priority", Json::object()); }
 
   // TS 24.379 clauses 6.6.2.3.2 and 6.6.3.3.2 (TS 24.281 likewise): the signalling protection of the service
-  // configuration document; nothing until it has been read (service_protection_of).
+  // configuration document; nothing until it has been read (service_config_client_).
   std::optional<ServiceProtection> signalling_protection_;
 
   void schedule(std::function<void()> task) { pending_.push_back(std::move(task)); }
@@ -758,8 +945,15 @@ protected:
   Json internal(const std::string &role, const std::string &path) {
     return common_document(http_, cfg_.at("common"), role, path);
   }
+  // TS 24.481 clause 6.3.3.2.3: the GMS's answer to the GET of a group document, and the group it describes.
+  HttpResponse group_answer(const std::string &group) const {
+    return group_document_response(http_, cfg_.at("common"), cfg_.at(svc_.name).at("service_uri"), group);
+  }
+  Json gms_group(const std::string &group) const { return group_from(group_answer(group)); }
 
   User &authenticated(const SipMessage &message);
+  User &peer_requester(const SipMessage &message, const std::string &peer);
+  std::string conference_subscriber(const std::string &dialog) const;
 
   // The user with the MCPTT ID (or MCVideo ID), whether its service authorisation lasts or not.
   User *by_id(const std::string &id) { return served_by_id(users_, id, false); }
@@ -769,6 +963,10 @@ protected:
   Json with_protection(Json group) const;
 
   bool member(const Json &group, const std::string &id);
+
+  // TS 33.180 clauses 7.3.1 and 7.3.5: whether the user is one the GMS gives the group's GMK to: a member, or, for a
+  // group-broadcast group, a member of one of its subordinate groups (TS 23.379 clause 10.6.2.5.2.1).
+  bool key_member(const Json &group, const std::string &id);
 
   static bool policy_allows_listed(const Json &policy, const char *key, const std::string &id);
 
@@ -856,8 +1054,13 @@ protected:
 
   void notify_peer_alias(const std::string &dialog, const std::string &publish_id = {});
 
-  SipResponse alias_subscribe(const SipMessage &message, const User &user, const McpttInfo &info,
-                              const std::string &req_type);
+  SipResponse alias_subscribe(const SipMessage &message, const std::string &subscriber, const McpttInfo &info,
+                              const std::string &req_type, const std::string &peer = {});
+
+  // TS 24.379 clause 9A.2.2.3.4 (TS 24.281 clause 20.2.2.3.4): a subscription to the users of an alias passed on by
+  // a serving server (clause 9A.2.2.2.10), or a request in its dialog.
+  bool peer_alias_users_subscribe(const SipMessage &message, const std::string &peer, const std::string &event_name,
+                                  SipResponse &response);
 
   static const BodyPart *resource_lists_part(const SipMessage &message);
 
@@ -912,6 +1115,12 @@ protected:
   // it came from, empty for a served user's request.
   SipResponse negotiated_affiliation(const SipMessage &message, const std::string &originator, McpttInfo info,
                                      const std::string &from_peer);
+  // Clause 9.2.2.2.3 for another user (mandatory mode) from `originator`: the target served here changes its
+  // affiliations if the originating user is authorised (step 4, 403 otherwise); a target served by another server gets
+  // the PUBLISH passed on (clause 9.2.2.2.9); no server known to serve the target: 404. `from_peer` names the server
+  // it came from, empty for a served user's PUBLISH.
+  SipResponse other_affiliation_publish(const SipMessage &message, const std::string &originator, McpttInfo info,
+                                        const std::string &from_peer);
 
   // ---- Pre-established sessions (pre_session.cpp): TS 24.379 clause 8, TS 24.380 clause 9.3 ----
   // TS 24.379 clause 8.1A: what the third-party REGISTER told of the SIP core's resource sharing for a public user
@@ -936,6 +1145,8 @@ protected:
     MediaDescription local;
     std::optional<MediaDescription> remote;
     std::unique_ptr<UdpSocket> audio, rtcp, floor;
+    // MCVideo: the session's video socket (service_media), lent to the call's leg as the others are.
+    std::unique_ptr<UdpSocket> video;
     std::unique_ptr<IceAgent> ice;
     std::unique_ptr<PreEstablishedServer> control;
     bool implicit_floor = false; // TS 24.379 clause 6.4: established with an implicit floor request
@@ -947,6 +1158,17 @@ protected:
     // Operator test aid ("pre-session-refuse"): the next REFER with this indication ("emergency", "imminent") is an
     // unauthorised request (TS 24.379 clause 10.1.2.3.2 step 8: the SS's local decision of TS 37.579-2 test 6.1.2.2).
     std::string refuse_next;
+    // TS 24.379 clause 17.3.2.2.1 steps 10 and 11: the REFER of an ad hoc group call over the session waits for the
+    // controlling function's answer to the INVITE; its transaction (SipEngine::respond), empty when none waits.
+    std::string refer_transaction;
+    // The call over the session is an ad hoc group call (clause 17.3.2.2.1): the re-INVITE of a priority call is the
+    // one of clause 6.3.2.1.8.10.
+    bool adhoc_call = false;
+    // MCVideo: the call over the session is an ambient viewing call (its REFER's final 2xx carries the release
+    // capability, TS 24.281 clause 15.2.2.3 step 1) b), annex D.3).
+    bool ambient_call = false;
+    // MCVideo: the call's release was sent as a SIP INFO in the session's dialog (TS 24.281 clause 15.3.2.3).
+    bool release_info_sent = false;
     // The Call-ID of the client's REGISTER the session was established under (CoreRegistration::call_id; empty when
     // no third-party REGISTER was received): a later registration of the user with another Call-ID is another
     // registration of the UE, whose sessions these are not (pre_sessions_end).
@@ -981,10 +1203,27 @@ protected:
   void pre_session_call(const std::string &dialog, const std::string &user_id, PreEstablishedReferRequest refer,
                         std::vector<SipHeader> headers, std::vector<BodyPart> refer_location = {});
   void pre_session_leave(const std::shared_ptr<PreSession> &session);
+  // TS 24.379 clauses 17.3.2.2.1 and 17.3.4.2.1: the REFER of an ad hoc group call (setup or rejoin) over the session.
+  void pre_session_adhoc_refer(const SipMessage &message, const User &user, const std::shared_ptr<PreSession> &session,
+                               const PreEstablishedReferRequest &refer, McpttInfo info, SipResponse &response);
+  void pre_session_adhoc_call(const std::string &dialog, const std::string &user_id, PreEstablishedReferRequest refer,
+                              McpttInfo info, std::vector<SipHeader> headers, std::vector<BodyPart> refer_parts);
+  // The INVITE of a call over the session handled as a client's own (invite_request), the leg bound to the session.
+  void pre_session_dispatch(const std::shared_ptr<PreSession> &session, User &user, SipMessage invite,
+                            const std::string &target);
+  // TS 24.379 clause 17.3.2.2.1: the final response to the REFER waiting for the controlling function's answer.
+  void pre_session_refer_answered(PreSession &session, const SipResponse &answer, const std::string &contact = {});
+  // MCVideo (TS 24.281 clause 22.2.2.2, TS 24.581 clause 15.2.2.1 Editor's Note): no media plane call control over the
+  // session; the REFER's final response tells the client the call's outcome.
+  [[nodiscard]] bool pre_session_no_media_control() const { return svc_.service == Service::mcvideo; }
+  // TS 24.379 clauses 6.3.2.1.8.5 and 6.3.2.1.8.10: the re-INVITE in the session after a priority call's 2xx.
+  void pre_session_priority_reinvite(PreSession &session, const SipResponse &response);
   void pre_session_bind(const std::shared_ptr<PreSession> &session, const std::shared_ptr<Leg> &leg);
   void pre_session_unbind(const std::shared_ptr<PreSession> &session);
   void pre_session_answer(const std::shared_ptr<Leg> &leg, const SipResponse &response);
   void pre_session_end_call(const std::shared_ptr<Leg> &leg);
+  // TS 24.379 clause 11.1.6.3.2.3: the release of an ambient listening call over the session with a <release-reason>.
+  void pre_session_release_info(const std::shared_ptr<Leg> &leg, const std::vector<BodyPart> &bye_parts);
   void pre_session_send(PreSession &session, const PreEstablishedMessage &message);
   void pre_session_control(const std::shared_ptr<PreSession> &session, std::span<const std::uint8_t> bytes);
   void pre_session_events(const std::shared_ptr<PreSession> &session);
@@ -999,10 +1238,47 @@ protected:
   // its free pre-established session; false when it has none (or the call needs what is not implemented here).
   bool pre_session_invite_member(const std::shared_ptr<Session> &session, const std::shared_ptr<Leg> &leg,
                                  const User &user, const McpttInfo &info);
+  // TS 24.281 clause 6.3.2.2.6.1 1) with TS 24.379 clause 6.3.2.2.6.3: an ad hoc group call's invitation as a re-INVITE
+  // in the member's free pre-established session (mcvideo.pre_session_adhoc_reinvite); false when it has none.
+  bool pre_session_adhoc_reinvite(const std::shared_ptr<Session> &call, const std::shared_ptr<Leg> &leg,
+                                  const User &user, const McpttInfo &info);
+
+  // ---- Calls over a pre-established session with separate controlling servers (pre_session_split.cpp) ----
+  // The session whose REFER's INVITE is being relayed to the controlling function (pre_session_dispatch): the relay
+  // relay_outgoing makes for it takes the session's media (pre_session_relay_bind).
+  std::shared_ptr<PreSession> pre_session_relaying_;
+  void pre_session_relay_bind(const std::shared_ptr<PreSession> &session, const std::shared_ptr<Relay> &relay);
+  // The relay of the call over the session, or null.
+  std::shared_ptr<Relay> pre_session_relay(const PreSession &session) const;
+  // TS 24.380 clauses 9.3.2.4.10 and 9.3.2.4.11: the controlling function's answer relayed to the client as Connect or
+  // Disconnect; `answer` as relay_answer passes it on, `response` as received.
+  void pre_session_relay_answered(const std::shared_ptr<Relay> &relay, const SipResponse &response,
+                                  const SipResponse &answer);
+  // TS 24.380 clause 9.3.2.4.5: bye() of the client side of a relay over a session: Disconnect; true when dialog is
+  // such a side.
+  bool pre_session_relay_bye(std::string_view dialog);
+  // TS 24.379 clauses 6.3.2.2.5.3 and 6.3.2.2.6.3: a call the controlling function offers to a served user with a free
+  // session goes over it; false when it goes on demand (Replaces added to headers where the clauses ask for it).
+  bool pre_session_relay_incoming(const std::shared_ptr<Relay> &relay, const User &user, const McpttInfo &info,
+                                  std::vector<SipHeader> &headers, const std::vector<BodyPart> &parts,
+                                  const std::string &contact);
+  // TS 24.379 clauses 6.3.2.1.9 and 10.1.1.3.6: an in-dialog request of the controlling function for the client of a
+  // relay over a session (a re-INVITE, INFO or MESSAGE) goes in the session's dialog.
+  SipResponse pre_session_relay_request(const SipMessage &message, const std::shared_ptr<Relay> &relay);
+  // TS 24.379 clauses 10.1.1.3.1.3 and 11.1.1.3.1.3: the client's re-INVITE for the call relayed over its session.
+  void pre_session_relay_reinvite(const SipMessage &message, const std::shared_ptr<PreSession> &session,
+                                  const std::shared_ptr<Relay> &relay, SipResponse &response);
+  // TS 24.380 clause 4.1.2.1: a pre-established session call control message from the client on a relay's control
+  // socket (an Acknowledge) goes to the session's state machine; true when the datagram is one.
+  bool pre_session_relay_control(const Relay &relay, std::span<const std::uint8_t> bytes, bool clear);
+  // RFC 8445 section 7.3: STUN on a relay's socket over a session goes to the session's ICE agent.
+  bool pre_session_relay_stun(const Relay &relay, RelayStream stream, const Datagram &datagram);
 
   // ---- Group calls (group_call.cpp): TS 24.379 clause 10.1 ----
 
-  void validate_remote(const std::string &user, const MediaDescription &media, bool uncontrolled_allowed = false);
+  // latches: the media is that of a leg of this server, whose streams latch with media.latching (not a relay's).
+  void validate_remote(const std::string &user, const MediaDescription &media, bool uncontrolled_allowed = false,
+                       bool latches = true);
 
   [[nodiscard]] MediaDescription initial_answer_media(const Leg &leg) const;
 
@@ -1207,11 +1483,14 @@ protected:
 
   // ---- Private calls (private_call.cpp): TS 24.379 clause 11.1 ----
   Json user_profile(const std::string &id);
+  std::string user_organization(const std::string &id) const;
 
   Json callee_private_policy(const std::string &id);
 
   std::optional<std::string> protected_private_refusal(const User &user, const MediaDescription &media,
                                                        bool first_to_answer) const;
+
+  std::string user_kms_uri(const std::string &id) const;
 
   std::optional<std::string> kms_redirect(const std::string &mikey, const std::string &callee) const;
 
@@ -1256,6 +1535,9 @@ protected:
 
   SipResponse private_reinvite(const SipMessage &message, const User &user, McpttInfo info,
                                const std::shared_ptr<Leg> &leg);
+  // TS 24.379 clause 11.1.8.2.3 step 3: a re-INVITE with <transfer-announced-ind> goes on to the other party.
+  SipResponse private_transfer_reinvite(const SipMessage &message, const User &user, const McpttInfo &info,
+                                        const std::shared_ptr<Leg> &leg);
 
   void select_first_answer(const std::shared_ptr<Session> &session, const std::shared_ptr<Leg> &winner);
 
@@ -1265,8 +1547,14 @@ protected:
 
   // ---- Ad hoc group calls and alerts (adhoc.cpp): TS 24.379 clauses 17 and 12.1A ----
   Json adhoc_call_policy() const;
+  bool adhoc_auto_commencement(const Session &session) const;
 
   unsigned session_policy_timeout(const char *key, unsigned fallback) const;
+  unsigned emergency_time_limit(const Json &policy) const;
+  std::uint64_t private_emergency_deadline() const;
+  void expire_private_emergency(Session &session);
+  std::size_t group_calls(const std::string &id, const std::string &except) const;
+  bool group_calls_exceeded(const User &user, const McpttInfo &info);
 
   std::string adhoc_group_identity() const;
 
@@ -1288,23 +1576,42 @@ protected:
   SipResponse adhoc_modify(const SipMessage &message, const User &user, const McpttInfo &info,
                            const std::shared_ptr<Leg> &leg);
 
-  void send_adhoc_alert(const AdhocAlert &alert, const std::string &group, const std::string &target, bool active);
+  void send_adhoc_alert(const AdhocAlert &alert, const std::string &group, const std::string &target, bool active,
+                        const std::string &canceller = {}, const std::string &originated_by = {});
 
   void update_adhoc_alert(const std::string &group);
 
+  void adhoc_alert_acknowledged(const std::string &group, const std::string &id);
+
   void adhoc_alert_left(const std::string &group, const std::string &id);
+  // TS 24.281 clause 22.4.3.2 step 2 with clause 6.3.3.1.25: the remaining participants told of a member's
+  // migration (the MESSAGE for notification of ad hoc group call redirection).
+  void adhoc_redirection_notify(const Session &session, const std::string &leaving, const std::string &partner);
+  // The operator's "adhoc-migrating <ID> [<partner ID>]": users whose next leave is due to migration, with their ID in
+  // the partner system.
+  std::map<std::string, std::string> adhoc_migrating_;
 
   void adhoc_alert_joined(const std::string &group, const std::string &id);
 
   void send_adhoc_alert_receipt(const std::string &group, const std::string &id, const std::string &client, bool active,
-                                const std::string &criteria);
+                                const std::string &criteria, bool modification = false);
 
   SipResponse adhoc_alert_message(const SipMessage &message, const User &user, const McpttInfo &info);
 
+  SipResponse adhoc_alert_modify(const SipMessage &message, const User &user, const McpttInfo &info);
+
   // ---- Services relayed by SIP MESSAGE (private_services.cpp): TS 24.379 clauses 10.1.5 and 11.1.5 to 11.1.9 ----
-  void relay_service_message(const User &target, McpttInfo info, bool keep_request_uri = false);
+  void relay_service_message(const User &target, McpttInfo info, bool keep_request_uri = false,
+                             const std::string &answer_transaction = {});
 
   SipResponse private_service_message(const SipMessage &message, const User &user, McpttInfo info);
+
+  // TS 24.379 clause 18: the emergency remote floor request trigger (private_services.cpp).
+  bool in_emergency_state(const std::string &id) const;
+
+  bool remote_floor_call_ongoing(const std::string &group, const std::string &target, const std::string &requester);
+
+  SipResponse remote_floor_trigger(const SipMessage &message, const User &user, const McpttInfo &info);
 
   // ---- Ad hoc group calls (adhoc.cpp): TS 24.379 clause 17 ----
   void revalidate_adhoc(const std::shared_ptr<Session> &session);
@@ -1361,7 +1668,8 @@ protected:
   // ---- Location from the SEAL location management server (seal_location.cpp): TS 24.545 ----
   // This server is a VAL server of TS 24.545 (V19.4.0): it subscribes to users'
   // location at its system's location management server (clause 6.2.6.1.2), is notified
-  // of it (clause 6.2.7) and asks for it on demand (clause 6.2.8.1). Having no HTTP listener, it receives the
+  // of it (clause 6.2.7), asks for it on demand (clause 6.2.8.1), asks which users are in an area (clause 6.2.9.1)
+  // and cancels a client's reporting triggers (clause 6.2.5.3). Having no HTTP listener, it receives the
   // notifications on a long-poll channel at the location management server, read
   // by a thread of its own.
   //------------------------------------------------------------------------------
@@ -1373,6 +1681,8 @@ protected:
   };
 
   std::shared_ptr<SealChannel> seal_channel_;
+
+  std::shared_ptr<SealChannel> seal_open_channel(const std::string &val);
 
   void seal_stop_channel();
   std::string seal_subscription_;
@@ -1393,9 +1703,36 @@ protected:
 
   void seal_locate(const std::string &users, bool history);
 
+  // TS 24.545 clause 6.2.9.1: the users in an area.
+  void seal_query(const std::string &area);
+
+  // TS 24.545 clause 6.2.5.3: cancels a user's location reporting triggers.
+  void seal_cancel(const std::string &user);
+
   void seal_command(const std::string &command);
 
   void seal_tick();
+
+  // The SIP front of the location management server (TS 24.545 clauses 6.2.6.2.1 and 6.2.7.2): the subscriptions the
+  // other MC service servers of this system made over SIP, by server, and the channel their notifications are
+  // fetched on.
+  struct SealFront {
+    std::set<std::string> subscriptions;
+    std::shared_ptr<SealChannel> channel;
+    unsigned sent = 0; // notifications and subscription ends sent on
+  };
+
+  std::map<std::string, SealFront> seal_front_;
+
+  bool seal_front_request(const SipMessage &message, SipResponse &response);
+
+  void seal_front_forward(const std::string &server, const std::string &document);
+
+  void seal_front_send(const std::string &server, const std::string &document);
+
+  void seal_front_tick();
+
+  void seal_front_status();
 
   // ---- Temporary groups formed by the GMS (temporary_groups.cpp): TS 24.481 clauses 6.3.14 and 6.3.15 ----
   // The GMS combines groups into a temporary group: its document lists the
@@ -1450,6 +1787,7 @@ protected:
   followed_configuration(const std::string &identity, const std::vector<ConfigDocument> &documents,
                          const ConfigSubscription *current);
 
+  SipResponse server_config_subscribe(const SipMessage &message, const std::string &identity);
   SipResponse config_subscribe(const SipMessage &message, const std::string &identity,
                                const std::vector<ConfigDocument> &documents);
 
@@ -1498,16 +1836,13 @@ protected:
     std::string registration_group_controller(const std::string &group) override;
     [[nodiscard]] std::uint64_t registration_refresh_ms() const override;
     void each_registration_user(const std::function<void(const PeerUser &)> &visit) override;
-    std::optional<int> registration_refusal(const SipMessage &message, Affiliation &affiliation,
-                                            std::uint64_t &expires_s) override;
-    std::optional<PeerUser> registration_user(const std::string &sip) override;
+    void registration_refused(const std::string &id, const std::string &group, bool deaffiliation) override;
+    [[nodiscard]] bool registration_accepted() const override;
     std::optional<PeerUser> registration_user_by_id(const std::string &id) override;
     bool registration_group_allowed(const std::string &group, const std::string &id, const std::string &peer) override;
-    void withdraw_peer_user(const std::string &sip, const std::string &id) override;
-    void update_peer_user(const std::string &sip, const Affiliation &affiliation, const std::string &peer,
-                          const std::set<std::string> &groups, std::uint64_t expires_s) override;
-    void peer_user_changed(const std::string &sip, const std::optional<PeerUser> &previous,
-                           std::set<std::string> groups) override;
+    bool deaffiliation_refused(const std::string &id, const std::string &group) override;
+    void peer_affiliation(const std::string &id, const std::string &client, const std::string &peer,
+                          const std::string &group, bool affiliated) override;
 
   private:
     McServer &server_;
@@ -1526,9 +1861,14 @@ protected:
   SipResponse incoming(const SipMessage &message);
 
   void send_priority_correction(std::string_view dialog);
+  void send_non_acknowledged(std::string_view dialog);
+  void start_acknowledged_setup(const std::shared_ptr<Session> &session, const std::string &origin);
 
   // ---- SIP dialog state (server.cpp) ----
   void state(std::string_view dialog, SipCallState state, int code);
+  // RFC 6665 section 4.2.2: a NOTIFY of this server failed (481 from a subscriber that no longer knows the
+  // subscription, a timeout, ...: notify_failure_ends_subscription); every subscription held under the dialog goes.
+  void subscription_ended(const std::string &dialog, int status);
 
   // ---- Disconnection and floor control notices (notices.cpp): TS 24.380 clause 6.3 ----
   void disconnect_user(const std::string &id, const std::shared_ptr<Session> &only = {});
@@ -1541,12 +1881,36 @@ protected:
 
   bool regroup_affiliated(const User &user, const std::string &group) const;
 
-  bool eligible(const Leg &leg);
+  bool eligible(const Leg &leg, bool receiving = false);
 
   // ---- Media relay (media.cpp): TS 24.380 clause 6.3, TS 24.581 clause 6.3 ----
   void audio_packet(Leg &leg, const Datagram &datagram);
 
   void unpermitted_media(Leg &leg);
+
+  // RFC 4961 (media.latching): the source check of a packet on a leg's stream, the latch once it passed the stream's
+  // checks, and a packet sent to the stream's peer (false when it has none yet).
+  static std::pair<const std::string &, std::uint16_t> sdp_peer(const Leg &leg, LatchStream stream);
+
+  [[nodiscard]] LatchVerdict latch_check(const Leg &leg, LatchStream stream, const Datagram &datagram,
+                                         bool needs_control = false) const;
+
+  void latch_source(Leg &leg, LatchStream stream, const Datagram &datagram);
+
+  bool send_to_peer(Leg &leg, LatchStream stream, std::span<const std::uint8_t> bytes);
+  // RFC 8445 section 12: the selected pair's remote address of a stream of a completed pre-established session's ICE.
+  [[nodiscard]] std::optional<std::pair<std::string, std::uint16_t>> pre_session_ice_peer(const std::string &pre_session,
+                                                                                          LatchStream stream) const;
+
+  bool media_keepalive(Leg &leg, LatchStream stream, const Datagram &datagram, std::uint8_t payload_type,
+                       std::uint32_t sdp_ssrc);
+
+  void reset_latch(Leg &leg, const MediaDescription &media);
+
+  [[nodiscard]] std::string client_media_host(const std::string &user) const;
+
+  // The server option media.latching (default false).
+  [[nodiscard]] bool media_latching() const { return cfg_.at("media").value("latching", false); }
 
   void unpermitted_media_tick(const Session &session, std::uint64_t now);
 
@@ -1701,10 +2065,13 @@ protected:
   SipResponse relay_gdd_subscribe(const SipMessage &message, const User &user, const std::string &group,
                                   const std::string &owner);
   // The same for any presence subscription about `target` from `originator` passed on to `owner` (also TS 24.379
-  // clause 9.2.2.2.10 step 3); without Expires, `default_expires` is asked for, or the request is answered 423.
+  // clauses 9.2.2.2.10 step 3 and 9A.2.2.2.10 step 4); without Expires, `default_expires` is asked for, or the request
+  // is answered 423. `service`: elements of the request's service information kept in the one passed on (the
+  // <req-type> of clause 9A.2.2.2.10).
   SipResponse relay_presence_subscribe(const SipMessage &message, const std::string &originator,
                                        const std::string &target, const std::string &owner,
-                                       std::optional<std::uint64_t> default_expires, const char *relayed_event);
+                                       std::optional<std::uint64_t> default_expires, const char *relayed_event,
+                                       const std::map<std::string, std::string> &service = {});
   // Clause 8.2.2.2.16, last paragraph: a request in the dialog of a relayed subscription.
   SipResponse relay_gdd_in_dialog(const SipMessage &message, const std::shared_ptr<GddRelay> &relay);
   void forward_gdd_notify(const std::shared_ptr<GddRelay> &relay, const GddRelay::Held &held);
@@ -1759,9 +2126,13 @@ protected:
   std::optional<xmlsec::Key> user_xml_key(const std::string &sip) const;
 
   // TS 24.379 clause 7.3.7 (TS 24.281 clause 7.3.7) and TS 33.180 clauses 5.8 and 9.2.1.4: the CSK key download to
-  // the user with this MC service ID, sent on the operator command "csk-download <MC service ID>" (the specifications
-  // give no renewal period).
-  void send_csk_download(const std::string &id);
+  // the user with this MC service ID, sent on the operator command "csk-download <MC service ID>" and before the
+  // user's CSK reaches its Expiry time (csk_renewal_tick; renewal: the new CSK outlives the one it replaces).
+  void send_csk_download(const std::string &id, bool renewal = false);
+
+  // TS 33.180 clauses 9.2.1.2 and 9.2.1.4: the CSK renewals that are due (security.csk_renewal_lead_s before the
+  // Expiry time of a served user's CSK).
+  void csk_renewal_tick(std::uint64_t now);
 
   std::optional<xmlsec::Key> peer_xml_key(const std::string &peer, bool sending) const;
 
@@ -1777,8 +2148,7 @@ protected:
   struct PrivateCallees {
     std::vector<std::string> reachable;
     PrivateCallDecision last_rejection{480, ""};
-    std::string no_answer_target;
-    unsigned no_answer_timeout = 0;
+    std::optional<CallForwarding> no_answer_forwarding;
   };
 
   // private_call.cpp: rejects a private call INVITE with the status and Warning.
@@ -1789,6 +2159,8 @@ protected:
                                                       const McpttInfo &info, SipResponse &response,
                                                       const BodyPart *&resources);
   // private_call.cpp: TS 24.379 clause 11.1.1.3.1.1 steps 11A and 12, the invitees of a first-to-answer call.
+  std::optional<Warning> functional_alias_call_refused(const McpttInfo &info, const std::string &called_alias);
+
   std::optional<SipResponse> first_to_answer_invitees(const User &user, const McpttInfo &info,
                                                       const BodyPart &resources, SipResponse &response,
                                                       std::vector<std::string> &invitees, bool &list_exempt);
@@ -1887,10 +2259,12 @@ protected:
   SipResponse private_service_rejected(SipResponse &response, const User &user, int status, const std::string &warning);
   // private_services.cpp: TS 24.379 clause 10.1.5.4, relay a remotely initiated group call request or response.
   SipResponse relay_remote_group_call(const User &user, McpttInfo &info, const std::string &target,
-                                      const User &recipient, const std::string &service_type);
+                                      const User &recipient, const std::string &service_type,
+                                      const std::string &transaction);
   // private_services.cpp: TS 24.379 clause 10.1.4.4, TS 24.281 clause 9.2.4.4, relay a group selection change.
   SipResponse relay_group_selection_change(const User &user, McpttInfo &info, const std::string &target,
-                                           const User &recipient, const std::string &service_type);
+                                           const User &recipient, const std::string &service_type,
+                                           const std::string &transaction);
   // private_services.cpp: TS 24.379 clauses 11.1.5.4 to 11.1.9.4, authorise a private call service request.
   std::optional<SipResponse> authorize_private_service(const User &user, McpttInfo &info, const std::string &target,
                                                        const Json &policy, const std::string &type,
@@ -1923,6 +2297,7 @@ protected:
   bool peer_request(const SipMessage &message, const std::string &peer, const std::string &event_name,
                     SipResponse &response);
   // TS 24.379 clauses 9.2.2.3.3 and 9A.2.2.3: affiliation or functional alias PUBLISH from a peer server.
+  static bool per_group_affiliation(const SipMessage &message, const std::string &user);
   bool peer_presence_publish(const SipMessage &message, const std::string &peer, SipResponse &response);
   // The terminating participating function: an INVITE or MESSAGE from a peer for a user served here.
   bool terminating_request(const SipMessage &message, const std::string &peer, SipResponse &response);
@@ -2012,6 +2387,9 @@ protected:
                              SipResponse &response);
   // TS 24.379 clause 9.2.2.2.3: affiliation status change (or functional alias activation) from a client.
   void affiliation_publish(const SipMessage &message, User &user, SipResponse &response);
+  // TS 24.379 clause 9.2.2.2.3 steps 5 to 19: the served user's affiliations changed by a PUBLISH from `originator`
+  // (the user itself, or a user authorised by step 4).
+  void change_affiliation(const SipMessage &message, User &user, const std::string &originator, SipResponse &response);
   // SIP MESSAGE from a served user.
   void user_message(const SipMessage &message, User &user, SipResponse &response);
   // A SIP MESSAGE for a group or call controlled elsewhere goes on to the controlling function.
@@ -2069,6 +2447,61 @@ protected:
   void leg_confirmed(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session);
   // TS 24.380 clause 6.3.4: the floor (or transmission) state told to a newly active leg (a scheduled task).
   void initial_floor_state(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session);
+  // TS 24.380 clause 6.3.4.8.4: a temporary group session leaves 'G: Initialising' once all final responses are in.
+  void floor_initialising_check(const std::shared_ptr<Session> &session);
+
+  // ---- Temporary group sessions through non-controlling functions (non_controlling.cpp) ----
+  // TS 24.379 clause 10.1.1.4.1.2: whether the controlling function of a temporary group session reaches the user
+  // through the non-controlling function of a constituent group controlled elsewhere, and the INVITE to that function.
+  bool via_non_controlling(const Session &session, const std::string &id);
+  void invite_non_controlling(const std::shared_ptr<Session> &session);
+  // TS 24.379 clause 10.1.1.4.1.2: a SIP INFO request with a floor request from a non-controlling function.
+  SipResponse link_info(const SipMessage &message, const std::shared_ptr<Leg> &leg);
+  // TS 24.379 clauses 10.1.1.5.2.2 and 10.1.1.5.2.3: the "SIP INVITE request for non-controlling MCPTT function of an
+  // MCPTT group" from the controlling function of a temporary group.
+  bool non_controlling_request(const SipMessage &message, const std::string &peer, SipResponse &response);
+  SipResponse non_controlling_invite(const SipMessage &message, const std::string &peer, const McpttInfo &info);
+  // The leg between the functions confirmed (ACK or 2xx), or gone (TS 24.379 clause 10.1.1.5.2.4).
+  void link_progress(const std::shared_ptr<Leg> &leg, const SipResponse &answer);
+  // TS 24.379 clause 10.1.1.5.5 and 6.3.4.1.4: a call on a temporary group placed from a constituent group goes
+  // through that group's non-controlling function. constituent_function: the server of that function for the call
+  // request, when it is not the temporary group's controlling function (empty otherwise); temporary_origin_request:
+  // this server is that function; constituent_request, constituent_invite: the controlling function of the
+  // temporary group takes the non-controlling function's INVITE (clause 10.1.1.4.2 step 14 f)).
+  std::string constituent_function(const McpttInfo &info) const;
+  bool temporary_origin_request(const SipMessage &message, User &user, const McpttInfo &info, SipResponse &response);
+  void temporary_origin_answered(const std::shared_ptr<Leg> &link, const std::shared_ptr<Session> &session);
+  bool constituent_request(const SipMessage &message, const std::string &peer, SipResponse &response);
+  SipResponse constituent_invite(const SipMessage &message, const std::string &peer, const McpttInfo &info);
+  bool link_offer_refused(const SipMessage &message, SipResponse &response) const;
+  void link_confirmed(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session);
+  void link_gone(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session);
+  // TS 24.380 clause 6.5.5.2.2: a client of the group joins the non-controlling function's floor participant
+  // interfaces and is told the last floor state the controlling function gave.
+  void non_controlling_joined(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session);
+  // TS 24.380 clauses 6.5.4 and 6.5.5: a floor control message at the non-controlling function, from a client
+  // (from_client) or from the controlling function; the relayed messages are sent on.
+  void non_controlling_floor(Leg &leg, const FloorPacket &packet);
+  // TS 24.380 clause 6.5.2.3.3 steps 2 and 3: the active floor request queue of a joined call goes to the controlling
+  // function, once it can take it (Session::nc_queue).
+  void move_floor_queue(Session &session);
+  void non_controlling_output(const Session &session, NonControllingFloor::Output output);
+  // TS 24.380 clauses 6.5.4.12 and 6.5.4.13: RTP media at the non-controlling function.
+  void non_controlling_audio(Leg &leg, const Datagram &datagram);
+  // TS 24.379 annexes F.5 and J.1.2, TS 24.281 annexes F.5 and I.1.2: the service's info package and body of the
+  // request a non-controlling function reports its current speaker (or transmitter) with, and the <floor-state> (TS
+  // 24.379 clause 6.3.4.2.2.2 step 8) or <transmission-state> (TS 24.281 clause 6.3.4.2.2.2 step 9) of its 200 (OK).
+  [[nodiscard]] const char *link_request_package() const;
+  [[nodiscard]] const char *link_request_mime() const;
+  [[nodiscard]] std::string link_request_xml(const FloorRequestBody &request) const;
+  [[nodiscard]] FloorRequestBody parse_link_request(std::string_view xml) const;
+  [[nodiscard]] const char *link_state(bool taken) const;
+  // A floor control message sent on the leg as it is, with the server's SSRC of the leg (TS 24.380 clause 4.3.3.1).
+  void send_floor_packet(Leg &leg, FloorPacket packet);
+  // TS 24.380 clause 8.2.3.6: the identity a Floor Taken names for a participant of the arbitration: the user behind
+  // a non-controlling function for its leg.
+  std::string floor_party(const Session &session, const std::string &participant) const;
+  void validate_link_media(const Leg &leg, const MediaDescription &media, bool uncontrolled_allowed) const;
   // TS 24.379 clause 6.3.8.1: a disconnected leg leaves its call.
   void leg_disconnected(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session, int code,
                         bool ended_here);
@@ -2132,6 +2565,13 @@ protected:
   virtual void accept_implicit_floor_request(Leg &leg, const MediaDescription &remote, bool initiates) = 0;
 
   //------------------------------------------------------------------------------
+  // TS 24.380 clauses 14.3.4 and 6.3.4.2.2 step 3b (MCPTT): when configured, the 200 (OK) `response` to the leg's
+  // initial INVITE, about to be sent, grants its accepted implicit floor request with "mc_granted" if the floor can be
+  // granted at once (Leg::granted_by_answer); otherwise nothing changes. None for MCVideo.
+  virtual void grant_implicit_in_answer(const std::shared_ptr<Leg> & /*leg*/,
+                                        const std::shared_ptr<Session> & /*session*/, SipResponse & /*response*/) {}
+
+  //------------------------------------------------------------------------------
   // TS 24.380 clauses 6.3.4.3.6 and 6.3.4.4.12 (MCPTT): the floor control server's processing of the implicit floor
   // request of a re-INVITE upgrading the call to an emergency or imminent peril call, accepted in its answer
   // (priority_answer_media, Leg::implicit_floor); run once the answer is sent.
@@ -2153,9 +2593,39 @@ protected:
   virtual void service_media_packets(Leg &leg) = 0;
 
   //------------------------------------------------------------------------------
+  // A control command (the run loop's control FIFO) that is the service's own; true when it was one. The MCVideo
+  // server's lab-only transmission control commands ("tc-..."), for instance; none by default.
+  virtual bool service_command(const std::string & /*command*/) { return false; }
+
+  //------------------------------------------------------------------------------
   // TS 24.281 clauses 6.4 and 13.2.3.2.3: the service's start of a newly active leg (MCVideo: the URL of a pushed
   // recording and the originator's implicit Transmission Request); true when the leg has been told its state.
   virtual bool initial_service_state(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) = 0;
+
+  //------------------------------------------------------------------------------
+  // TS 24.380 clause 6.3.4.8.4 step 1a ii: the implicit floor request of the initiator of a temporary group session
+  // still to be processed when 'G: Initialising' is left, with its floor priority and pre-emption level; none for a
+  // service without that state.
+  virtual std::optional<InitiatorFloorRequest> initiator_floor_request(Leg & /*leg*/,
+                                                                       const std::shared_ptr<Session> & /*session*/) {
+    return std::nullopt;
+  }
+
+  //------------------------------------------------------------------------------
+  // TS 24.380 clause 6.5.2.2 (TS 24.581 clause 6.5.2.2): the media plane control server interface of this function
+  // as the non-controlling function of a group in a temporary group session: MCPTT's floor control server interface
+  // here, MCVideo's transmission control server interface in its server.
+  virtual std::unique_ptr<NonControllingRelay> make_non_controlling();
+
+  //------------------------------------------------------------------------------
+  // TS 24.380 clause 6.5.5.2.2 (TS 24.581 clause 6.5.5.2.2): a client that joined the non-controlling function's
+  // participant interfaces is told the last floor (or transmission) state the controlling function gave.
+  virtual void non_controlling_state(Leg &leg, const Session &session);
+
+  //------------------------------------------------------------------------------
+  // TS 24.380 clause 6.5.5.3.9 (TS 24.581 clause 6.5.5.3.9): RTP media of a client without the permission at the
+  // non-controlling function: a Floor Revoke (Transmission Revoked) with cause #3, once until its release.
+  virtual void non_controlling_unpermitted(Leg &leg);
 
   //------------------------------------------------------------------------------
   // TS 24.281 clause 12.2.3.2.5 step 2: the service's supervision of one call in the tick (MCVideo: the stream of
@@ -2200,6 +2670,8 @@ public:
   // The SEAL polling thread is detached; it ends after its current long poll.
   virtual ~McServer() {
     if (seal_channel_) seal_channel_->running = false;
+    for (auto &[server, front] : seal_front_)
+      if (front.channel) front.channel->running = false;
   }
 
   void run();

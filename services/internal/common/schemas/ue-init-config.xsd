@@ -1,7 +1,8 @@
 <!-- Source: ETSI TS 124 484 V19.4.0 (2026-02), clause 7.2.2.3, the MCPTT UE initial configuration document schema imported by the user profile schemas as "ue-init-config.xsd".
      Taken from the 3GPP/ETSI specification (clause cited above). Only the page
      headers and footers were removed, and 0 attribute value(s) wrapped at a hyphen
-     by the PDF layout were rejoined; the schema text is otherwise unchanged. -->
+     by the PDF layout were rejoined; and the element <DN-Info> is declared, which clause 7.2.2.1 puts in the
+     <anyExt> of <on-network> and the specification's schema only gives a type (DN-InfoType). -->
 <xs:schema xmlns:mcpttiup="urn:3gpp:mcptt:mcpttUEinitConfig:1.0"
   xmlns:xs="http://www.w3.org/2001/XMLSchema"
   targetNamespace="urn:3gpp:mcptt:mcpttUEinitConfig:1.0"
@@ -211,6 +212,7 @@
   <xs:element name="MCIdM-Service-Details" type="mcpttiup:Service-DetailsType"/>
 
   <xs:element name="SNSSAI" type="mcpttiup:SNSSAI-InfoType"/>
+  <xs:element name="DN-Info" type="mcpttiup:DN-InfoType"/>
 
   <xs:complexType name="SNSSAI-InfoType">
     <xs:sequence>

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Group documents: their retrieval from the GMS (TS 24.282 clause 6.3.3) and the subscription to their changes as
@@ -12,10 +12,22 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 6.3.3: the group document from the GMS; nullopt when the group does not exist. With
+// TS 24.282 clause 6.3.3 with TS 24.481 clause 6.3.3.2.3: the group document from the GMS; nullopt when the group does not exist. With
 // mcdata.group_subscription_uri, the documents read are kept and subscribed to
 // (TS 24.481 clause 6.3.13.2.2), and a notified change drops the kept copy.
 std::optional<Json> DataServer::group_document(const std::string &group) {
+  // TS 24.282 clause 23 (regroup.cpp): an ongoing regroup's document; a constituent group of a group regroup is
+  // "regrouped" (clause 23.2.4.1 step 3 d)) while it lasts.
+  if (const auto regroup = regroups_.find(group); regroup != regroups_.end())
+    return regroup_document(group, regroup->second);
+  auto document = fetch_group_document(group);
+  if (document && regrouped_by_.contains(group)) (*document)["regrouped"] = true;
+  return document;
+}
+
+//------------------------------------------------------------------------------
+// The group document of the GMS (cached while subscribed), or none for a group the GMS does not know.
+std::optional<Json> DataServer::fetch_group_document(const std::string &group) {
   const bool subscribing = !cfg_.at("mcdata").value("group_subscription_uri", std::string{}).empty();
   const auto subscription = group_subscriptions_.find(group);
   const bool subscribed = subscription != group_subscriptions_.end() && subscription->second.active;
@@ -24,13 +36,10 @@ std::optional<Json> DataServer::group_document(const std::string &group) {
       ++group_docs_["hits"];
       return kept->second;
     }
-  const auto &common = cfg_.at("common");
   const auto reply =
-      http_.request("GET", common.at("gms").get<std::string>() + "/internal/group?id=" + url_encode(group), {}, {},
-                    common.at("client_id"), common.at("secret"));
+      group_document_response(http_, cfg_.at("common"), cfg_.at("mcdata").at("service_uri"), group);
   if (reply.status == 404) return std::nullopt;
-  if (reply.status != 200) throw std::runtime_error("group document unavailable");
-  auto document = reply.json();
+  auto document = group_from(reply);
   if (subscribing) {
     ++group_docs_["reads"];
     if (subscribed)

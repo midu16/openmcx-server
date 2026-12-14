@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The shared core of the MCPTT and MCVideo servers: construction, the run loop, the SIP dialog state callback, the
@@ -10,7 +10,53 @@
 
 #include "server.hpp"
 
+#include <sstream>
+
 namespace mcx {
+
+//------------------------------------------------------------------------------
+// RFC 6665 section 4.2.2: "If the NOTIFY transaction fails due to the receipt of a 404, 405, 410, 416, 480-485, 489,
+// 501, or 604 response to the NOTIFY request, the notifier MUST remove the corresponding subscription", and SHOULD on a
+// transaction timeout. The SIP engine has ended the dialog; whichever subscription this server held under it goes, so
+// that no NOTIFY is sent on it again: the affiliation status (TS 24.379 clause 9.2.2.2.5, TS 24.281 clause
+// 8.2.2.2.5), service settings (clause 7.3.6.2), functional alias status (clauses 9A.2.2.2.4, 9A.2.2.3.4), group
+// dynamic data (TS 24.281 clause 8.2.2.3.10), conference event package (TS 24.379 clause 10.1.3.4.1) and group key and
+// document subscriptions (TS 24.481 clauses 6.3.13 and 7.7, TS 24.484 clause 6.3.13), and the client side of a
+// relayed conference event or presence subscription (TS 24.379 clause 10.1.3.3, TS 24.281 clause 8.2.2.2.16; the
+// client's answer to a relayed presence NOTIFY has already gone to the notifier upstream).
+void McServer::subscription_ended(const std::string &dialog, int status) {
+  std::vector<std::string> ended;
+  if (affiliation_subscriptions_.erase(dialog)) ended.emplace_back("affiliation");
+  if (settings_subscriptions_.erase(dialog)) ended.emplace_back("service_settings");
+  if (gdd_subscriptions_.erase(dialog)) ended.emplace_back("group_dynamic_data");
+  if (alias_subscriptions_.erase(dialog)) ended.emplace_back("functional_alias");
+  if (peer_alias_subscriptions_.erase(dialog)) ended.emplace_back("peer_functional_alias");
+  if (key_subscriptions_.erase(dialog)) ended.emplace_back("group_key");
+  if (doc_subscriptions_.erase(dialog)) ended.emplace_back("group_document");
+  if (config_subscriptions_.erase(dialog)) ended.emplace_back("configuration");
+  for (auto *sessions : {&sessions_, &released_sessions_})
+    for (auto &[id, session] : *sessions)
+      for (auto it = session->subscriptions.begin(); it != session->subscriptions.end();)
+        if (it->first == dialog || it->second.dialog == dialog) {
+          it = session->subscriptions.erase(it);
+          ended.emplace_back("conference");
+        } else
+          ++it;
+  if (const auto relay = conference_relays_.find(dialog);
+      relay != conference_relays_.end() && relay->second->client_dialog == dialog) {
+    const auto held = relay->second;
+    conference_relays_.erase(held->client_dialog);
+    conference_relays_.erase(held->upstream_dialog);
+    ended.emplace_back("conference_relay");
+  }
+  if (const auto relay = gdd_relays_.find(dialog); relay != gdd_relays_.end() && relay->second->client_dialog == dialog) {
+    end_gdd_relay(relay->second);
+    ended.emplace_back("presence_relay");
+  }
+  Json kinds = Json::array();
+  for (const auto &kind : ended) kinds.push_back(kind);
+  event("subscription_ended_by_notify_failure", {{"dialog", dialog}, {"status", status}, {"subscriptions", kinds}});
+}
 
 //------------------------------------------------------------------------------
 // The SIP dialog state callback: a confirmed leg becomes active and is told the floor (or transmission) state of
@@ -34,7 +80,9 @@ void McServer::state(std::string_view dialog, SipCallState state, int code) {
   if (it == legs_.end()) return;
   auto leg = it->second;
   auto session = leg->session;
-  if (state == SipCallState::confirmed)
+  if (state == SipCallState::early && code / 100 == 2)
+    leg->answer_sent = true; // the 2xx sent, its ACK pending
+  else if (state == SipCallState::confirmed)
     leg_confirmed(leg, session);
   else if (state == SipCallState::disconnected)
     leg_disconnected(leg, session, code, ended_here);
@@ -45,6 +93,7 @@ void McServer::state(std::string_view dialog, SipCallState state, int code) {
 // another won is released; an answer stops TNP1, TS 24.379 clause 6.3.2.5), the call counts as established, and the
 // leg is told the floor (or transmission) state of its call.
 void McServer::leg_confirmed(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) {
+  if (leg->function_link) return link_confirmed(leg, session);
   if (session->first_to_answer && !leg->origin) {
     if (!session->private_request.target.empty() && session->private_request.target != leg->user) {
       leg->active = true; // answered after another invitee won: release it
@@ -57,8 +106,11 @@ void McServer::leg_confirmed(const std::shared_ptr<Leg> &leg, const std::shared_
     }
   }
   leg->active = true;
+  leg->answer_sent = false;
   if (!leg->origin) session->no_answer_deadline = 0; // TS 24.379 clause 6.3.2.5: answered before TNP1 expired
   schedule([this, id = leg->dialog] { send_priority_correction(id); });
+  // TS 24.379 clause 6.3.3.3: the ACK to a SIP 200 (OK) with warning 111 brings the <non-acknowledged-user> list.
+  if (leg->origin && session->proceeded_without) schedule([this, id = leg->dialog] { send_non_acknowledged(id); });
   event("participant_active", {{"user_id", leg->user}, {"session_uri", session->uri}});
   policy_open(*leg);
   if (session->chat) {
@@ -85,6 +137,21 @@ void McServer::initial_floor_state(const std::shared_ptr<Leg> &leg, const std::s
     ambient_floor(session, *leg);
     return;
   }
+  // TS 24.380 clause 6.5.5.2.2: at the non-controlling function of the group, the client's floor participant
+  // interface (non_controlling.cpp).
+  if (session->non_controlling) {
+    if (!leg->function_link) non_controlling_joined(leg, session);
+    return;
+  }
+  // TS 24.380 clause 6.3.4.8: in 'G: Initialising' a participant is told the floor state once it is left; the
+  // initiator's implicit floor request waits for it (clause 6.3.4.8.4).
+  if (session->floor_initialising) {
+    floor_initialising_check(session);
+    return;
+  }
+  // TS 24.380 clause 6.3.5.2.2 item 1b: granted by the 200 (OK) (clause 14.3.4), the participant is in 'U: permitted'
+  // already; told the floor state below only if it has lost the floor since.
+  if (std::exchange(leg->granted_by_answer, false) && session->arbitrator->owner() == leg->user) return;
   if (initial_service_state(leg, session)) return;
   if (session->no_media_control) return; // nothing to arbitrate (TS 24.281 clause 10.2.3)
   const auto owner = session->arbitrator->owner();
@@ -97,16 +164,60 @@ void McServer::initial_floor_state(const std::shared_ptr<Leg> &leg, const std::s
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clauses 6.3.4.2.2 and 6.3.4.8.4: a temporary group session leaves 'G: Initialising' once the initiator's
+// basic floor control state machine is initialised (step 2: its leg active) and every constituent group invited has
+// sent a final SIP response: no invitation sent for it in that state is still unanswered (a leg answered is active, a
+// leg refused or timed out by the SIP timers is gone). The initiator's implicit floor request
+// (initiator_floor_request) and the floor requests cached from the constituent groups are then arbitrated, and every
+// participant is told the outcome.
+void McServer::floor_initialising_check(const std::shared_ptr<Session> &session) {
+  if (!current_session(session) || !session->floor_initialising) return;
+  std::shared_ptr<Leg> origin;
+  std::set<std::string> pending;
+  for (const auto &leg : session_legs(*session)) {
+    if (leg->origin) origin = leg;
+    // A non-controlling function whose 200 (OK) said "floor-taken" has its floor request still to send (TS 24.379
+    // clause 10.1.1.4.1.2, 2xx step 3).
+    if (!leg->origin && (!leg->active || leg->awaiting_floor_info) && !leg->constituent.empty())
+      pending.insert(leg->constituent);
+  }
+  if (!origin || !origin->active || !pending.empty()) return;
+  session->floor_initialising = false;
+  const auto initiator = initiator_floor_request(*origin, session);
+  notices(*session, session->arbitrator->initialised(initiator, monotonic_ms()));
+  const auto owner = session->arbitrator->owner();
+  event("floor_initialised",
+        {{"session_uri", session->uri}, {"implicit_request", initiator.has_value()}, {"owner", owner.value_or("")}});
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.3.8.1: a disconnected leg becomes inactive and leaves its call in a scheduled task.
 void McServer::leg_disconnected(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session, int code,
                                 bool ended_here) {
+  // TS 24.379 clause 6.3.3.3: the final SIP 4xx, 5xx or 6xx response of an invited member that had not accepted
+  // (a required member's is forwarded to the originator with the policy to abandon, complete_setup).
+  if (!leg->active && !leg->origin && !ended_here && (session->invited.contains(leg->user) || leg->link_required))
+    session->refused[leg->user] = code >= 400 && code < 700 ? code : 480;
   leg->active = false;
+  leg->answer_sent = false;
   for (const auto &client : policy_clients_) client->close(leg->dialog);
   schedule([this, leg, session] { release_departed_leg(leg, session); });
   // TS 24.379 clause 17.4.3.2 step 2A (TS 24.281 clause 22.4.3.2 step 2A): the member's own BYE (the dialog ended
   // with 200 (OK), not by this server) leaves the ad hoc group call, after the 200 (OK) of step 2.
   if (session->adhoc && code == 200 && !ended_here)
     schedule([this, group = session->group, id = leg->user] { adhoc_alert_left(group, id); });
+  // TS 24.281 clause 22.4.3.2 step 2 (TS 24.379 clause 17.4.3.2 step 2): the member leaves due to migration (its BYE's
+  // Reason "User migration", clause 6.2.4.1 4), or the operator's "adhoc-migrating" named it): the remaining
+  // participants are told (adhoc_redirection_notify); without the operator's partner ID, <partner-mcvideo-id> is the
+  // user's own MC service ID (this server learns no other).
+  if (session->adhoc && code == 200 && !ended_here) {
+    const auto migrating = adhoc_migrating_.find(leg->user);
+    if (migrating != adhoc_migrating_.end() || leg->leaving_migration) {
+      const auto partner = migrating != adhoc_migrating_.end() ? migrating->second : leg->user;
+      if (migrating != adhoc_migrating_.end()) adhoc_migrating_.erase(migrating);
+      adhoc_redirection_notify(*session, leg->user, partner);
+    }
+  }
   event("participant_left", {{"user_id", leg->user}, {"status", code}, {"session_uri", session->uri}});
 }
 
@@ -129,12 +240,20 @@ void McServer::release_departed_leg(const std::shared_ptr<Leg> &leg, const std::
     return;
   }
   if (!current_session(session)) return;
+  // TS 24.379 clause 10.1.1.5.2.4: the controlling function of the temporary group session left.
+  if (leg->function_link && session->non_controlling) return link_gone(leg, session);
   // Remove the departed leg before dispatching floor notices to survivors.
   legs_.erase(leg->dialog);
   session->dialogs.erase(leg->dialog);
   leg->audio.reset();
   leg->floor.reset();
-  notices(*session, session->arbitrator->release(leg->user, monotonic_ms()));
+  // TS 24.380 clause 6.5.3 step 2: at the non-controlling function the client's floor participant interface goes.
+  if (session->non_controlling)
+    session->non_controlling->remove(leg->user);
+  else
+    notices(*session, session->arbitrator->release(leg->user, monotonic_ms()));
+  // TS 24.380 clause 6.3.4.8.4: a refused or failed invitation is its constituent group's final SIP response.
+  if (session->floor_initialising) schedule([this, session] { floor_initialising_check(session); });
   if (!session->ambient.empty()) {
     // TS 24.379 clause 11.1.6.4.3: the listening user's BYE follows the listened-to user's
     // release; TS 24.379 clause 11.1.6.4.4: a participant's BYE releases the other one.
@@ -152,8 +271,17 @@ void McServer::release_departed_leg(const std::shared_ptr<Leg> &leg, const std::
     return;
   }
   if (!session->chat && leg->origin &&
-      (!session->established || session->broadcast || session->policy.value("end_when_initiator_leaves", true)))
+      (!session->established || session->broadcast || session->policy.value("end_when_initiator_leaves", true))) {
     for (const auto &other : session_legs(*session)) bye(other->dialog);
+  }
+  // TS 24.379 clause 6.3.3.2.4 3A): an authorised user's BYE with the Reason "User requested release" releases an ad hoc
+  // group call for each participant (clause 6.3.3.1.5), whatever the release policy of step 3 says.
+  else if (session->adhoc && leg->release_requested &&
+           adhoc_release_authorised(cfg_.at(svc_.name).value("adhoc_call", Json::object()), leg->user,
+                                    leg->origin || leg->user == session->initiator)) {
+    event("adhoc_call_released_by_user", {{"user_id", leg->user}, {"session_uri", session->uri}});
+    for (const auto &other : session_legs(*session)) bye(other->dialog);
+  }
   notify_conference(session, session->dialogs.empty());
   if (session->dialogs.empty()) {
     sessions_.erase(session->group);
@@ -172,34 +300,9 @@ void McServer::release_departed_leg(const std::shared_ptr<Leg> &leg, const std::
 // TS 24.379 clauses 6.3.8.1 and 6.3.8.2 (T4, TNG3, private call timer, minimum affiliated members) and TS 23.379
 // clause 10.6.2.5.2 step 3 (broadcast); policy revalidation; expiry of subscriptions and registrations; and the
 // status file.
-//------------------------------------------------------------------------------
-// TS 24.379 clause 6.3.3.1.19 and TS 24.380 clause 11: read the service configuration from the CMS every 30 seconds,
-// every 2 seconds until the first answer.
-void McServer::refresh_service_config(std::uint64_t now) {
-  const bool known = !service_config_.empty();
-  if (service_config_at_ && now - service_config_at_ < (known ? 30000u : 2000u)) return;
-  service_config_at_ = now;
-  try {
-    auto config = internal("cms", std::string("/internal/service-config?service=") + svc_.name);
-    if (!config.is_object() || !config.contains("resource_priority")) return;
-    auto protection = service_protection_of(config);
-    if (!protection) return;
-    if (config != service_config_)
-      event("service_config_read",
-            Json{{"resource_priority", config.at("resource_priority")},
-                 {"signalling_protection", config.at("signalling_protection")},
-                 {"protection_between_servers", config.at("protection_between_servers")}});
-    service_config_ = std::move(config);
-    signalling_protection_ = protection;
-  } catch (const std::exception &error) {
-    if (!known) event("service_config_unavailable", Json{{"reason", error.what()}});
-  }
-}
-
-//------------------------------------------------------------------------------
 void McServer::tick() {
   auto now = monotonic_ms();
-  refresh_service_config(now);
+  service_config_client_.tick(now);
   if (!policy_clients_.empty()) policy_tick(now);
   location_.tick(now);
   docsub_tick(now);
@@ -224,6 +327,7 @@ void McServer::tick() {
   for (const auto &[group, session] : sessions_) supervise_session(group, session, now);
   retry_floor_messages(now);
   expire_users(now);
+  csk_renewal_tick(now);
   if (now - last_save_ > 200) save_status(now);
 }
 
@@ -239,6 +343,15 @@ void McServer::expire_emergency_states(std::uint64_t now) {
       apply_priority(group, "", change, profile);
       schedule([this, group, change] { priority_fanout(group, "", change); });
       event("emergency_timer_expired", {{"group_id", group}});
+    } else if (!priority.emergency && priority.imminent && priority.imminent_deadline &&
+               now >= priority.imminent_deadline) {
+      // TS 24.481 clause 7.2.8: the timeout for the cancellation of an in-progress imminent peril group call.
+      McpttInfo change;
+      change.imminent_peril = false;
+      const auto profile = priority.profile;
+      apply_priority(group, "", change, profile);
+      schedule([this, group, change] { priority_fanout(group, "", change); });
+      event("imminent_peril_timer_expired", {{"group_id", group}});
     }
   }
 }
@@ -291,6 +404,9 @@ void McServer::resume_preempted_fanouts(std::uint64_t now) {
 // timers, the end of a broadcast (TS 23.379 clause 10.6.2.5.2 step 3) and the policy revalidation every 2 s.
 void McServer::supervise_session(const std::string &group, const std::shared_ptr<Session> &session, std::uint64_t now) {
   complete_setup(session);
+  if (session->private_call && session->priority.emergency && session->priority.emergency_deadline &&
+      now >= session->priority.emergency_deadline)
+    expire_private_emergency(*session);
   if (!session->ambient.empty()) {
     // TS 24.379 clause 11.1.6.4.1 step 9: the private call timer runs from the invitation. The
     // listened-to user transmits throughout, so there is no inactivity release.
@@ -345,12 +461,15 @@ void McServer::supervise_call_timers(const std::string &group, const std::shared
   const bool timed = !priority.emergency && !(session->adhoc && priority.imminent);
   const bool tng2 =
       session->adhoc && priority.emergency && priority.emergency_deadline && now >= priority.emergency_deadline;
+  // TS 24.379 clause 6.3.3.5: TNG3 is stopped while the group's call is part of a temporary group session through
+  // this server's non-controlling function (merged, clause 10.1.1.5.2.3, or started for it, clause 10.1.1.5.2.2,
+  // where this server is no controlling function of the call), and starts again when it is split (link_gone).
+  const bool tng3 = duration && timed && session->nc_temporary.empty();
   // TS 24.379 clause 11.1.4.1 NOTE: a private call without floor control is ended only by a
   // client; it has neither T4 (Inactivity) nor the private call timer.
   const bool supervised = !session->no_media_control;
   if ((supervised && inactivity && now >= session->last_media && now - session->last_media >= inactivity) ||
-      (supervised && duration && timed && now >= session->normal_since && now - session->normal_since >= duration) ||
-      tng2 ||
+      (supervised && tng3 && now >= session->normal_since && now - session->normal_since >= duration) || tng2 ||
       (!session->private_call && !session->adhoc &&
        !sufficient_affiliation(group, session->members, session->policy, false)))
     for (const auto &leg : session_legs(*session)) bye(leg->dialog);
@@ -408,8 +527,10 @@ void McServer::revalidate_group_call(const std::string &group, const std::shared
           notices(*session, session->arbitrator->remove(id, now));
       for (const auto &id : members) notices(*session, session->arbitrator->add(id));
       session->members = members;
+      // The leg between the functions of a temporary group session stands for a constituent group or the temporary
+      // group, not a member (non_controlling.cpp).
       for (const auto &leg : session_legs(*session))
-        if (!member(policy, leg->user)) revoked.push_back(leg->user);
+        if (!leg->function_link && !member(policy, leg->user)) revoked.push_back(leg->user);
     } else if (!member(policy, session->initiator)) {
       // A hierarchy call keeps its resolved receivers; losing the initiator ends it.
       for (const auto &leg : session_legs(*session)) revoked.push_back(leg->user);
@@ -491,6 +612,7 @@ void McServer::save_status(std::uint64_t now) {
   status_["group_document_subscriptions"] = docsub_status();
   status_["configuration_subscriptions"] = {{"counters", configsub_counters_.json()},
                                             {"active", config_subscriptions_.size()}};
+  status_["service_configuration"] = service_config_client_.status();
   status_["xml_protection"] = {
       {"enabled", xml_protection()}, {"encrypted", xml_encrypted_},         {"decrypted", xml_decrypted_},
       {"refused", xml_refused_},     {"integrity", integrity_protection()}, {"signed", xml_signed_},
@@ -561,10 +683,29 @@ Json McServer::session_status(const std::string &group, const std::shared_ptr<Se
                                                         : "prearranged"},
                 {"initiator", session->initiator},
                 {"floor_owner", session->arbitrator->owner().value_or("")},
+                {"floor_initialising", session->floor_initialising},
                 {"participants", Json::array()},
                 {"established", session->established},
                 {"priority", priority_name(priority)},
                 {"alerts", priority.alerts}};
+  // TS 24.379 clauses 10.1.1.4.1.2 and 10.1.1.5: a call in a temporary group session through a non-controlling
+  // function: at that function, the temporary group, whether the call was joined to it, and the client permitted to
+  // send media; at the controlling function, the constituent groups reached through one, and who talks behind each.
+  if (session->non_controlling) {
+    entry["non_controlling"] = {{"temporary_group_id", session->nc_temporary},
+                                {"merged", session->nc_merged},
+                                {"originated", session->nc_originated},
+                                {"talker", session->non_controlling->talker().value_or("")},
+                                {"passive_queue", session->non_controlling->passive_queue()}};
+    entry["floor_owner"] = session->non_controlling->talker().value_or("");
+  }
+  for (const auto &leg : session_legs(*session))
+    if (leg->function_link && !session->non_controlling) {
+      Json waiting = Json::array();
+      for (const auto &request : leg->link_waiting) waiting.push_back(request.user);
+      entry["non_controlling_groups"][leg->user] = {
+          {"active", leg->active}, {"talker", leg->link_talker}, {"waiting", waiting}};
+    }
   if (!session->hierarchy.empty()) {
     entry["hierarchy"] = session->hierarchy;
     entry["subordinate_groups"] = session->subordinate_groups;
@@ -635,6 +776,9 @@ McServer::McServer(const ServiceProfile &service, Json cfg, bool disable_tls)
            [this](std::string_view dialog) {
              const auto id = std::string(dialog);
              schedule([this, id] { send_priority_correction(id); });
+           },
+           [this](std::string_view dialog, int status) {
+             schedule([this, id = std::string(dialog), status] { subscription_ended(id, status); });
            }}),
       core_address_(resolve_ipv4(cfg_.at("trusted_core"))) {
   session_service_ = cfg_.at(svc_.name).at("service_uri").get<std::string>();
@@ -657,6 +801,7 @@ McServer::McServer(const ServiceProfile &service, Json cfg, bool disable_tls)
   for (const auto &[group, name] : group_controllers.items())
     if (!peers_.contains(name.get<std::string>()))
       throw std::runtime_error("group controller " + name.get<std::string>() + " is not a configured server");
+  configured_peer_users(mcptt.value("participating_servers", Json::object()));
   status_ = {{"sip_transport", disable_tls ? "tcp" : "tls"},
              {"instance_id", random_id()},
              {"role", "server"},
@@ -670,8 +815,11 @@ McServer::McServer(const ServiceProfile &service, Json cfg, bool disable_tls)
 // The SDP answer of a leg this server offered: the answer must keep the media plane control, the floor SSRC, the
 // media protection, the floor priority and the queueing of the offer; otherwise the dialog is ended.
 void McServer::media_answered(std::string_view dialog, const MediaDescription &answered) {
-  // TS 24.379 clause 8.3.2.2: the negotiated media of a pre-established session after its modification.
+  // TS 24.379 clause 8.3.2.2: the negotiated media of a pre-established session after its modification. During a
+  // call over the session the SDP is the call's and leaves the session's media as they are
+  // (pre_session_takes_answered_media).
   if (const auto pre = pre_sessions_.find(std::string(dialog)); pre != pre_sessions_.end()) {
+    if (!pre_session_takes_answered_media(!pre->second->call_leg.empty())) return;
     // RFC 3264 section 8.2: a call over the session without floor control keeps the session's control channel.
     pre->second->remote = session_media_keeping_control(answered, pre->second->remote);
     return;
@@ -684,7 +832,10 @@ void McServer::media_answered(std::string_view dialog, const MediaDescription &a
       const bool uncontrolled = it->second->session->no_media_control;
       // TS 24.380 clause 14.4: parameters the answer has that the offer lacked are discarded (an
       // "mc_implicit_request" is never read from a leg this server offered).
-      validate_remote(it->second->user, media, uncontrolled);
+      if (it->second->function_link)
+        validate_link_media(*it->second, media, uncontrolled);
+      else
+        validate_remote(it->second->user, media, uncontrolled);
       if ((media.control == MediaControl::none) != uncontrolled)
         throw std::runtime_error("media plane control answer differs from offer");
       // The user's SSRC for this server's messages (peer_floor_ssrc_refused); the leg's own, again in a later answer
@@ -773,6 +924,14 @@ void McServer::run() {
         for (const auto &[key, session] : sessions_)
           if (!session->ambient.empty() && (id == "all" || session->listened_to == id)) found.push_back(session);
         for (const auto &session : found) release_ambient(session, "administrator-action");
+      } else if (command.starts_with("group-document ")) {
+        // Operator and test aid: what this server takes from a group's document at the GMS.
+        const auto group = command.substr(15);
+        try {
+          event("group_document_read", {{"group_id", group}, {"group", gms_group(group)}});
+        } catch (const std::exception &error) {
+          event("group_document_read", {{"group_id", group}, {"error", error.what()}});
+        }
       } else if (command.starts_with("seal-")) {
         try {
           seal_command(command);
@@ -793,36 +952,63 @@ void McServer::run() {
         } catch (const std::exception &error) {
           event("pre_session_command_failed", {{"command", command}, {"reason", error.what()}});
         }
+      } else if (command.starts_with("adhoc-migrating ")) {
+        // TS 24.281 clause 22.4.3.2 step 2 (TS 24.379 clause 17.4.3.2 step 2): how the controlling function learns that
+        // a user leaves an ad hoc group call due to migration is not specified; the operator names the user (and the
+        // MC service ID the partner system provides, default the same ID): "adhoc-migrating <ID> [<partner ID>]". The
+        // user's next BYE leaving an ad hoc group call is taken as such a leave (leg_disconnected).
+        std::istringstream words(command.substr(16));
+        std::string id, partner;
+        words >> id >> partner;
+        if (!id.empty()) {
+          adhoc_migrating_[id] = partner.empty() ? id : partner;
+          event("adhoc_migrating", {{"user_id", id}, {"partner_id", adhoc_migrating_[id]}});
+        }
       } else if (command.starts_with("csk-download ")) {
         send_csk_download(command.substr(13));
       } else if (command.starts_with("regroup-remove ")) {
         // TS 24.379 clause 16.2.3.3: the controlling function decides to remove a regroup.
         const auto id = command.substr(15);
         if (!regroup_decide_remove(id)) event("regroup_remove_unknown", {{"regroup", id}});
+      } else if (!service_command(command)) {
+        event("control_command_unknown", {{"command", command}});
       }
     }
     pre_session_poll();
     for (auto &[id, leg] : legs_) {
-      for (int index = 0; index < 32; index++) {
-        auto datagram = leg->floor->receive();
-        if (!datagram) break;
-        if (pre_session_leg_stun(*leg, IceStream::Control, *datagram)) continue; // RFC 7983
-        try {
-          media_control_packet(*leg, *datagram);
-        } catch (const std::exception &error) {
-          status_["floor_rejected_packets"] = status_.value("floor_rejected_packets", 0ULL) + 1;
-          event("floor_rejected", {{"reason", error.what()}});
-        }
-      }
+      // A leg's speech and media plane control in the order they arrived (the kernel's receive times): a participant
+      // sends its last RTP media, then its Floor Release ('U: has permission', TS 24.380 clause 6.2.4.4), on another
+      // port. When both wait here (this loop was late), the speech before the Floor Release is still the permitted
+      // participant's and is forwarded; media after it, which a participant sends only in error, is dropped and
+      // revoked as unpermitted (clauses 6.3.5.3.8, 6.3.5.4.6). Without receive times the speech goes first.
+      std::vector<Datagram> speech, control;
       for (int index = 0; index < 32; index++) {
         auto datagram = leg->audio->receive();
         if (!datagram) break;
-        if (pre_session_leg_stun(*leg, IceStream::Audio, *datagram)) continue;
-        try {
-          audio_packet(*leg, *datagram);
-        } catch (const std::exception &error) {
-          status_["media_rejected_packets"] = status_.value("media_rejected_packets", 0ULL) + 1;
-          event("media_rejected", {{"reason", error.what()}});
+        speech.push_back(std::move(*datagram));
+      }
+      for (int index = 0; index < 32; index++) {
+        auto datagram = leg->floor->receive();
+        if (!datagram) break;
+        control.push_back(std::move(*datagram));
+      }
+      for (auto &[socket, datagram] : in_arrival_order(std::move(speech), std::move(control))) {
+        if (socket == 0) {
+          if (pre_session_leg_stun(*leg, IceStream::Audio, datagram)) continue;
+          try {
+            audio_packet(*leg, datagram);
+          } catch (const std::exception &error) {
+            status_["media_rejected_packets"] = status_.value("media_rejected_packets", 0ULL) + 1;
+            event("media_rejected", {{"reason", error.what()}});
+          }
+        } else {
+          if (pre_session_leg_stun(*leg, IceStream::Control, datagram)) continue; // RFC 7983
+          try {
+            media_control_packet(*leg, datagram);
+          } catch (const std::exception &error) {
+            status_["floor_rejected_packets"] = status_.value("floor_rejected_packets", 0ULL) + 1;
+            event("floor_rejected", {{"reason", error.what()}});
+          }
         }
       }
       if (leg->video) service_media_packets(*leg);

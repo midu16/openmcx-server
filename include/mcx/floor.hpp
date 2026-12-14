@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCPTT floor control: the RTCP APP packet coding shared with MCVideo transmission control (TS 24.380 clause 8.1,
@@ -307,6 +307,39 @@ FloorField queued_requests_result_field(std::uint16_t result);
 // TS 24.380 clause 8.2.3.25: reads the Queued Floor Requests Result field.
 std::uint16_t read_queued_requests_result(const FloorField &field);
 //------------------------------------------------------------------------------
+// TS 24.380 clause 8.2.3.25: the Queued Floor Requests Result values.
+enum class QueuedRequestsResult : std::uint16_t {
+  Removed = 0,       // the queued floor requests of all users listed (or all of them) removed
+  NotAuthorized = 1, // not authorised to remove them
+  QueueEmpty = 2,    // the floor request queue is already empty
+  NoneQueued = 3,    // none of the users listed has a queued floor request
+  SomeNotRemoved = 4,
+  SomeNotQueued = 5, // some of the users listed have no queued floor request
+  Unknown = 255,
+};
+//------------------------------------------------------------------------------
+// TS 24.380 clause 8.2.15: the Queued Floor Requests message the floor control server sends in answer to a Cancel
+// Request (clauses 6.3.4.4.13 steps 1a and 2c, 6.3.5.4.12 step 2a, 6.3.5.5.11 step 2a; purpose '1', Cancel Result,
+// with the result) or to tell a queued participant its request was removed (clause 6.3.4.4.13 step 2b; purpose '2',
+// Cancel Notification, no result). Both carry the requester's MCPTT ID as the Requested Party's Identity (clause
+// 8.2.15, coded as the User ID of clause 8.2.3.8); a Cancel Result also the List of Queued Users still queued when
+// not empty (clause 6.3.4.4.13 step 2c iv) and the Functional Alias and Track Info of the request when it had them.
+FloorPacket queued_requests_message(std::uint32_t ssrc, QueuedRequestsPurpose purpose, std::string_view requester,
+                                    std::optional<std::uint16_t> result = std::nullopt,
+                                    const std::vector<std::string> &remaining = {},
+                                    const FloorField *functional_alias = nullptr,
+                                    const FloorField *track_info = nullptr);
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.3.5.4.12 and 6.3.5.5.11: whether a participant type (TS 24.481 clause 7.2.8, <participant-type>
+// of the member's <entry>) authorises cancelling the queued floor requests of other users: a dispatcher, dispatch
+// supervisor or MC service administrator. Case, spaces, hyphens and underscores are not significant.
+bool queue_cancel_participant_type(std::string_view participant_type);
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.4.16 step 3: the Floor Revoke <Reject Cause> of a floor revoked on another client's Floor
+// Revoke Request. The step says #8, but the cause table of clause 8.2.10.2 codes "Revoked by another MCPTT client" as
+// #7 and defines no #8; the coded value is used.
+inline constexpr std::uint16_t revoke_cause_revoked_by_another_client = 7;
+//------------------------------------------------------------------------------
 // TS 24.380 clause 8.2.3.26: builds the Media Flow Control Indicator field: bit A '0' stop, '1' resume.
 FloorField media_flow_control_field(bool resume);
 //------------------------------------------------------------------------------
@@ -389,9 +422,11 @@ class FloorAckRetry {
 public:
   FloorAckRetry(std::uint32_t local_ssrc, std::uint32_t peer_ssrc, std::uint16_t peer_source,
                 std::uint64_t retry_ms = 1000, unsigned max_transmissions = 3);
+
   // TS 24.380 clauses 4.3.3.1 and 8.2.13: the SSRC of the peer's Floor Ack, once known: without multiplexing the
   // peer's own SSRC, which this endpoint learns from the peer's first packet (floor_receive_ok); 0 matches no Ack.
   void set_peer_ssrc(std::uint32_t peer_ssrc) { peer_ssrc_ = peer_ssrc; }
+
   // Caller transmits the initial packet; this method schedules repeats.
   void send(const FloorPacket &packet, std::uint64_t now_ms);
   bool receive(const FloorPacket &ack);
@@ -473,11 +508,24 @@ public:
   std::vector<FloorPacket> tick(std::uint64_t now_ms);
   std::vector<FloorType> take_failed();
   bool confirm_queued_grant();
+  // TS 24.380 clause 6.2.4.7.2 ('MCPTT call release - 1', in any state): "1. shall stop sending floor control
+  // messages and stop all running timers; [...] 3. shall enter the 'Releasing' state". The caller stops the RTP media
+  // (step 2) and, on 'MCPTT call release - 2' (clause 6.2.4.8.2), drops the instance.
+  void release_call();
+
   // The MCPTT ID of this participant: a Floor Release Multi Talker naming it ends 'U: pending Release'
   // (clause 6.2.4.6.9 step 2).
   void set_user_id(std::string user_id) { user_id_ = std::move(user_id); }
+
   // The session was initiated as a broadcast group call (FloorParticipantTimerOptions::broadcast), once known.
   void set_broadcast(bool broadcast) { options_.broadcast = broadcast; }
+
+  // TS 24.380 clause 6.2.4.4.11 item 7.: the next Floor Request is sent with pre-emptive floor priority (the user
+  // "explicitly requests to pre-empt the current RTP media packets' sender", clause 6.2.1 NOTE): a Floor Taken in
+  // 'U: pending Request' then leaves the participant there, T101 running. Cleared by each Floor Request sent.
+  void set_next_request_preemptive(bool preemptive) { next_request_preemptive_ = preemptive; }
+  // The Floor Request this 'U: pending Request' waits on was sent with pre-emptive floor priority.
+  bool preemptive_request() const { return state_ == FloorParticipantState::PendingRequest && preemptive_request_; }
 
   bool awaiting_user_confirmation() const { return queued_granted_at_.has_value(); }
 
@@ -492,10 +540,14 @@ private:
   FloorParticipantTimerOptions options_;
   FloorParticipantState state_{FloorParticipantState::NoPermission};
   std::optional<FloorPacket> pending_;
+  bool next_request_preemptive_{false}, preemptive_request_{false};
   std::uint64_t last_sent_ms_{};
   unsigned transmissions_{};
   std::uint32_t local_ssrc_{};
   std::optional<std::uint64_t> last_remote_media_;
+  // The last Floor Taken had the Floor Indicator G-bit (Dual floor): T103 runs for that talker, which a Floor Granted
+  // in 'U: queued' does not stop (clause 6.2.4.9.4 step 6).
+  bool taken_dual_floor_{false};
   std::optional<std::uint64_t> queued_granted_at_;
   std::optional<std::uint64_t> queued_requests_at_;
   std::string user_id_;
@@ -548,6 +600,13 @@ public:
   [[nodiscard]] std::uint64_t talk_time_remaining(std::uint64_t now_ms) const override;
 
   std::vector<FloorNotice> release(std::string_view participant, std::uint64_t now_ms) override;
+  QueuedRequestsCancellation cancel_queued(const std::optional<std::vector<std::string>> &users) override;
+  [[nodiscard]] std::vector<QueuedFloorRequest> queued_requests() const override;
+  std::vector<FloorNotice> revoke(std::string_view participant, std::uint64_t now_ms, std::uint16_t cause) override;
+  void initialise() override;
+  void cache_constituent_request(const ConstituentFloorRequest &request) override;
+  std::vector<FloorNotice> initialised(const std::optional<InitiatorFloorRequest> &initiator,
+                                       std::uint64_t now_ms) override;
   // Adds authorization without changing ownership, queue ordering, or timers.
   std::vector<FloorNotice> add(std::string_view participant) override;
   std::vector<FloorNotice> remove(std::string_view participant, std::uint64_t now_ms) override;
@@ -581,6 +640,10 @@ private:
   std::uint64_t last_grant_ms_{};
   std::optional<std::uint64_t> idle_sent_ms_;
   unsigned idle_transmissions_{};
+
+  // TS 24.380 clause 6.3.4.8: 'G: Initialising', and the floor requests of the constituent MCPTT groups cached in it.
+  bool initialising_{false};
+  std::vector<ConstituentFloorRequest> constituent_requests_;
 
   std::vector<std::string> authorized_;
   std::optional<std::string> owner_;

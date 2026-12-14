@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Requester authorisation and priority call conditions of the controlling function (TS 24.379 clause 6.3.3.1).
@@ -94,7 +94,9 @@ bool McServer::ric_priority(const std::string &user, const std::string &target, 
 // Helper: the priority state of a call: a private or ad hoc call keeps its own (an ad hoc call may be an
 // emergency or imminent peril call, TS 24.379 clause 17.4.2.2 step 3A), a group call that of its group.
 const McServer::PriorityState &McServer::call_priority(const Session &session) {
-  if (session.private_call || session.adhoc) return session.priority;
+  // TS 24.379 clause 6.3.4.1.2 step 6: at the non-controlling function of a constituent group the call has the
+  // priority the controlling function of the temporary group session gave in its INVITE, not the group's own.
+  if (session.private_call || session.adhoc || !session.nc_temporary.empty()) return session.priority;
   return priorities_[session.group];
 }
 
@@ -112,15 +114,12 @@ const char *McServer::priority_name(const PriorityState &state) {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 6.3.3.1.19: the Resource-Priority header field value provisioned for the call state.
+// TS 24.379 clause 6.3.3.1.19: the Resource-Priority header field value provisioned for the call state; none when the
+// service configuration document has no resource priorities (an emergency call is not refused for that).
 std::vector<SipHeader> McServer::priority_headers(const Json &, const PriorityState &state) const {
   const auto values = service_resource_priority();
   const auto value = values.value(priority_name(state), std::string{});
-  if (value.empty()) {
-    if (state.emergency || state.imminent)
-      throw std::runtime_error("priority Resource-Priority values are not provisioned");
-    return {};
-  }
+  if (value.empty()) return {};
   if (value.find_first_of("\r\n ,") != std::string::npos || value.find('.') == std::string::npos)
     throw std::runtime_error("invalid provisioned Resource-Priority");
   return {{"Resource-Priority", value}};
@@ -152,9 +151,9 @@ std::optional<EmergencyLocation> McServer::message_location(const SipMessage &me
 std::vector<BodyPart> McServer::priority_parts(const McpttInfo &request, const PriorityState *state) const {
   auto info = request;
   // TS 24.379 clause 6.3.3.1.12 steps 2 and 3: an emergency alert carries the <mc-org> of its originator, the
-  // <MissionCriticalOrganization> of the user profile, which is the system's (service configuration).
+  // <MissionCriticalOrganization> of the user profile.
   if (info.alert == true && info.organization.empty())
-    info.organization = service_config_.value("organization", std::string{});
+    info.organization = user_organization(info.originated_by.empty() ? info.calling_user : info.originated_by);
   auto parts = service_parts(info);
   if (info.alert == true) {
     if (!state) {
@@ -174,10 +173,12 @@ std::vector<BodyPart> McServer::priority_parts(const McpttInfo &request, const P
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.3.3.1.11: a SIP MESSAGE notifying a member of the in-progress emergency or imminent
 // peril state or of an emergency alert.
-void McServer::priority_message(User &target, McpttInfo info) {
+// A receipt (TS 24.379 clause 6.3.3.1.20, priority_receipt_info) carries the MCPTT information only: the <mc-org> and
+// location of clause 6.3.3.1.12 belong to the notification of an alert to the other members.
+void McServer::priority_message(User &target, McpttInfo info, bool receipt) {
   info.request_uri = target.id;
-  const auto [type, body] = message_body(priority_parts(info), "mcx-" + random_id());
-  sip_.request("MESSAGE", target.sip, type, body,
+  const auto [type, body] = message_body(receipt ? service_parts(info) : priority_parts(info), "mcx-" + random_id());
+  sip_.request("MESSAGE", user_request_uri(target), type, body,
                user_route(target, {{"P-Asserted-Service", svc_.icsi},
                                    {"Accept-Contact", feature_accept()},
                                    {"Accept-Contact", icsi_accept()}}));
@@ -188,6 +189,9 @@ void McServer::priority_message(User &target, McpttInfo info) {
 // a participant in a SIP re-INVITE; a failed one is retried. A participant whose call is over its pre-established
 // session gets it in the session's dialog, the only one with its client (priority_reinvite_dialog), with "the media
 // parameters as currently established" there: the session's (clause 6.3.2.1.1.2), with the leg's floor priority.
+// The re-INVITE is the participating function's towards the terminating client (TS 24.379 clauses 10.1.1.3.6 step
+// 2, 10.1.2.3.1.4 step 3, 10.1.2.3.2.2 step 1 and 11.1.1.3.3 step 4; TS 24.281 the same clauses), so clause
+// 6.3.2.2.10 step 1 (TS 24.281 clause 6.3.2.2.10 step 1): the option tag "tdialog" in a Supported header field.
 void McServer::send_priority_notification(const std::shared_ptr<Leg> &leg) {
   if (!leg->active || leg->priority_notification_pending || leg->priority_notifications.empty() ||
       monotonic_ms() < leg->priority_notification_retry)
@@ -204,6 +208,8 @@ void McServer::send_priority_notification(const std::shared_ptr<Leg> &leg) {
     offer.floor_priority = leg->local.floor_priority;
   }
   leg->priority_notification_pending = true;
+  auto headers = notification.headers;
+  headers.push_back({"Supported", "tdialog"});
   try {
     sip_.reinvite(
         priority_reinvite_dialog(leg->dialog, pre_session_dialog), offer, priority_parts(notification.info, &state),
@@ -221,7 +227,7 @@ void McServer::send_priority_notification(const std::shared_ptr<Leg> &leg) {
             event("priority_notification_retry", {{"user_id", leg->user}, {"status", response.status_code}});
           }
         },
-        notification.headers);
+        headers);
   } catch (const std::exception &error) {
     leg->priority_notification_pending = false;
     leg->priority_notification_retry = monotonic_ms() + 500;
@@ -236,9 +242,12 @@ void McServer::send_priority_notification(const std::shared_ptr<Leg> &leg) {
 // in-progress emergency state (new_state, step 6 d)), the participants learn of it from the re-INVITE and the others
 // from one MESSAGE carrying the emergency and the alert indication; when the group is already in that state and
 // another user indicates an emergency (additional, step 6 c)), every other affiliated member gets that MESSAGE and
-// nothing else.
+// nothing else. The sender gets the MESSAGE as well only when tell_sender (priority_fanout_tells_sender: a cancellation
+// by SIP MESSAGE whose clause, 12.1.3.2 2) c) or 1) b) iv) and 2) d) iv), or 12.1.3.3, names every affiliated
+// member); it is never re-INVITEd (clause 12.1.3.2 1) b) iii) and 2) d) iii): "the other affiliated and joined
+// members").
 void McServer::priority_fanout(const std::string &group, const std::string &sender, McpttInfo change, bool alert_only,
-                               EmergencyChange emergency) {
+                               EmergencyChange emergency, bool tell_sender, bool was_imminent) {
   change.calling_group = group;
   change.calling_user = sender;
   change.broadcast.reset(); // state notifications describe priority, not the call type
@@ -255,8 +264,10 @@ void McServer::priority_fanout(const std::string &group, const std::string &send
       if (target.id != sender) priority_message(target, change);
       continue;
     }
-    // Alert state is per originator and independent of call-state coalescing.
-    if (target.id != sender && !alert_only && change.alert && emergency == EmergencyChange::none) {
+    // Alert state is per originator and independent of call-state coalescing; not with an emergency state
+    // cancellation, whose notifications carry the alert cancellation (separate_alert_notification).
+    if (target.id != sender && !alert_only && separate_alert_notification(change) &&
+        emergency == EmergencyChange::none) {
       auto alert = change;
       alert.emergency.reset();
       alert.imminent_peril.reset();
@@ -273,15 +284,26 @@ void McServer::priority_fanout(const std::string &group, const std::string &send
         info.request_uri = target.id;
         // Each notification describes the authoritative call state, so an unsent
         // transition can be superseded without building an unbounded queue.
+        // TS 24.379 clause 6.3.3.1.15 step 5) b) (TS 24.281 clause 6.3.3.1.14): an ended imminent peril state is told
+        // with <emergency-ind> and <imminentperil-ind> both "false"; clause 6.3.3.1.6 step 4) (TS 24.281 clause
+        // 6.3.3.1.5): an ended emergency state with <emergency-ind> "false". Clause 6.3.3.1.6 step 3) d) (TS 24.281
+        // clause 6.3.3.1.5): an emergency state that follows an imminent peril state (the upgrade of its NOTE) adds
+        // <imminentperil-ind> "false".
         if (!state.emergency && !state.imminent) {
           info.emergency = false;
-          info.imminent_peril.reset();
+          if (change.imminent_peril == false)
+            info.imminent_peril = false;
+          else
+            info.imminent_peril.reset();
         } else if (state.imminent) {
           info.emergency.reset();
           info.imminent_peril = true;
         } else {
           info.emergency = true;
-          info.imminent_peril.reset();
+          if (was_imminent)
+            info.imminent_peril = false;
+          else
+            info.imminent_peril.reset();
         }
         const auto keep = leg->priority_notification_pending ? 1u : 0u;
         while (leg->priority_notifications.size() > keep) leg->priority_notifications.pop_back();
@@ -290,7 +312,8 @@ void McServer::priority_fanout(const std::string &group, const std::string &send
         send_priority_notification(leg);
       }
     // A chat member being invited into the priority call learns the state from that INVITE.
-    if (!participating && target.id != sender && !(session && session->chat && has_leg(*session, target.id)))
+    if (!participating && (target.id != sender || tell_sender) &&
+        !(session && session->chat && has_leg(*session, target.id)))
       priority_message(target, change);
   }
 }
@@ -339,7 +362,7 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   };
   const auto location = message_location(message);
   if (info.alert == true && !location)
-    return reject(warn(Warning::function_not_allowed, "emergency alert requires CurrentCoordinate location"));
+    return reject(warn(Warning::function_not_allowed, "emergency alert requires an Emergency location report"));
 
   // Broadcast is a call-setup indication; an alert MESSAGE never carries it. An
   // emergency or imminent-peril broadcast group call is allowed (local policy,
@@ -409,7 +432,17 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   }
   if (info.alert == false && info.emergency != true &&
       state.alerts.contains(info.originated_by.empty() ? user.id : info.originated_by) && !alert_cancel_right) {
-    if (alert_only)
+    // TS 24.281 clause 11.2.3.2 1) b): an unauthorised MCVideo emergency alert cancellation carrying an authorised
+    // emergency call cancellation (checked above) while the group is in the in-progress emergency state cancels that
+    // state; the alert stays (the receipt's <alert-ind> "true", 1) b) viii)). Otherwise 1) a): SIP 403 (Forbidden).
+    // TS 24.379 clause 12.1.3.2 1) b), the same for MCPTT, reached only with a call ongoing on the group (clause
+    // 12.1.3.1 step 3); without one, step 3a) leads to clause 12.1.3.3, which has no such case).
+    const auto ongoing = sessions_.find(info.request_uri);
+    const bool call_ongoing =
+        ongoing != sessions_.end() && ongoing->second && !session_legs(*ongoing->second).empty();
+    const bool emergency_cancel = info.emergency == false && state.emergency &&
+                                  (svc_.service == Service::mcvideo || call_ongoing);
+    if (alert_only && !emergency_cancel)
       return reject(warn(Warning::function_not_allowed, "user authorisation: alert cancellation not authorized"));
     correction = McpttInfo{};
     correction->alert = true;
@@ -421,7 +454,8 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
     correction->emergency = true;
     info.imminent_peril.reset();
   }
-  if (correction) response.headers.push_back({"Warning", warning_value(warn(Warning::info_pending))});
+  // A SIP MESSAGE's 200 (OK) has no such warning (TS 24.281 clause 11.2.3.2 1) b) v), vi)).
+  if (correction && !alert_only) response.headers.push_back({"Warning", warning_value(warn(Warning::info_pending))});
   if (info.emergency == false) {
     const auto session = sessions_.find(info.request_uri);
     if (session != sessions_.end()) {
@@ -432,7 +466,8 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   }
   const auto requested = std::string(get_header(message.headers, "Resource-Priority"));
   const auto values = service_resource_priority();
-  if (!requested.empty() && !ric_priority(user.id, info.request_uri, requested, values)) {
+  // Without provisioned values a client's header cannot be judged (it may have the values of an earlier document).
+  if (!requested.empty() && !values.empty() && !ric_priority(user.id, info.request_uri, requested, values)) {
     bool known = false;
     for (const auto *name : {"normal", "emergency", "imminent"})
       if (values.value(name, std::string{}) == requested) known = true;
@@ -444,11 +479,19 @@ bool McServer::validate_priority(const SipMessage &message, const User &user, co
   PriorityState next = state;
   if (info.emergency) next.emergency = *info.emergency;
   if (info.imminent_peril && !next.emergency) next.imminent = *info.imminent_peril;
-  if (info.emergency == true && !policy.value("emergency_timeout_ms", 300000u))
+  if (info.emergency == true && !emergency_time_limit(policy))
     return reject(warn(Warning::function_not_allowed, "invalid emergency timer configuration"));
 
   (void)priority_headers(policy, next); // Validate provisioning before publishing any state.
   return true;
+}
+
+//------------------------------------------------------------------------------
+// The length of TNG2 (in-progress emergency group call timer): the group's own (<on-network-in-progress-emergency-state-
+// cancellation-timeout>, TS 24.481 clause 7.2.8, or its priority policy), else <group-time-limit> of the service
+// configuration document (TS 24.379 clause 6.3.3.5.2), else five minutes.
+unsigned McServer::emergency_time_limit(const Json &policy) const {
+  return policy.value("emergency_timeout_ms", call_settings().value("group_emergency_ms", 300000u));
 }
 
 //------------------------------------------------------------------------------
@@ -463,13 +506,14 @@ void McServer::apply_priority(const std::string &group, const std::string &user,
   if (info.emergency) {
     if (*info.emergency) {
       if (!state.emergency) {
-        const auto timeout = policy.value("emergency_timeout_ms", 300000u);
+        const auto timeout = emergency_time_limit(policy);
         if (!timeout) throw std::runtime_error("emergency_timeout_ms must be positive");
         state.emergency_deadline = monotonic_ms() + timeout;
       }
       state.emergency_users.insert(user);
       state.imminent = false;
       state.imminent_users.clear();
+      state.imminent_deadline = 0;
     } else {
       state.emergency_users.clear();
       state.emergency_deadline = 0;
@@ -479,6 +523,13 @@ void McServer::apply_priority(const std::string &group, const std::string &user,
     state.emergency = *info.emergency;
   }
   if (info.imminent_peril && !state.emergency) {
+    // <on-network-in-progress-imminent-peril-state-cancellation-timeout> of the group document (TS 24.481 clause 7.2.8);
+    // without one the state lasts until it is cancelled.
+    const auto limit = policy.value("imminent_timeout_ms", 0u);
+    if (!*info.imminent_peril)
+      state.imminent_deadline = 0;
+    else if (!state.imminent && limit)
+      state.imminent_deadline = monotonic_ms() + limit;
     state.imminent = *info.imminent_peril;
     if (*info.imminent_peril)
       state.imminent_users.insert(user);
@@ -516,6 +567,18 @@ void McServer::apply_priority(const std::string &group, const std::string &user,
 // TS 24.380 clause 14.3.3: the "mc_priority" answered is the offered one capped by the user's configured
 // floor priority and the number of levels; none for a receive-only user.
 void McServer::negotiate_priority(Leg &leg, const Json &profile, std::optional<std::uint8_t> offer) {
+  // TS 24.581 clause 14.3.6 (MCVideo): an offer's "mc_reception_priority" is answered with the lowest of the offered
+  // value (item a) and the member's <user-reception-priority> of the group document (item b; the group's
+  // "user_reception_priorities", absent: the offered value stands); none when the offer has none (clause 14.3.1).
+  if (leg.incoming_offer && leg.remote && leg.local.control == MediaControl::transmission) {
+    leg.local.reception_priority.reset();
+    if (const auto offered = leg.remote->reception_priority) {
+      unsigned value = *offered;
+      const auto configured = profile.value("user_reception_priorities", Json::object());
+      if (configured.contains(leg.user)) value = std::min(value, configured.value(leg.user, 0u));
+      leg.local.reception_priority = static_cast<std::uint8_t>(std::min(value, 99u));
+    }
+  }
   if (!offer) {
     leg.local.floor_priority.reset();
     return;
@@ -529,7 +592,10 @@ void McServer::negotiate_priority(Leg &leg, const Json &profile, std::optional<s
   // TS 24.380 clause 4.1.1.4: the configured cap, or the member's <user-priority> of the group document.
   const unsigned cap = caps.contains(leg.user) ? caps.value(leg.user, 0u)
                                                : profile.value("user_priorities", Json::object()).value(leg.user, 0u);
-  const unsigned levels = policy.value("num_levels", 99u);
+  // <num-levels-priority-hierarchy> of the service configuration document (4 to 256; "mc_priority" has at most 99),
+  // unless the group names its own number of levels.
+  const unsigned levels =
+      policy.value("num_levels", std::min(call_settings().value("priority_levels", 99u), 99u));
   if (cap > 99 || levels > 99) throw std::runtime_error("invalid configured floor priority hierarchy");
   leg.local.floor_priority = static_cast<std::uint8_t>(std::min({unsigned(*offer), cap, levels}));
 }
@@ -566,6 +632,13 @@ FloorArbitratorOptions McServer::floor_options() const {
   options.max_idle_transmissions = settings.value("floor_idle_transmissions", 10u);
   options.queue_enabled = settings.value("floor_queue", false);
   options.queue_depth = settings.value("floor_queue_depth", 253u);
+  // TS 24.581 clause 11.1.3: T2, T3 and T4 and their counters as the MCVideo service configuration document sets them.
+  const auto timers = call_settings().value("transmission_timers", Json::object());
+  options.revoke_retry_ms = timers.value("t3", options.revoke_retry_ms);
+  options.grant_retry_ms = timers.value("t4", options.grant_retry_ms);
+  options.max_grant_transmissions = timers.value("c4", options.max_grant_transmissions);
+  options.idle_retry_ms = timers.value("t2", options.idle_retry_ms);
+  options.max_idle_transmissions = timers.value("c2", options.max_idle_transmissions);
   return options;
 }
 

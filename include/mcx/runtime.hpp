@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Process runtime of the clients and servers: the configuration, UDP sockets, the control FIFO, the status file and
@@ -23,13 +23,6 @@ using Json = nlohmann::json;
 //------------------------------------------------------------------------------
 // Helper: loads and checks the configuration (at most 1 MiB).
 Json load_config(const std::string &path, bool disable_tls = false);
-
-//------------------------------------------------------------------------------
-// TS 24.379 clauses 6.6.2.3.2 and 6.6.3.3.2 (TS 24.281, TS 24.282 likewise): the signalling protection of the
-// service's service configuration document as the CMS gives it to its servers ("signalling_protection",
-// "protection_between_servers", absent elements already taken as true); nothing when the view carries none, so that
-// a service configuration not read yet is not taken for one without the elements.
-std::optional<ServiceProtection> service_protection_of(const Json &service_config);
 
 //------------------------------------------------------------------------------
 // Helper: the SIP stack settings of the configuration; with TLS disabled, the debug port and core URI over TCP.
@@ -65,7 +58,15 @@ inline constexpr int max_multicast_ttl = 255;
 struct Datagram {
   std::vector<std::uint8_t> bytes;
   sockaddr_in source{};
+  // When the kernel received it (SO_TIMESTAMPNS, nanoseconds of CLOCK_REALTIME); 0 when not known.
+  std::uint64_t arrival_ns = 0;
 };
+
+//------------------------------------------------------------------------------
+// Helper: the datagrams read from two sockets, each list in its own arrival order, merged in the order they arrived
+// (Datagram::arrival_ns), each with the index of its list (0 or 1). On equal or unknown arrival times the first
+// list's datagram comes first.
+std::vector<std::pair<int, Datagram>> in_arrival_order(std::vector<Datagram> first, std::vector<Datagram> second);
 
 //------------------------------------------------------------------------------
 // Helper: a non-blocking UDP socket bound to an address and port.
@@ -118,7 +119,7 @@ void write_status(const Json &cfg, const Json &status);
 void event(std::string_view kind, const Json &detail = Json::object());
 
 //------------------------------------------------------------------------------
-// The log level of the process (OpenMCX, no 3GPP specification): "info" (the default) writes the events only;
+// The log level of the process (OpenMCS, no 3GPP specification): "info" (the default) writes the events only;
 // "debug" adds a text line on stderr per SIP message sent and received (debug_line), without its body. Set from the configuration's
 // "log_level" by load_config(); the environment variable MCX_LOG overrides it.
 enum class LogLevel { info, debug };
@@ -128,7 +129,7 @@ LogLevel log_level();
 LogLevel parse_log_level(std::string_view name);
 
 //------------------------------------------------------------------------------
-// Helper: one human-readable debug log line on stderr, "YYYY/MM/DD HH:MM:SS OpenMCX DEBUG [<program>] <text>" in
+// Helper: one human-readable debug log line on stderr, "YYYY/MM/DD HH:MM:SS OpenMCS DEBUG [<program>] <text>" in
 // local time; stdout stays the JSON event stream.
 void debug_line(std::string_view text);
 

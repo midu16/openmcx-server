@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MCData media plane delivery over MSRP to the recipients' legs, and the priority conditions of a communication.
@@ -37,6 +37,8 @@ void DataServer::media_file_received(const std::shared_ptr<MediaSession> &sessio
     ++relayed;
     count("media_files_delivered");
   }
+  // TS 24.282 clause 21.3.1: the file relayed is kept for the users who store this communication.
+  store_media_file(*session, message.body);
   counters_.add("media_file_bytes", static_cast<std::uint64_t>(message.body.size()));
   session->relayed_bytes += message.body.size();
   event("mcdata_media_file_relayed", {{"user_id", session->owner},
@@ -53,11 +55,11 @@ void DataServer::media_received(const std::shared_ptr<MediaSession> &session, co
   if (message.content_type == mcdata::file_mime) return media_file_received(session, message);
   auto bodies = message.parts();
   if (const auto *owner = by_id(session->owner))
-    if (const auto *key = signalling_key(owner->sip)) {
+    if (signalling_key(owner->sip)) {
       std::vector<BodyPart> parts;
       for (const auto &[type, value] : bodies) parts.push_back({type, value});
       try {
-        parts = open_from(*key, std::move(parts));
+        parts = open_from(*owner, std::move(parts));
       } catch (const std::exception &error) {
         ++signalling_refused_;
         event("mcdata_signalling_refused", {{"user_id", owner->id}, {"media", true}, {"reason", error.what()}});
@@ -91,7 +93,7 @@ void DataServer::media_received(const std::shared_ptr<MediaSession> &session, co
       other->deadline = monotonic_ms() + idle;
       if (other->endpoint->connected()) {
         try {
-          other->endpoint->send_parts(seal_msrp(other->owner, forward));
+          other->endpoint->send_parts(seal_msrp(other->owner, forward), lab_send_form(other->owner));
         } catch (const CskExpired &error) {
           // TS 33.180 annex E.6.10: not relayed to this leg, whose user's CSK may no longer be used.
           csk_expired_not_sent(other->owner, "media", error);
@@ -111,6 +113,8 @@ void DataServer::media_received(const std::shared_ptr<MediaSession> &session, co
                                          {"message_id", session->message_id},
                                          {"notification", notification},
                                          {"relayed", relayed}});
+    // TS 24.282 clause 21.3.1: a message of the session is kept for the users who store this communication.
+    if (!notification) store_media_sds(*session, bodies);
     return;
   }
   if (!session->originating) return;
@@ -122,6 +126,8 @@ void DataServer::media_received(const std::shared_ptr<MediaSession> &session, co
                                      {"recipients", session->recipients},
                                      {"message_id", session->message_id}});
   media_sds_dispatched(*session, signalling->second);
+  // TS 24.282 clause 21.3.1: the SDS is kept for the users who store this communication.
+  store_media_sds(*session, bodies);
 
   // The sender releases its own session once its SEND is answered (TS 24.582
   // clause 6.1.1.2.1), so this leg is left to that or to its deadline.
@@ -151,6 +157,19 @@ std::pair<unsigned, std::string> DataServer::media_accept(const MediaSession &se
   const auto bodies = message.parts();
   const auto payload = bodies.find(std::string(mcdata::payload_mime));
   const std::uint64_t size = payload == bodies.end() ? 0 : payload->second.size();
+  // TS 24.282 clause 6.6.3.1 with clause 24.4.2.2 step 14: a DATA PAYLOAD in the clear is not forwarded to an
+  // end-to-end protected ad hoc group (adhoc_clear_payload_refused), as on the signalling plane.
+  if (const auto adhoc = adhoc_groups_.find(session.group);
+      session.adhoc && adhoc != adhoc_groups_.end() && payload != bodies.end() &&
+      adhoc_clear_payload_refused(adhoc->second.security_group,
+                                  !payload->second.empty() && (static_cast<std::uint8_t>(payload->second[0]) & 0x40))) {
+    count("media_sds_refused");
+    event("mcdata_adhoc_security_refused",
+          {{"user_id", session.originator},
+           {"group_id", session.group},
+           {"reason", "a payload in the clear for an end-to-end protected adhoc group"}});
+    return {msrp_forbidden, "Forbidden"};
+  }
   if (standalone_sds_send_status(size, session.max_bytes) == msrp_ok) return {msrp_ok, "OK"};
   count("media_sds_refused");
   event("mcdata_media_sds_refused", {{"user_id", session.originator},
@@ -279,7 +298,7 @@ void DataServer::send_priority_info(const std::string &dialog, const std::string
 // the communication are told of the in-progress state with a SIP MESSAGE.
 void DataServer::notify_in_progress_state(const std::string &group, const std::string &originator,
                                           const std::vector<std::string> &participants, bool emergency, bool imminent,
-                                          const std::string &location) {
+                                          const std::string &location, std::optional<bool> alert) {
   const auto document = group_document(group);
   if (!document) return;
   const auto settings = document->value("mcdata", Json());
@@ -297,7 +316,10 @@ void DataServer::notify_in_progress_state(const std::string &group, const std::s
     notice.calling_user = originator;
     notice.emergency = emergency;
     if (!emergency) notice.imminent_peril = imminent;
-    if (!location.empty()) notice.alert = true;
+    if (!location.empty())
+      notice.alert = true;
+    else if (alert)
+      notice.alert = alert; // the alert state the caller names (lab group-state, lab_hooks.cpp)
     alert_message(*target, notice, location);
     ++notified;
   }
@@ -354,7 +376,9 @@ bool DataServer::alert_authorised(const std::string &user, const std::string &gr
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 6.3.7.1.1, 6.3.7.1.8 and 6.3.7.1.14: every other leg of the session is told the
 // new in-progress state of the group with a re-INVITE of its own.
-void DataServer::media_group_notify(const std::shared_ptr<MediaSession> &leg, bool emergency, bool imminent) {
+void DataServer::media_group_notify(const std::shared_ptr<MediaSession> &leg, bool emergency, bool imminent,
+                                    const GroupEmergencyRelay &relay, const std::string &organization,
+                                    const std::string &originated_by, const std::string &location) {
   for (auto &[dialog, other] : media_) {
     if (other->key != leg->key || dialog == leg->dialog || !other->session) continue;
     other->emergency = emergency;
@@ -366,14 +390,23 @@ void DataServer::media_group_notify(const std::shared_ptr<MediaSession> &leg, bo
     notice.calling_group = leg->group;
     notice.emergency = emergency;
     if (!emergency) notice.imminent_peril = imminent;
+    // TS 24.282 clause 6.3.7.1.1 steps 3 c), 3 d) and 4 b): the emergency alert passed on (clause 6.3.7.1.3: <alert-ind>
+    // "true", <mc-org>, the location body) or <alert-ind> "false", <imminentperil-ind> "false" on an upgrade, the
+    // cancelled alert's <originated-by>.
+    if (relay.emergency) notice.emergency = relay.emergency;
+    if (relay.imminent_peril) notice.imminent_peril = relay.imminent_peril;
+    if (relay.alert) notice.alert = relay.alert;
+    if (relay.alert_details) notice.organization = organization;
+    if (relay.originated_by) notice.originated_by = originated_by;
+    std::vector<BodyPart> bodies{{mcdata::info_mime, mcdata::info_xml(notice)}};
+    if (relay.alert_details && !location.empty()) bodies.push_back({mcdata::location_mime, location});
     // TS 24.282 clause 6.3.7.1.8 step 1: the session identity with g.3gpp.mcdata and isfocus.
     auto headers = std::vector<SipHeader>{{"P-Asserted-Service", mcdata::sds_icsi},
                                           {"Contact", "<" + session_identity(leg->key) + ">;+g.3gpp.mcdata;isfocus"}};
     for (const auto &header : media_priority_headers(group_level(leg->group))) headers.push_back(header);
-    pending_.push_back([this, dialog, notice, headers, sdp = other->sdp] {
+    pending_.push_back([this, dialog, bodies, headers, sdp = other->sdp, owner = notice.request_uri] {
       try {
-        reinvite_leg(dialog, sdp, seal_for_id(notice.request_uri, {{mcdata::info_mime, mcdata::info_xml(notice)}}),
-                     headers);
+        reinvite_leg(dialog, sdp, seal_for_id(owner, bodies), headers);
       } catch (const std::exception &error) {
         event("mcdata_media_failed", {{"reason", error.what()}, {"dialog", dialog}});
       }
@@ -416,14 +449,18 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
   const auto pre = !file && !adhoc ? pre_session_free(target) : nullptr;
   MsrpMedia offer;
   if (pre) {
-    leg->endpoint = pre->endpoint;
-    leg->endpoint->set_callbacks(media_callbacks(leg));
+    pre_session_attach(*pre, leg);
     offer = pre->local;
-    offer.direction = "recvonly"; // as this server's own offer to a recipient (media_offer)
   } else {
+    // TS 24.282 clauses 9.2.3.4.1, 9.2.4.4.1 and 10.2.5.4.1: the offer to a recipient is "a=setup:actpass"; this
+    // server listens, and connects itself to a recipient that answers "a=setup:passive" (RFC 4145 section 4.1).
     offer = media_offer(leg);
+    offer.setup = "actpass";
   }
-  if (adhoc && leg->session) offer.direction = "sendrecv"; // TS 24.282 clause 24.4.2.1.1 step 10 with clause 9.2.4.4.1
+  // TS 24.282 clauses 9.2.3.4.1 (a standalone SDS) and 10.2.5.4.1 (a file): "a=sendonly"; clause 9.2.4.4.1 (an SDS
+  // session, one-to-one, group or ad hoc: clause 24.4.2.1.1 step 10): "a=sendrecv". The media_offer default,
+  // "recvonly", is this server's answer to an originator's offer.
+  offer.direction = leg->session ? "sendrecv" : "sendonly";
   if (const auto key = media_key_mgmt_.find({originator, target}); group.empty() && key != media_key_mgmt_.end()) {
     offer.key_mgmt = key->second;
     media_key_mgmt_.erase(key);
@@ -446,6 +483,10 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
   info.request_uri = target;
   info.calling_user = originator;
   info.calling_group = group; // TS 24.282 clause 9.2.3.4.3: the recipient learns the group
+  // TS 24.282 clause 24.4.2.1.1 step 7 d): "if end-to-end security is requested for the call, the <anyExt> element
+  // with the <preconfigured-group-id> element set to the preconfigured group identity as determined in the clause
+  // 24.4.2.2".
+  if (adhoc) info.preconfigured_group = adhoc_groups_.at(group).security_group;
   // TS 24.282 clauses 9.2.3.4.3 step c and 9.2.4.4.3 step d: the <used-priority> of an SDS or an SDS session is the
   // <user-requested-priority> of the originator's INVITE, which is not passed on.
   if (!file) info.used_priority = used_priority;
@@ -524,9 +565,11 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
     return pre->dialog;
   }
   const auto dialog = sip_.invite_sdp(
-      recipient->sip, leg->sdp, parts,
-      [this, message_id, target, answered](const SipResponse &response) {
+      request_target(*recipient), leg->sdp, parts,
+      [this, message_id, target, answered, weak = std::weak_ptr<MediaSession>(leg)](const SipResponse &response) {
         if (response.status_code < 200) return;
+        if (response.status_code / 100 == 2)
+          if (const auto held = weak.lock()) media_connect_if_passive(held, response);
         if (response.status_code >= 300)
           // TS 24.282 clause 10.2.5.4.4: a recipient may decline the file (480 with warning 110).
           event("mcdata_media_delivery_failed", {{"message_id", message_id},
@@ -548,10 +591,15 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
             {"Contact", focus_contact(session_identity(key), file ? "fd" : "sds")}};
         if (level != "normal")
           for (const auto &header : media_priority_headers(level.c_str())) headers.push_back(header);
+        // Lab only (lab_hooks.hpp session-expires): the session interval of this INVITE (RFC 4028 section 7.1).
+        if (const auto interval = lab_.take("session-expires")) {
+          headers.push_back({"Session-Expires", interval->front()});
+          event("mcdata_lab_reaction", {{"reaction", "session-expires"}, {"user_id", target}});
+        }
         // TS 24.282 clause 24.4.2.1.1 step 6: the public user identity of the inviting client.
         if (adhoc)
           if (const auto *inviting = by_id(originator)) headers.push_back({"Referred-By", "<" + inviting->sip + ">"});
-        return headers;
+        return request_headers(*recipient, std::move(headers));
       }());
   leg->dialog = dialog;
   media_[dialog] = leg;

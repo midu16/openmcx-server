@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The warning codes and texts of the MC services: the Warning header field texts of TS 24.379 clause 4.4.2
@@ -24,6 +24,7 @@ enum class Warning {
   function_not_allowed,                  // code 100 in TS 24.379 and TS 24.281 table 4.4.2-2, with a detailed reason
   service_authorisation_failed,          // code 101 in TS 24.379 and TS 24.281 table 4.4.2-2
   too_many_affiliations,                 // code 102 in TS 24.379 and TS 24.281 table 4.4.2-2
+  max_group_calls,                       // code 103 in TS 24.379 and TS 24.281 table 4.4.2-2
   broadcast_subscription,                // code 105 in TS 24.379 and TS 24.281 table 4.4.2-2
   private_call_not_authorised,           // code 107 in TS 24.379 and TS 24.281 table 4.4.2-2
   declined,                              // code 110 in TS 24.379 and TS 24.281 table 4.4.2-2
@@ -88,6 +89,25 @@ enum class Warning {
   alias_status_not_authorised,    // code 201 in TS 24.379 table 4.4.2-2 (MCPTT only)
   // Added with the log-off: the maximum of simultaneous service authorizations (clause 7.3.3 steps 3a and 3b).
   max_authorizations, // code 164 in TS 24.379 table 4.4.2-2, 166 in TS 24.281 table 4.4.2-2
+  // Added with the ad hoc group call over a pre-established session (TS 24.379 clause 17.3.2.2.1 step 4).
+  adhoc_calls_not_authorised, // code 184 in TS 24.379 and TS 24.281 table 4.4.2-2
+  // Added with the emergency remote floor request trigger (TS 24.379 clauses 18.1.2.1 step 4 and 18.1.2.2 steps 5 to 7).
+  emergency_group_call_not_ongoing,   // code 197 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  emergency_private_call_not_ongoing, // code 198 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  remote_user_not_in_emergency,       // code 199 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  remote_floor_not_authorised,        // code 200 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  // Added with the functional alias call policy (TS 24.379 clauses 11.1.1.3.1.1 step 13, 11.1.1.3.1.2 step 12 and
+  // 11.1.1.3.2 step 10; TS 24.281 clauses 10.2.2.3.1.1 step 11A, 10.2.2.3.1.2 step 10A and 10.2.2.3.2 step 6B).
+  alias_call_not_allowed,   // code 171 in TS 24.379 and TS 24.281 table 4.4.2-2
+  alias_caller_not_allowed, // code 172 in TS 24.379 and TS 24.281 table 4.4.2-2
+  // Added with the call forwarding of the terminating participating function (TS 24.379 clauses 6.3.2.5 and
+  // 11.1.1.3.2 steps 4 a) and 6 a)).
+  forwardings_exceeded, // code 174 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  // Added with the non-controlling function of a constituent group (TS 24.379 clause 10.1.1.5.2.3 step 2A).
+  constituent_emergency, // code 166 in TS 24.379 table 4.4.2-2 (MCPTT only)
+  // Added with the acknowledged group call (TS 24.379 and TS 24.281 clause 6.3.3.3: the SIP 200 (OK) at the expiry of
+  // TNG1 with the action "proceed").
+  proceeded_without_required, // code 111 in TS 24.379 and TS 24.281 table 4.4.2-2
 };
 
 //------------------------------------------------------------------------------
@@ -113,6 +133,7 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::function_not_allowed: return {100, "function not allowed due to "};
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
+  case Warning::max_group_calls: return {103, "maximum simultaneous MCPTT group calls reached"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};
@@ -181,6 +202,8 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
     return {178, "MCPTT group binding already exists with other functional alias for the MCPTT user"};
   case Warning::group_selection_not_authorised: return {155, "user not authorised to change user's selected group"};
   case Warning::alias_status_not_authorised: return {201, "user not authorized to change the functional alias status"};
+  // TS 24.379 clauses 17.3.2.1.1 step 4 and 17.3.2.2.1 step 4 (local policy of the participating function).
+  case Warning::adhoc_calls_not_authorised: return {184, "user not authorised to make adhoc group calls"};
   case Warning::adhoc_initiation_not_authorised:
     return {185, "user is not authorised to initiate the adhoc group call"};
   case Warning::adhoc_not_supported: return {186, "the MCPTT system do not support adhoc group call"};
@@ -194,6 +217,18 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::location_request_not_authorised: return {193, "user not authorized to request location information"};
   case Warning::location_configuration_not_authorised:
     return {194, "user not authorized to request location configuration changes"};
+  case Warning::emergency_group_call_not_ongoing: return {197, "targeted emergency group call is not ongoing"};
+  case Warning::emergency_private_call_not_ongoing: return {198, "targeted emergency private call is not ongoing"};
+  case Warning::remote_user_not_in_emergency: return {199, "remote user is not in emergency state"};
+  case Warning::remote_floor_not_authorised:
+    return {200, "user not authorised to trigger an emergency remote floor request"};
+  case Warning::alias_call_not_allowed:
+    return {171, "functional alias not allowed to call this particular functional alias"};
+  case Warning::alias_caller_not_allowed:
+    return {172, "functional alias not allowed to be called from this functional alias"};
+  case Warning::forwardings_exceeded: return {174, "maximum number of allowed forwardings exceeded"};
+  case Warning::constituent_emergency: return {166, "constituent group is in an emergency call state"};
+  case Warning::proceeded_without_required: return {111, "group call proceeded without all required group members"};
   }
   return {};
 }
@@ -205,6 +240,7 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::function_not_allowed: return {100, "function not allowed due to "};
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
+  case Warning::max_group_calls: return {103, "maximum simultaneous MCVideo group calls reached"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};
@@ -248,6 +284,8 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::regroup_id_in_use: return {165, "group ID for regroup already in use"};
   case Warning::preconfigured_use_only: return {167, "call is not allowed on the preconfigured group"};
   // TS 24.281 clause 22.3.2.1.1 step 9 (the procedure's wording, see above).
+  // TS 24.281 clauses 22.3.2.1.1 and 22.3.2.2.1 (local policy of the participating function).
+  case Warning::adhoc_calls_not_authorised: return {184, "user not authorised to make adhoc group calls"};
   case Warning::adhoc_initiation_not_authorised:
     return {185, "user is not authorised to initiate the adhoc group call"};
   case Warning::adhoc_not_supported: return {186, "the MCVideo system do not support adhoc group call"};
@@ -271,6 +309,11 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
     return {178, "MCVideo group binding already exists with other functional alias for the MCVideo user"};
   // Not in TS 24.281 table 4.4.2-2, but sent by TS 24.281 clause 9.2.4.3.1 step 3a with this text.
   case Warning::group_selection_not_authorised: return {155, "user not authorised to change user's selected group"};
+  // The functional alias call policy (TS 24.281 clauses 10.2.2.3.1.1 step 11A and 10.2.2.3.2 step 6B).
+  case Warning::alias_call_not_allowed:
+    return {171, "functional alias not allowed to call this particular functional alias"};
+  case Warning::alias_caller_not_allowed:
+    return {172, "functional alias not allowed to be called from this functional alias"};
   // TS 24.281 has no first-to-answer, call-back, remotely initiated call,
   // transfer or forwarding request, no emergency regroup removal warning and no
   // functional alias status warning (TS 24.281 clause 20.2.2.2.3 has no step 4B).
@@ -284,7 +327,16 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::transfer_not_authorised:
   case Warning::forwarding_not_authorised:
   case Warning::call_forwarded:
-  case Warning::alias_status_not_authorised: return {};
+  case Warning::alias_status_not_authorised:
+  // TS 24.281 has no emergency remote floor request trigger (TS 24.379 clause 18).
+  case Warning::emergency_group_call_not_ongoing:
+  case Warning::emergency_private_call_not_ongoing:
+  case Warning::remote_user_not_in_emergency:
+  case Warning::remote_floor_not_authorised:
+  // TS 24.281 has no private call forwarding.
+  case Warning::forwardings_exceeded: return {};
+  case Warning::constituent_emergency: return {};
+  case Warning::proceeded_without_required: return {111, "group call proceeded without all required group members"};
   }
   return {};
 }

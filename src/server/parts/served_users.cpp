@@ -1,10 +1,11 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The users an MC server serves (served_users.hpp).
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19).
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 33.180
+// V19.4.0 (Rel-19).
 
 #include "parts/served_users.hpp"
 
@@ -109,6 +110,13 @@ std::string cached_answer_mode(const ServedUser &user, std::int64_t now) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.3 steps 11 and 12: the index holds while the settings last.
+std::string active_profile_query(const ServedUser *user, std::int64_t now) {
+  if (!user || !user->settings || user->settings->expires <= now || !user->settings->profile_index) return {};
+  return "&profile_index=" + std::to_string(*user->settings->profile_index);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 10.1.1.3.2 (clause 17.3.2.1.2 for an ad hoc group call): the terminating participating function
 // performs automatic (step 7) or manual (step 8) commencement when the INVITE "does not contain an Answer-Mode header
 // field and the Answer-Mode Indication received in the application/poc-settings+xml MIME body received from the
@@ -119,6 +127,15 @@ std::string group_answer_mode(const ServedUser &user, std::int64_t now, const st
   if (auto mode = cached_answer_mode(user, now); !mode.empty()) return mode;
   if (!user.peer.empty()) return {};
   return fallback;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 17.3.2.1.2 step 7 ii: automatic commencement of an ad hoc group call "based on local policy". A
+// member of a peer server is left to that server's terminating function (no Answer-Mode, as in group_answer_mode).
+std::string adhoc_answer_mode(const ServedUser &user, std::int64_t now, const std::string &fallback, bool local_auto) {
+  auto mode = group_answer_mode(user, now, fallback);
+  if (local_auto && !mode.empty()) return "Auto";
+  return mode;
 }
 
 //------------------------------------------------------------------------------
@@ -148,6 +165,36 @@ bool notify_without_body(std::string_view subscription_state) {
          std::equal(value.begin(), value.end(), terminated.begin(), [](char a, char b) {
            return std::tolower(static_cast<unsigned char>(a)) == b;
          });
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10: whether a served user's CSK is due for renewal (served_users.hpp).
+bool csk_renewal_due(const std::optional<keying::KeyMessage> &csk, std::uint64_t unix_now, std::uint64_t lead_s,
+                     std::uint64_t key_period_s) {
+  if (!csk || !csk->properties || !csk->properties->expiry_unix_seconds) return false;
+  return unix_now + std::min(lead_s, key_period_s / 2) >= csk->properties->expiry_unix_seconds;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 7.3.3 with TS 33.180 clause 9.2.1.2: the uploaded CSK replaces the one held (served_users.hpp).
+void replace_csk(ServedUser &user, const keying::KeyMessage &csk, bool renewal, std::int64_t unix_now) {
+  if (renewal && user.csk && user.csk->csb_id != csk.csb_id) {
+    user.csk_replaced = user.csk;
+    user.csk_replaced_until = unix_now + csk_replaced_grace_s;
+  } else if (!renewal) {
+    user.csk_replaced.reset();
+    user.csk_replaced_until = 0;
+  }
+  user.csk = csk;
+}
+
+//------------------------------------------------------------------------------
+// The CSK received content names: the one held, or the one replaced within its grace period (served_users.hpp).
+const keying::KeyMessage *receiving_csk(const ServedUser &user, std::uint32_t id, std::int64_t unix_now) {
+  if (user.csk && user.csk->csb_id == id) return &*user.csk;
+  if (user.csk_replaced && user.csk_replaced->csb_id == id && unix_now <= user.csk_replaced_until)
+    return &*user.csk_replaced;
+  return nullptr;
 }
 
 } // namespace mcx

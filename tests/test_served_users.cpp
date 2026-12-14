@@ -1,12 +1,13 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The served users (src/server/parts/served_users.hpp): the lookup by MC service ID with each service's rule, the
 // affiliation documents in each service's namespace, the list membership, and the PUBLISH for the service settings
 // only (TS 24.379 clause 7.3.4): which procedure a poc-settings PUBLISH starts, the binding, RFC 3903 and the settings.
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19).
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 33.180
+// V19.4.0 (Rel-19).
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -184,6 +185,12 @@ void Clause_7_3_4_Settings() {
   user.settings = read_service_settings(poc_settings_xml("c1", 0, true), "c1", now + 60);
   assert(cached_answer_mode(user, now) == "Manual");
   assert(cached_answer_mode(user, now + 60).empty());
+  // Step 11: the selected user profile is asked for by its index while the settings last, else none is named (step 12).
+  ServedUser served;
+  assert(active_profile_query(&served, now).empty() && active_profile_query(nullptr, now).empty());
+  served.settings = read_service_settings(poc_settings_xml("c1", 3, false), "c1", now + 60);
+  assert(active_profile_query(&served, now) == "&profile_index=3");
+  assert(active_profile_query(&served, now + 60).empty());
   // TS 24.379 clauses 10.1.1.3.2 and 17.3.2.1.2 steps 7 and 8: a group call INVITE has the member's own Answer-Mode
   // Indication, whatever the call policy; the policy's only without cached settings; none for a member of a peer.
   assert(group_answer_mode(user, now, "Auto") == "Manual");
@@ -196,6 +203,17 @@ void Clause_7_3_4_Settings() {
   assert(group_answer_mode(fresh, now, "Auto").empty());
   fresh.settings = read_service_settings(poc_settings_xml("c1", 0, true), "c1", now + 60);
   assert(group_answer_mode(fresh, now, "Auto") == "Manual");
+  // TS 24.379 clause 17.3.2.1.2 step 7 ii: an ad hoc group call commences automatically by local policy, whatever the
+  // member's Answer-Mode Indication; without the policy steps 7 i and 8 (group_answer_mode); a member of a peer keeps
+  // no Answer-Mode either way.
+  assert(adhoc_answer_mode(fresh, now, "Auto", false) == "Manual");
+  assert(adhoc_answer_mode(fresh, now, "Auto", true) == "Auto");
+  assert(adhoc_answer_mode(user, now, "Manual", true) == "Auto");
+  ServedUser unset;
+  assert(adhoc_answer_mode(unset, now, "Manual", false) == "Manual");
+  assert(adhoc_answer_mode(unset, now, "Manual", true) == "Auto");
+  unset.peer = "mcptt.partner.example";
+  assert(adhoc_answer_mode(unset, now, "Manual", true).empty());
 }
 } // namespace
 
@@ -215,10 +233,60 @@ void Section_4_2_2_UnprotectableNotify() {
   assert(!notify_without_body("terminatedx"));
   assert(!notify_without_body(""));
 }
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.4 and annex E.6.10: a CSK is due for renewal within the lead of its Expiry time (and past
+// it), the lead at most half the key period; a CSK without Expiry time (0) or without key parameters never is.
+void Clause_9_2_1_4_CskRenewalDue() {
+  std::optional<keying::KeyMessage> csk = keying::KeyMessage{};
+  assert(!csk_renewal_due(csk, 1000, 600, 2592000));
+  csk->properties = keying::KeyProperties{2, 1, 0, 0, {}, {}};
+  assert(!csk_renewal_due(csk, 1000, 600, 2592000));
+  csk->properties->expiry_unix_seconds = 2000;
+  assert(!csk_renewal_due(csk, 1399, 600, 2592000));
+  assert(csk_renewal_due(csk, 1400, 600, 2592000));
+  assert(csk_renewal_due(csk, 2500, 600, 2592000));
+  // A key period of 120 s: the lead is 60 s, not 600 s.
+  assert(!csk_renewal_due(csk, 1939, 600, 120));
+  assert(csk_renewal_due(csk, 1940, 600, 120));
+  assert(!csk_renewal_due(std::nullopt, 5000, 600, 120));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 7.2.2 step 3 with TS 33.180 clause 9.2.1.2: the CSK of a renewed service authorisation replaces
+// the one held; the one replaced is found by its CSK-ID for received content during the grace period only, and a new
+// binding keeps no earlier CSK.
+void Clause_9_2_1_2_ReplacedCsk() {
+  ServedUser user;
+  keying::KeyMessage first, second, third;
+  first.csb_id = 0x20000001;
+  second.csb_id = 0x20000002;
+  third.csb_id = 0x20000003;
+  replace_csk(user, first, false, 1000);
+  assert(user.csk && user.csk->csb_id == first.csb_id && !user.csk_replaced);
+  assert(receiving_csk(user, first.csb_id, 1000) == &*user.csk);
+  assert(!receiving_csk(user, second.csb_id, 1000));
+  // A renewal: the new CSK is the one held, the old one opens received content for the grace period.
+  replace_csk(user, second, true, 2000);
+  assert(user.csk->csb_id == second.csb_id && user.csk_replaced && user.csk_replaced->csb_id == first.csb_id);
+  assert(receiving_csk(user, second.csb_id, 2000) == &*user.csk);
+  assert(receiving_csk(user, first.csb_id, 2000 + csk_replaced_grace_s) == &*user.csk_replaced);
+  assert(!receiving_csk(user, first.csb_id, 2001 + csk_replaced_grace_s));
+  assert(receiving_csk(user, second.csb_id, 2001 + csk_replaced_grace_s) == &*user.csk);
+  // The next renewal replaces the second; the first is gone.
+  replace_csk(user, third, true, 2010);
+  assert(user.csk_replaced->csb_id == second.csb_id && !receiving_csk(user, first.csb_id, 2010));
+  assert(receiving_csk(user, second.csb_id, 2010));
+  // A new binding (an initial publication): no earlier CSK is kept.
+  replace_csk(user, first, false, 2020);
+  assert(user.csk->csb_id == first.csb_id && !user.csk_replaced && !receiving_csk(user, third.csb_id, 2020));
+}
 } // namespace
 
 int main() {
   Clause_7_3_3_ByIdentity();
+  Clause_9_2_1_4_CskRenewalDue();
+  Clause_9_2_1_2_ReplacedCsk();
   Clause_9_3_1_AffiliationDocuments();
   Listed();
   Clause_7_3_4_Dispatch();

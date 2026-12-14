@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """The SIP core's network-initiated procedures of the reg event package in a running aka lab (TS 24.229 V19.7.0).
@@ -37,7 +37,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-TOOLS = 'openmcx-dev:0.5'
+TOOLS = 'openmcx-dev:0.6'
 SHORTENED = 60  # the operator's expiry of REG-02 ("an operator defined value"), shorter than any lab registration
 OTHER_CONTACT = 'sip:other-device@192.0.2.9:5060'  # TEST-NET-1 (RFC 5737): never reached, removed after REG-02
 

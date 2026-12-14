@@ -1,8 +1,9 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// MCData signalling and XML protection with clients (CSK): signalling payloads, XML confidentiality and XML integrity.
+// MCData signalling and XML protection with clients (CSK): signalling payloads, XML confidentiality and XML integrity;
+// and towards the other MCData servers (SPK, parts/peer_protection.hpp).
 //
 // Specifications: TS 33.180 V19.4.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 24.379 V19.7.0 (Rel-19).
 
@@ -138,11 +139,20 @@ std::vector<BodyPart> DataServer::encrypt_xml(const std::optional<xmlsec::Key> &
 
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 6.5.2.4.1 and 6.5.2.4.2: the protected XML bodies received are decrypted; protected XML without
-// a key is refused.
-std::vector<BodyPart> DataServer::decrypt_xml(const std::optional<xmlsec::Key> &key, std::vector<BodyPart> parts) {
+// a key is refused. Content that names the CSK a renewed service authorisation of the client replaced (its XPK-ID)
+// is opened with that one within its grace period (receiving_csk).
+std::vector<BodyPart> DataServer::decrypt_xml(const std::optional<xmlsec::Key> &key, std::vector<BodyPart> parts,
+                                              const User *from) {
   for (auto &part : parts) {
     if (!xml_part(part.content_type) || !xmlsec::is_protected(part.body)) continue;
     if (!key) throw std::runtime_error("encrypted XML from a client without an XPK");
+    if (const auto id = xmlsec::key_id(part.body); from && id && from->csk_replaced && *id != key->id)
+      if (const auto *replaced = receiving_csk(*from, *id, std::time(nullptr))) {
+        require_key_in_use(*replaced); // TS 33.180 annex E.6.10: refused (warning 140)
+        part.body = xmlsec::decrypt(part.body, xml_key_of(*replaced, from->id));
+        ++xml_decrypted_;
+        continue;
+      }
     require_xpk_in_use(*key); // TS 33.180 annex E.6.10: refused (warning 140)
     part.body = xmlsec::decrypt(part.body, *key);
     ++xml_decrypted_;
@@ -168,7 +178,14 @@ bool DataServer::gms_subscription(const SipTransmission &transmission) const {
 // where configured) is signed under its CSK; "all XML MIME bodies", not only the types clause 6.5.3.1 lists
 // (maintainer decision M11).
 std::vector<BodyPart> DataServer::sign_outgoing(const SipTransmission &transmission, std::vector<BodyPart> parts) {
-  if (transmission.address != core_address_ || gms_subscription(transmission)) return parts;
+  // TS 24.282 clauses 6.5.2.3.2 and 6.5.3.3.2 between MCData servers: to a configured peer under the SPK.
+  if (transmission.address != core_address_) {
+    const auto peer = peer_at(peers_, transmission.address);
+    if (peer.empty()) return parts;
+    return protect_for_peer(std::move(parts), peers_.at(peer), service_uri_, between_servers_protection(),
+                            peer_protection_rules(), peer_protection_counts_);
+  }
+  if (gms_subscription(transmission)) return parts;
   // Before the service configuration document is read, whether its protection applies is not known: an XML body to
   // a client is not sent then, never in the clear instead.
   if (!signalling_protection_ &&
@@ -215,16 +232,23 @@ std::vector<BodyPart> DataServer::sign_outgoing(const SipTransmission &transmiss
 // is verified when the CSK is accepted (authorise_csk), and the client's REGISTER inside a third-party REGISTER by
 // third_party_register.
 std::vector<BodyPart> DataServer::verify_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
+  // TS 24.282 clauses 6.5.1.4 and 6.6.3.4 between MCData servers: from a configured peer under the SPK.
+  if (transmission.address != core_address_) {
+    const auto peer = peer_at(peers_, transmission.address);
+    if (peer.empty()) return parts;
+    return unprotect_from_peer(std::move(parts), peers_.at(peer), peer_protection_rules(), peer_protection_counts_);
+  }
   const auto signatures =
       std::find_if(parts.begin(), parts.end(), [](const BodyPart &part) { return part.content_type == signed_mime; });
-  if (signatures == parts.end() || transmission.address != core_address_) return parts;
+  if (signatures == parts.end()) return parts;
   std::optional<xmlsec::Key> key;
   try {
     const auto id = xmlsec::signature_key_id(signatures->body);
+    // The CSK held, or the one a renewed service authorisation replaced, within its grace period (receiving_csk).
     for (const auto &[sip, user] : users_)
-      if (id && user.csk && user.csk->csb_id == *id) {
-        require_key_in_use(*user.csk); // TS 33.180 annex E.6.10: refused with warning 139
-        key = xml_key_of(*user.csk, user.id);
+      if (const auto *held = id ? receiving_csk(user, *id, std::time(nullptr)) : nullptr) {
+        require_key_in_use(*held); // TS 33.180 annex E.6.10: refused with warning 139
+        key = xml_key_of(*held, user.id);
       }
   } catch (const std::exception &error) {
     throw std::runtime_error(std::string("139 ") + error.what());
@@ -246,6 +270,21 @@ std::vector<BodyPart> DataServer::verify_incoming(const SipTransmission &transmi
   ++xml_verified_;
   parts.erase(signatures);
   return parts;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 4.6, 6.5.2.1, 6.5.3.1 and 6.6.3.3 between MCData servers: the same XML content as with clients
+// (xml_part, xml_profile), every XML MIME body signed, and the MCData Data signalling payloads protected under the SPK
+// as the DPPK (TS 33.180 clauses 8.5.4 and 9.5.1), in the wire profile of the client's payloads.
+PeerProtectionRules DataServer::peer_protection_rules() const {
+  PeerProtectionRules rules;
+  rules.protected_xml = [](std::string_view type) { return xml_part(type); };
+  rules.profile = &xml_profile();
+  rules.signed_mime = signed_mime;
+  rules.signed_namespace = "urn:3gpp:ns:mcpttSignedDoc:1.0";
+  rules.signalling_mime = mcdata::signalling_mime;
+  rules.signalling_profile = payload_profile();
+  return rules;
 }
 
 //------------------------------------------------------------------------------
@@ -324,15 +363,20 @@ std::vector<BodyPart> DataServer::seal_for(const std::string &sip, std::vector<B
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.6.3.3 (TS 33.180 clause 8.5.4): the signalling bodies from a client with a CSK, opened. A
-// clear body from such a client, a body under another key or one that fails authentication is refused.
-std::vector<BodyPart> DataServer::open_from(const keying::KeyMessage &key, std::vector<BodyPart> parts) {
+// clear body from such a client, a body under another key or one that fails authentication is refused. A body under
+// the CSK a renewed service authorisation replaced (its DPPK-ID) is opened with that one within its grace period
+// (receiving_csk): an MSRP SEND request sent before the renewal can arrive after it.
+std::vector<BodyPart> DataServer::open_from(const User &user, std::vector<BodyPart> parts) {
   for (auto &part : parts) {
     if (part.content_type != mcdata::signalling_mime) continue;
-    require_key_in_use(key); // TS 33.180 annex E.6.10: refused past the CSK's Expiry time
+    if (user.csk) require_key_in_use(*user.csk); // TS 33.180 annex E.6.10: refused past the CSK's Expiry time
     if (part.body.empty() || !(static_cast<std::uint8_t>(part.body[0]) & 0x40))
       throw std::runtime_error("clear signalling from a client that protects its signalling");
     const std::span bytes(reinterpret_cast<const std::uint8_t *>(part.body.data()), part.body.size());
-    if (keying::payload_key_id(bytes) != key.csb_id) throw std::runtime_error("signalling under another key");
+    const auto *held = receiving_csk(user, keying::payload_key_id(bytes), std::time(nullptr));
+    if (!held) throw std::runtime_error("signalling under another key");
+    require_key_in_use(*held);
+    const auto &key = *held;
     // TS 33.180 annex F.1.5 (last paragraph): CSK signalling, the one use of DP_AES_256_GCM, accepted as well.
     const auto opened = keying::open_payload(bytes, key.key, payload_profile(), true);
     if (opened.plain.empty() || (opened.message_type & 0x3f) != (opened.plain[0] & 0x3f) || (opened.plain[0] & 0xc0))

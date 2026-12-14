@@ -1,7 +1,7 @@
-# Using the OpenMCX lab
+# Using the OpenMCS lab
 
 The lab runs the whole system on one computer, for development and tests: the SIP core, the servers, the common
-services and headless clients (`mcx-client`). To try OpenMCX with phones or a dispatcher, start with the
+services and headless clients (`mcx-client`). To try OpenMCS with phones or a dispatcher, start with the
 [tutorials](../tutorials/README.md); what the implementation supports is in the [feature list](FEATURES.md).
 
 | Section | What it covers |
@@ -17,8 +17,8 @@ services and headless clients (`mcx-client`). To try OpenMCX with phones or a di
 ## 1. Build
 
 Requirements: Linux with Docker, SCTP kernel support, Python 3 and OpenSSL. Everything builds in Docker; nothing is
-installed on the host. Check out [openmcx-client](https://github.com/openMCX/openmcx-client) beside this repository
-(`../openmcx-client`, or set `MCX_CLIENT_DIR`) for the client image.
+installed on the host. Check out [openmcs-client](https://github.com/openMCS/openmcs-client) beside this repository
+(`../openmcs-client`, or set `MCX_CLIENT_DIR`) for the client image.
 
 ```bash
 tools/mcx build                 # development image, SIP core, SIP database, openmcx:0.1 and openmcx-client:0.1
@@ -55,6 +55,20 @@ tools/mcx compose exec -T client-a mcx-client --config /config/client-a.json --c
 tools/mcx compose exec -T client-b mcx-client --config /config/client-b.json --status
 ```
 
+### Certificate revocation
+
+Every OpenMCS program checks the certificates of its TLS peers against the CRL of the distribution point they name
+(TS 33.310 clauses 6.3.1, 7.1 and 7.6): an `http://` URI in the certificate's CRL distribution points extension, whose
+CRL is fetched over plain HTTP, cached until its nextUpdate (refreshed after an hour) and refused when it lists the
+certificate. No key turns it on: the certificates decide. A certificate without a distribution point is not checked,
+except by the Linux client with `tls.crl_file` (a PEM file of CRLs that every certificate of the HTTPS servers' and
+the SIP core's chains needs one of, read again for each request and handshake; `crl_file_failed` event when it cannot
+be read). The Android client checks its TLS peers by their distribution points as well. A distribution point that cannot be reached makes the handshake fail, so serve it where
+the programs reach it. The limits (5 s per fetch, 1 MiB per CRL, 32 cached distribution points) are fixed; the
+programs report each fetch as a `crl_fetched` or `crl_fetch_failed` event. The SIP core reads the Credential Service's
+CRL file instead. `tools/prepare-prearranged-test.py --crl-distribution-point` builds a lab whose certificates name
+`http://crl:8080/lab.crl` (regression lab `crl-distribution-point`).
+
 ## 3. MCPTT commands
 
 | Command | What it does | Tests |
@@ -74,6 +88,14 @@ tools/mcx compose exec -T client-b mcx-client --config /config/client-b.json --s
 
 Rights come from the users' rulesets in `config/lab.json` (for example `private_call`); private calls need no
 affiliation, and a chat or ad hoc call affiliates implicitly.
+
+Two local-policy options of the MCPTT server, both off by default, are set in `config/generated/mcptt-server.json`
+(restart the server after a change; `tools/prepare-prearranged-test.py` sets them with the flags named):
+
+| Key | What it does | Lab flag |
+|---|---|---|
+| `mcptt.implicit_grant_in_answer` | An implicit floor request (`call implicit=<wav>` and the like) whose offer carries `mc_granted` is granted by `mc_granted` in the 200 (OK) when the floor is free, instead of by a Floor Granted message (TS 24.380 §14.3.4). The Linux client offers `mc_granted` with its `mcptt.offer_granted` (client 45e7bc9 or later takes the grant; earlier ones fail the call's floor) | `--grant-in-answer` (sets both) |
+| `mcptt.adhoc_call.auto_commencement` | Ad hoc group calls commence automatically: every invitee's INVITE carries `Answer-Mode: Auto`, whatever its Answer-Mode Indication (TS 24.379 §17.3.2.1.2 step 7 ii). A Linux client set to manual answer still rings (§17.2.2.1.2 step 9 b leaves it to the client) | `--adhoc-auto-commencement` |
 
 ## 4. MCData commands
 
@@ -125,7 +147,7 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --all --tran
 
 ### Keycloak as IdMS
 
-`--keycloak <image>` makes Keycloak the lab's IdMS instead of OpenMCX's (TS 33.180 annex B). It answers as `idms` with
+`--keycloak <image>` makes Keycloak the lab's IdMS instead of OpenMCS's (TS 33.180 annex B). It answers as `idms` with
 the issuer `https://idms:8443/realms/openmcx` and signs with the lab's IdMS key; the realm
 `generated/keycloak/openmcx.json` holds the users with their MC service IDs, the MC scopes and the mappers for the
 claims of annex B.2. The clients have no password: `tools/keycloak-sign-in.py` signs them in on Keycloak's login page
@@ -136,16 +158,38 @@ python3 tools/prepare-prearranged-test.py --directory <lab> --project kc --priva
   --images <tag> --client-image openmcx-client:<tag> --keycloak quay.io/keycloak/keycloak:26.3.3
 C=".cache/deps/docker-compose-linux-x86_64 -p kc -f <lab>/compose.json"
 $C up -d --wait idms
-docker run --rm -u "$(id -u):$(id -g)" --network kc_mcx -v <lab>:<lab> -v "$PWD/tools:/tools:ro" openmcx-dev:0.5 \
+docker run --rm -u "$(id -u):$(id -g)" --network kc_mcx -v <lab>:<lab> -v "$PWD/tools:/tools:ro" openmcx-dev:0.6 \
   python3 /tools/keycloak-sign-in.py <lab>
 $C up -d --wait
 ```
 
-The tokens of OpenMCX's IdMS carry claims of its own as well (`mc_id`, `sip_uri`, `mc_client_id`), which bind them to
+The tokens of OpenMCS's IdMS carry claims of its own as well (`mc_id`, `sip_uri`, `mc_client_id`), which bind them to
 the user's SIP identity and client; a Keycloak token has the claims of annex B.2 only, and the servers check those.
 
 The tests are described in the [MCPTT](../tests/MCPTT_TEST.md), [MCData](../tests/MCDATA_TEST.md) and
 [MCVideo](../tests/MCVIDEO_TEST.md) test indexes.
+
+### SIP core access without client certificates
+
+By default the SIP core asks every TLS peer for a certificate of the system CA: the servers, and the clients too (the
+lab's certificates, or the device certificate a client gets from the Credential Service, whose revocation closes its
+SIP access). TS 33.203 clause O.2.1 has the UE authenticated by SIP digest alone ("The P-CSCF shall not request a
+certificate in a Server Hello Message from the UE"). To follow it, set in `config/lab.json` before
+`tools/mcx provision`:
+
+```json
+"sip_core": {"client_certificates": "none", "access_name": "sip-core.example.org"}
+```
+
+- `client_certificates`: `"required"` (the default) or `"none"`. With `"none"` the SIP core's TLS asks for no
+  certificate, except from a peer whose TLS server name is `sip-core`: the application servers, the P-CSCF and the
+  Credential Service use that name and stay mutually authenticated.
+- `access_name`: the host name the clients are given for the SIP core (their `sip.core_uri`). It has to be a name of
+  the SIP core's certificate (`sip-core.<domain>` is one) that the clients resolve to it. A client that still names
+  `sip-core` (a 1.0.0 client) is asked for its certificate as before, and works.
+
+`tools/prepare-prearranged-test.py --no-client-certificates` prepares a lab that way (the regression lab
+`digest-access`). Device revocation by certificate has no effect on SIP access then.
 
 ### The reg event package: network-initiated re-authentication and deregistration
 
@@ -184,27 +228,27 @@ default the domain).
 
 ### Debug log
 
-Off by default. With it on, every OpenMCX program writes a human-readable line on stderr, after its startup banner,
+Off by default. With it on, every OpenMCS program writes a human-readable line on stderr, after its startup banner,
 for each SIP message it receives (`SIP <-`) and sends (`SIP ->`) (servers and clients) and each HTTP request it
 answers (common services and HTTP proxy), named in brackets by program (`mcptt-server`, `client`, `cms`, ...). The JSON events on stdout are unchanged. Message bodies, query strings, headers and tokens are never
 written.
 
 ```
-2026/10/13 09:14:02 OpenMCX DEBUG [mcptt-server] SIP <- INVITE sip:mcptt@mcx.test | from <sip:alice@mcx.test> | to <sip:mcptt@mcx.test> | call-id 5f1c0e2a-... | cseq 2 INVITE | 172.31.19.10:5061 TLS | 2310 bytes
-2026/10/13 09:14:02 OpenMCX DEBUG [mcptt-server] SIP -> 100 | from <sip:alice@mcx.test> | to <sip:mcptt@mcx.test> | call-id 5f1c0e2a-... | cseq 2 INVITE | 172.31.19.10:5061 TLS | 412 bytes
-2026/10/13 09:14:01 OpenMCX DEBUG [cms] HTTP GET /xcap-root/... | 200 | 3 ms | 172.31.19.30:51844
+2026/10/13 09:14:02 OpenMCS DEBUG [mcptt-server] SIP <- INVITE sip:mcptt@mcx.test | from <sip:alice@mcx.test> | to <sip:mcptt@mcx.test> | call-id 5f1c0e2a-... | cseq 2 INVITE | 172.31.19.10:5061 TLS | 2310 bytes
+2026/10/13 09:14:02 OpenMCS DEBUG [mcptt-server] SIP -> 100 | from <sip:alice@mcx.test> | to <sip:mcptt@mcx.test> | call-id 5f1c0e2a-... | cseq 2 INVITE | 172.31.19.10:5061 TLS | 412 bytes
+2026/10/13 09:14:01 OpenMCS DEBUG [cms] HTTP GET /xcap-root/... | 200 | 3 ms | 172.31.19.30:51844
 ```
 
 | Switch | Where |
 |---|---|
 | `"log_level": "debug"` | in a program's JSON configuration (`"info"` is the default) |
 | `MCX_LOG=debug` | environment variable of a container; overrides the configuration |
-| `--log-level debug` | `tools/prepare-prearranged-test.py`: sets `MCX_LOG=debug` on every OpenMCX service of the lab |
+| `--log-level debug` | `tools/prepare-prearranged-test.py`: sets `MCX_LOG=debug` on every OpenMCS service of the lab |
 
 The debug log never turns on the TLS key file below: that has a switch of its own.
 
 ```bash
-docker logs <container> 2>&1 | grep 'OpenMCX DEBUG'
+docker logs <container> 2>&1 | grep 'OpenMCS DEBUG'
 ```
 
 ### TLS key file for Wireshark

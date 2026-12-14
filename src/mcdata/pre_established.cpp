@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Pre-established sessions at the participating MCData function (TS 24.282 clause 18.3), collocated with the
@@ -15,11 +15,11 @@
 // "terminate-request"). The media plane is TS 24.582 clause 12: the session's MSRP media, this function listening
 // ("a=setup:passive"), to which the client connects anew for each communication (TS 37.579-1 table 5.3C.12.3-1 step 8).
 //
-// Every re-INVITE of this function in the session carries the session's SDP as its offer (RFC 3264 section 8: the
-// media unchanged), so that the client's answer completes each exchange in its 2xx; TS 24.282 asks for no SDP in
-// the "establish-success", "terminated" and "terminate-request" re-INVITEs (the conformance tests' TS 37.579-1 table
-// 5.3C.12.4-1 sends none: the client then offers in its 2xx, RFC 3261 section 13.3.1), which this SIP engine, whose
-// re-INVITEs always offer, does not send.
+// The re-INVITEs of clause 9.2.5.1.2 ("establish-success", "establish-fail") and those of clauses 9.2.5.4.2.1 and
+// 9.2.5.4.2.2 ("terminated", "terminate-request") carry no SDP, as TS 24.282 names none (the conformance tests' TS
+// 37.579-1 table 5.3C.12.4-1 sends none): the client offers in its 2xx (RFC 3261 section 13.3.1) and the ACK answers
+// with the session's SDP (RFC 3264 section 4: the media unchanged). The others (clause 9.2.5.1.3 "establish-request",
+// a modification of clause 18.3.4, a priority change of clause 6.3.7.1.17) offer the session's SDP.
 //
 // Emergency and imminent peril communications over the session (clauses 9.2.5.2.2.1 step 4 ii and iii, 9.2.5.3.2.1
 // steps 6A and 6B, 9.2.5.2.2.3, 9.2.5.2.2.4): the indications of the REFER's entry, or of its own MCData-Info, checked
@@ -33,8 +33,11 @@
 // Not implemented: ICE (the answer carries no ICE attributes, which turns ICE off, RFC 8839 section 4.2.3; clause
 // 18.3.2.2 steps 9 e and 12), resource sharing by the SIP core (clause 18.2 with TS 24.229 clause 7.2.13: with
 // mcdata.resource_sharing "rx" the session is allowed and its resources left to the PCC deployment, "sip-core" is
-// refused like "none"), the SIP INFO correction of a priority re-INVITE within the session (it goes as on demand), FD
-// and ad hoc groups over the session, and separate participating and controlling MCData functions.
+// refused like "none"), the SIP INFO correction of a priority re-INVITE within the session (it goes as on demand) and
+// FD over the session. Ad hoc group data communications over the session (TS 24.282 clauses 24.3.2.2.1, 24.3.3.2.1,
+// 24.3.4.2.1): adhoc_session.cpp. With separate participating and controlling MCData functions (pre_session_split.cpp)
+// the communications the client starts over the session go to the controlling function; those offered to the client
+// are offered on demand.
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.582 V19.0.0 (Rel-19), TS 37.579-1 V18.1.0 (Rel-18), RFC 3261,
 // RFC 3264, RFC 3515, RFC 4488, RFC 4538, RFC 2392, RFC 5366, RFC 4975, RFC 6135, RFC 8839.
@@ -85,7 +88,7 @@ bool DataServer::pre_session_refused(const SipMessage &request, const User &user
 // listener, "a=setup:passive" (the client connects), "a=sendrecv", the MCData signalling and payload types.
 MsrpMedia DataServer::pre_session_media(const PreSession &pre) const {
   auto media = pre.local;
-  media.setup = "passive";
+  media.setup = pre.active ? "active" : "passive"; // lab_hooks.hpp msrp-active-pre: this function connects
   media.direction = "sendrecv";
   media.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
   return media;
@@ -104,10 +107,17 @@ SipResponse DataServer::pre_session_invite(const SipMessage &request, const User
   SipResponse response;
   if (pre_session_refused(request, user, response)) return response;
   MsrpMedia offer;
+  std::optional<msrp::TlsConfig> tls;
+  MsrpAnswerPlan plan;
   try {
     offer = parse_msrp_sdp(sdp.body);
     if (offer.path.empty() || !offer.port) throw std::runtime_error("no MSRP URI in the offer");
-    if (offer.setup == "passive") throw std::runtime_error("an offer that listens: both sides would");
+    // RFC 4145 section 4.1 and RFC 4975 section 14 (msrp_answer_plan): an offer that would listen ("passive"), both
+    // sides would; an msrps offer this function has no certificate for.
+    if (offer.secure) tls = msrp_tls(offer);
+    plan = msrp_answer_plan(offer.setup, offer.port, offer.secure, tls.has_value(), true);
+    if (plan.refused) throw std::runtime_error(plan.reason);
+    (void)msrp::parse_uri(offer.path);
   } catch (const std::exception &error) {
     event("mcdata_pre_session_refused", {{"user_id", user.id}, {"reason", error.what()}});
     response.status_code = 488;
@@ -117,30 +127,49 @@ SipResponse DataServer::pre_session_invite(const SipMessage &request, const User
   pre->dialog = request.dialog_id;
   pre->owner = user.id;
   pre->sip = user.sip;
+  pre->client = offer;
   if (const auto registration = registration_call_ids_.find(user.sip); registration != registration_call_ids_.end())
     pre->registration = registration->second;
   pre->uri = session_service_ + ";mcdata-pre-session=" + random_id();
   pre->endpoint = std::make_shared<msrp::Endpoint>();
   const auto address = media_address();
-  try {
-    const auto local = pre->endpoint->listen(address, {{},
-                                                       [this, dialog = pre->dialog](std::string_view reason) {
-                                                         event("mcdata_pre_session_msrp_closed",
-                                                               {{"dialog", dialog}, {"reason", std::string(reason)}});
-                                                       },
-                                                       {},
-                                                       {}});
-    pre->endpoint->keep_listening();
-    pre->local.secure = local.secure;
+  // Lab only (lab_hooks.hpp msrp-active-pre): the answer says "a=setup:active", to an offer that listens
+  // (msrp_answer_plan): this function connects to the client's MSRP URI for each communication over the session
+  // (pre_session_attach), and listens on none; its own MSRP URI names port 9 (RFC 4145 section 4.1: an active endpoint
+  // has no port to be connected to).
+  if (plan.setup == "active" && lab_.take("msrp-active-pre", user.id)) {
+    pre->active = true;
+    pre->local.secure = offer.secure;
     pre->local.address = address;
-    pre->local.port = local.port;
-    pre->local.path = local.text();
-  } catch (const std::exception &error) {
-    event("mcdata_pre_session_refused", {{"user_id", user.id}, {"reason", error.what()}});
-    response.status_code = 500;
-    return response;
-  }
+    pre->local.port = 9;
+    pre->local.path = msrp::Uri{address, msrp::random_ident(), "tcp", 9, offer.secure}.text();
+    event("mcdata_lab_reaction",
+          {{"reaction", "msrp-active-pre"}, {"user_id", user.id}, {"dialog", pre->dialog}, {"tls", offer.secure}});
+  } else
+    try {
+      // TS 24.582 clause 12 with RFC 4975 section 14: an msrps session listens with TLS, the client the TLS client.
+      const auto local = pre->endpoint->listen(address,
+                                               {{},
+                                                [this, dialog = pre->dialog](std::string_view reason) {
+                                                  event("mcdata_pre_session_msrp_closed",
+                                                        {{"dialog", dialog}, {"reason", std::string(reason)}});
+                                                },
+                                                {},
+                                                {}},
+                                               tls ? &*tls : nullptr);
+      pre->endpoint->keep_listening();
+      pre->local.secure = local.secure;
+      pre->local.address = address;
+      pre->local.port = local.port;
+      pre->local.path = local.text();
+    } catch (const std::exception &error) {
+      event("mcdata_pre_session_refused", {{"user_id", user.id}, {"reason", error.what()}});
+      response.status_code = 500;
+      return response;
+    }
   pre->local = pre_session_media(*pre);
+  // RFC 8122 section 5 (RFC 4975 section 14.4): this function's certificate, for the client to check.
+  if (tls) pre->local.fingerprint = msrp::certificate_fingerprint(tls->cert_file);
   pre->sdp = msrp_sdp(pre->local, 1);
   pre_sessions_[pre->dialog] = pre;
   response.status_code = 200;
@@ -153,6 +182,8 @@ SipResponse DataServer::pre_session_invite(const SipMessage &request, const User
                                         {"session_uri", pre->uri},
                                         {"dialog", pre->dialog},
                                         {"msrp_port", pre->local.port},
+                                        {"setup", pre->local.setup},
+                                        {"tls", pre->local.secure},
                                         {"ice_offered", sdp.body.find("a=candidate") != std::string::npos}});
   return response;
 }
@@ -169,6 +200,8 @@ void DataServer::pre_session_state(const std::string &dialog, SipCallState state
     event("mcdata_pre_session_established",
           {{"user_id", found->second->owner}, {"session_uri", found->second->uri}, {"dialog", dialog}});
   } else if (state == SipCallState::disconnected) {
+    found->second->relay_drained = true; // the client is gone: its communication with the controlling function ends
+    pre_relay_release(*found->second);
     found->second->endpoint->close();
     event("mcdata_pre_session_released",
           {{"user_id", found->second->owner}, {"session_uri", found->second->uri}, {"dialog", dialog}});
@@ -215,6 +248,9 @@ void DataServer::pre_session_end(const std::string &dialog, const std::string &r
 std::optional<SipResponse> DataServer::pre_session_in_dialog(const SipMessage &request) {
   const auto found = pre_sessions_.find(request.dialog_id);
   if (found == pre_sessions_.end()) return std::nullopt;
+  // Separate controlling function: the communication's re-INVITE goes to it (pre_session_split.cpp).
+  if (request.method == "INVITE" && part(request, mcdata::info_mime))
+    if (auto relayed = pre_relay_client_reinvite(request, found->second)) return *relayed;
   if (request.method == "INVITE" && part(request, mcdata::info_mime))
     if (const auto leg = media_session(request.dialog_id)) {
       // TS 24.282 clauses 9.2.5.2.2.3 and 6.3.7.1.18 (and the group communication's re-INVITE, 9.2.4.4.4): the
@@ -280,8 +316,17 @@ SipResponse DataServer::pre_session_refer(const SipMessage &request) {
     return response;
   }
   PreEstablishedReferRequest refer;
+  // TS 24.282 clause 24.3.2.2.1 condition 2 (24.3.4.2.1): the REFER's own MCData-Info names an ad hoc group data
+  // communication (adhoc_session.cpp); its Refer-To a resource list (condition 1 a)), the MCData-Info itself (criteria,
+  // condition 1 b)) or the MCData session identity to rejoin.
+  std::optional<mcdata::Info> adhoc;
   try {
     refer = parse_pre_established_refer(request.headers, request.parts);
+    if (const auto *own = part(request, mcdata::info_mime); own && !refer.leave)
+      if (auto top = mcdata::parse_info(own->body); features::pre_refer_adhoc(top.request_type)) adhoc = std::move(top);
+    // Without an ad hoc request type, the criteria and rejoin forms of the REFER (TS 24.379 clauses 17.3.2.2.1 1) b)
+    // and 17.3.4.2.1) name no MCData communication: clause 9.2.5 names its communication in a resource list.
+    if (!adhoc && (refer.criteria || refer.rejoin)) throw std::invalid_argument("REFER names no resource list");
   } catch (const std::exception &error) {
     event("mcdata_pre_refer_refused", {{"user_id", user.id}, {"reason", error.what()}});
     return reject(403, "145 unable to determine called party", user.id, "pre-established-refer");
@@ -297,13 +342,26 @@ SipResponse DataServer::pre_session_refer(const SipMessage &request) {
       response.status_code = 481;
       return response;
     }
+    if (pre->communication == "adhoc") {
+      // TS 24.282 clause 24.3.3.2.1: steps 4)-5) the 200 (OK), then 6)-7) the BYE to the controlling function with
+      // the REFER's Reason (clause 24.2.3.2.1 8A) for a release, none for a leave, clause 24.2.4.2.1).
+      count("pre_session_leaves");
+      event("mcdata_pre_leave_requested", {{"user_id", user.id},
+                                           {"session_identity", refer.session_identity},
+                                           {"dialog", pre->dialog},
+                                           {"adhoc", true}});
+      pending_.push_back([this, dialog = pre->dialog, reason = std::string(get_header(request.headers, "Reason"))] {
+        pre_session_adhoc_leave(dialog, reason);
+      });
+      return response;
+    }
     count("pre_session_leaves");
     event("mcdata_pre_leave_requested",
           {{"user_id", user.id}, {"session_identity", refer.session_identity}, {"dialog", pre->dialog}});
     pending_.push_back([this, dialog = pre->dialog] { pre_session_leave(dialog); });
     return response;
   }
-  if (!pre->communication.empty() || media_session(pre->dialog)) {
+  if (!pre->communication.empty() || media_session(pre->dialog) || !pre->relay_dialog.empty()) {
     response = SipResponse{};
     response.status_code = 486;
     event("mcdata_pre_refer_refused", {{"user_id", user.id}, {"reason", "the session carries a communication"}});
@@ -311,6 +369,7 @@ SipResponse DataServer::pre_session_refer(const SipMessage &request) {
   }
   if (!profile(user.id).value("mcdata", Json::object()).value("transmit_data", false))
     return reject(403, "200 user not authorised to transmit data", user.id, "pre-established-refer");
+  if (adhoc) return pre_session_adhoc(request, user, pre, refer, std::move(*adhoc), std::move(response));
   // The entry's bodies, opened as the client protected them (TS 24.282 clause 6.5.2: the bodies under its CSK, the
   // XML encrypted with it); its MCData-Info is what the INVITE of clause 9.2.5.1.1 step 9 a) carries.
   SipMessage entry_bodies;
@@ -346,8 +405,17 @@ SipResponse DataServer::pre_session_refer(const SipMessage &request) {
   std::vector<BodyPart> location;
   for (const auto &body : request.parts)
     if (body.content_type == mcdata::location_mime) location.push_back(body);
+  if (const auto priority = get_header(request.headers, "Resource-Priority");
+      !priority.empty() && get_header(refer.entry.headers, "Resource-Priority").empty())
+    refer.entry.headers.push_back({"Resource-Priority", std::string(priority)});
   pre->communication = "originating";
   count("pre_session_refers");
+  // Lab only (lab_hooks.hpp pre-hold): the communication stays being established; no re-INVITE "establish-success" or
+  // "establish-fail" follows until the client leaves it (REFER "BYE": pre_session_leave, "terminated").
+  if (lab_.take("pre-hold")) {
+    event("mcdata_lab_reaction", {{"reaction", "pre-hold"}, {"user_id", user.id}, {"dialog", pre->dialog}});
+    return response;
+  }
   event("mcdata_pre_refer", {{"user_id", user.id},
                              {"target", refer.entry.target},
                              {"dialog", pre->dialog},
@@ -367,13 +435,17 @@ SipResponse DataServer::pre_session_refer(const SipMessage &request) {
 // combination of the indications, 403 with warning 150) and 6B (a), c): an unauthorised emergency or imminent peril
 // group communication, clauses 6.3.7.2.6 and 6.3.7.2.4, 403 with warning 233 or 236 and the refused indications, as
 // on demand; b): an unauthorised emergency alert, clause 6.3.7.2.1, 403); clause 9.2.5.2.2.1 steps 4 ii and iii (a
-// one-to-one communication: 403 with warning 233 without <allow-emergency-private-call>, 236 for an imminent peril
-// one, which TS 24.282 defines for groups only). None: the request may go on.
+// one-to-one communication: 403 with warning 233 without <allow-emergency-private-call> or to a target not among the
+// <MCDataPrivateRecipient> of clause 6.3.7.2.6, 236 for an imminent peril one, which TS 24.282 defines for groups
+// only). None: the request may go on.
 std::optional<SipResponse> DataServer::pre_session_priority_refused(const User &user, const mcdata::Info &info,
                                                                     const std::string &target) {
   if (!info.emergency && !info.imminent_peril && info.alert != true) return std::nullopt;
   if (!valid_priority_combination(info))
     return reject(403, "150 invalid combinations of data received in MIME body", user.id, "pre-established-priority");
+  // Lab only (lab_hooks.hpp refuse-priority): the priority request over the session is refused.
+  if (info.emergency == true || info.imminent_peril == true)
+    if (auto refused = lab_priority_refusal(user.id, info.emergency == true, info.request_type)) return refused;
   if (info.request_type.starts_with("group-")) {
     const auto group = info.request_uri.empty() ? target : info.request_uri;
     if (info.emergency == true && !priority_authorised(user.id, group, true, true))
@@ -384,7 +456,8 @@ std::optional<SipResponse> DataServer::pre_session_priority_refused(const User &
       return reject_priority(user.id, false);
     return std::nullopt;
   }
-  if (info.emergency == true && !profile(user.id).value("mcdata", Json::object()).value("emergency_private", false))
+  if (info.emergency == true &&
+      !authorize_mcdata_emergency_private(profile(user.id).value("mcdata", Json::object()), target))
     return reject(403, "233 user not authorised to initiate emergency communication", user.id,
                   "pre-established-priority");
   if (info.imminent_peril == true)
@@ -436,9 +509,26 @@ void DataServer::pre_session_originate(const std::string &dialog, ReferEntry ent
     }
   }
   if (!pre_session_request_type(request_type)) return fail("not an SDS communication: " + request_type, 403);
+  // Lab only (lab_hooks.hpp pre-fail): the controlling function's answer taken as an error response (clause 9.2.5.1.2
+  // 2)b)): the re-INVITE "establish-fail".
+  if (const auto args = lab_.take("pre-fail")) {
+    event("mcdata_lab_reaction", {{"reaction", "pre-fail"}, {"user_id", pre->owner}, {"dialog", dialog}});
+    return fail("lab pre-fail", static_cast<int>(LabHooks::status_of(*args, 480)));
+  }
   // The one-to-one communication's called user, as the client's own INVITE names it (TS 24.282 clause 9.2.3.2.3).
   if (request_type.starts_with("one-to-one-"))
     invite.parts.push_back({resource_lists_mime, private_call_resource_list(entry.target)});
+  // Separate participating and controlling functions: the INVITE goes to the controlling function (clause 9.2.5.2.2.1
+  // steps 11 to 14, pre_session_split.cpp).
+  // Step 1 of clause 9.2.5.1.1: the header fields of the entry's URI (those a request to the controlling function
+  // takes), with the REFER's Resource-Priority (clause 9.2.5.3.1.1 3B), 3D)) where the entry has none.
+  if (participating_only()) {
+    static const std::set<std::string> passed{"Resource-Priority", "Accept-Contact", "Reject-Contact", "Answer-Mode",
+                                              "Priv-Answer-Mode"};
+    for (const auto &header : entry.headers)
+      if (passed.contains(header.name)) invite.headers.push_back(header);
+    return pre_session_relay(pre, std::move(invite), request_type);
+  }
   SipResponse answer;
   try {
     answer = media_invite(invite);
@@ -452,8 +542,7 @@ void DataServer::pre_session_originate(const std::string &dialog, ReferEntry ent
     return fail(std::string(get_header(answer.headers, "Warning")), answer.status_code);
   }
   // TS 24.582 clause 12: the communication uses the session's MSRP media; the listener media_invite opened goes.
-  leg->endpoint = pre->endpoint;
-  leg->endpoint->set_callbacks(media_callbacks(leg));
+  pre_session_attach(*pre, leg);
   leg->sdp = pre->sdp;
   pre->identity = answer.contact_uri.empty() ? session_identity(leg->key) : answer.contact_uri;
   mcdata::Info info;
@@ -491,6 +580,7 @@ void DataServer::pre_session_leave(const std::string &dialog) {
   const auto found = pre_sessions_.find(dialog);
   if (found == pre_sessions_.end()) return;
   const auto pre = found->second;
+  pre_relay_release(*pre); // separate controlling function: the BYE to it (pre_session_split.cpp)
   media_released(dialog);
   pre_session_idle(*pre);
   event("mcdata_pre_communication_left", {{"user_id", pre->owner}, {"dialog", dialog}});
@@ -498,10 +588,37 @@ void DataServer::pre_session_leave(const std::string &dialog) {
 }
 
 //------------------------------------------------------------------------------
-// The session is free again: no communication, the MSRP media waiting for the next connection.
+// TS 24.582 clause 12 (clause 6.2 at the participating function): a communication over the session takes the session's
+// MSRP media. This function listening (the session answered "passive"): the session's listener, to which the client
+// connects. This function connecting (lab_hooks.hpp msrp-active-pre, the session answered "active"): a new connection
+// to the client's MSRP URI of the session, bound by its empty SEND (RFC 6135), over TLS for an msrps session with the
+// client's certificate checked (msrp_tls); it carries the communication's data and closes with it (pre_session_idle,
+// TS 24.582 clause 8).
+void DataServer::pre_session_attach(PreSession &pre, const std::shared_ptr<MediaSession> &leg) {
+  if (pre.active) {
+    pre.endpoint = std::make_shared<msrp::Endpoint>();
+    try {
+      const auto tls = pre.client.secure ? msrp_tls(pre.client) : std::nullopt;
+      pre.endpoint->connect(msrp::parse_uri(pre.client.path), msrp::parse_uri(pre.local.path), media_callbacks(leg),
+                            tls ? &*tls : nullptr);
+      event("mcdata_pre_session_msrp_connect",
+            {{"user_id", pre.owner}, {"dialog", pre.dialog}, {"peer", pre.client.path}, {"tls", pre.client.secure}});
+    } catch (const std::exception &error) {
+      event("mcdata_pre_session_msrp_connect_failed",
+            {{"user_id", pre.owner}, {"dialog", pre.dialog}, {"reason", error.what()}});
+    }
+  }
+  leg->endpoint = pre.endpoint;
+  leg->endpoint->set_callbacks(media_callbacks(leg));
+}
+
+//------------------------------------------------------------------------------
+// The session is free again: no communication, the MSRP media waiting for the next connection (this function
+// connecting: the communication's connection closed, TS 24.582 clause 8).
 void DataServer::pre_session_idle(PreSession &pre) {
   pre.communication.clear();
   pre.identity.clear();
+  if (pre.active) pre.endpoint->close();
   pre.endpoint->set_callbacks({{},
                                [this, dialog = pre.dialog](std::string_view reason) {
                                  event("mcdata_pre_session_msrp_closed",
@@ -551,17 +668,21 @@ void DataServer::pre_session_reinvite_parts(const std::shared_ptr<PreSession> &p
   headers.push_back({"P-Asserted-Service", mcdata::sds_icsi});
   pre->offer_pending = true;
   const auto dialog = pre->dialog;
+  const bool offerless = sdp.empty() && pre_state_without_offer(state);
   try {
-    sip_.reinvite_sdp(
-        dialog, sdp.empty() ? pre->sdp : sdp, parts,
-        [this, dialog, state, owner = pre->owner, handler](const SipResponse &response) {
-          event("mcdata_pre_session_reinvite",
-                {{"user_id", owner}, {"state", state}, {"status", response.status_code}});
-          if (handler) handler(response);
-          pending_.push_back([this, dialog] { pre_session_reinvite_done(dialog); });
-        },
-        headers);
-    event("mcdata_pre_session_reinvite_sent", {{"user_id", pre->owner}, {"state", state}, {"dialog", dialog}});
+    auto answered = [this, dialog, state, owner = pre->owner, handler](const SipResponse &response) {
+      event("mcdata_pre_session_reinvite", {{"user_id", owner}, {"state", state}, {"status", response.status_code}});
+      if (handler) handler(response);
+      pending_.push_back([this, dialog] { pre_session_reinvite_done(dialog); });
+    };
+    // TS 24.282 clause 9.2.5.1.2: no SDP offer; the client's offer in the 2xx is answered in the ACK with the
+    // session's SDP (RFC 3264 section 4: the media unchanged).
+    if (offerless)
+      sip_.reinvite_without_offer(dialog, pre->sdp, parts, std::move(answered), headers);
+    else
+      sip_.reinvite_sdp(dialog, sdp.empty() ? pre->sdp : sdp, parts, std::move(answered), headers);
+    event("mcdata_pre_session_reinvite_sent",
+          {{"user_id", pre->owner}, {"state", state}, {"dialog", dialog}, {"offer", !offerless}});
   } catch (const std::exception &error) {
     pre->offer_pending = false;
     event("mcdata_pre_session_reinvite_failed", {{"user_id", pre->owner}, {"state", state}, {"reason", error.what()}});
@@ -643,6 +764,7 @@ void DataServer::pre_session_tick() {
     const auto leg = media_.find(dialog);
     if (leg == media_.end() || leg->second->endpoint != pre->endpoint) pre->endpoint->poll();
   }
+  pre_relay_tick(); // separate controlling functions (pre_session_split.cpp)
 }
 
 //------------------------------------------------------------------------------

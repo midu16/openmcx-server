@@ -1,11 +1,13 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Functional alias activations (src/server/parts/alias_registry.hpp): the per-alias admission by the alias
-// definition for each service, the take-over, the refresh, the deactivation and the queries.
+// definition for each service, the take-over, the refresh, the deactivation and the queries; on split servers, the
+// owning server's status applied to a served user's entry, and the entries a served MCData user's PUBLISH leaves.
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19).
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), TS 24.484
+// V19.6.0 (Rel-19).
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -103,6 +105,63 @@ void Clause_9A_2_2_3_6_Deactivate() {
   assert(registry.deactivate("alice") == std::set<std::string>({"fa", "fb"}));
   assert(!registry.contains("fb") && registry.activations().size() == 1 && registry.users("none").empty());
 }
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9A.2.2.2.7 (TS 24.281 clause 20.2.2.2.7) at the server serving the user: the owning server's NOTIFY
+// activates a listed activating entry (step 1) and deactivates an unlisted activated or deactivating one (step 2) or
+// an activating one whose current p-id-fa it carries (step 3); the user's NOTIFY with that outcome carries the
+// client's p-id-fa (clause 9A.2.2.2.5 step 2c, clause 9A.2.1.3), except for a change of an activated alias.
+void Clause_9A_2_2_2_7_OwnerStatus() {
+  auto outcome = served_alias_owner_status("activating", true, "onward", "onward", "client");
+  assert(outcome.changed && !outcome.removed && outcome.handled == "client"); // step 1
+  outcome = served_alias_owner_status("activating", true, "", "onward", "client");
+  assert(outcome.changed && !outcome.removed && outcome.handled == "client"); // step 1, a NOTIFY without p-id-fa
+  outcome = served_alias_owner_status("activating", false, "onward", "onward", "client");
+  assert(outcome.changed && outcome.removed && outcome.handled == "client"); // step 3
+  outcome = served_alias_owner_status("activating", false, "", "onward", "client");
+  assert(!outcome.changed && outcome.handled.empty()); // step 3: not this PUBLISH's outcome yet
+  outcome = served_alias_owner_status("deactivating", false, "", "onward", "client");
+  assert(outcome.changed && outcome.removed && outcome.handled == "client"); // step 2
+  outcome = served_alias_owner_status("deactivating", false, "", "onward", "");
+  assert(outcome.changed && outcome.removed && outcome.handled.empty()); // a deactivation of the server's own
+  outcome = served_alias_owner_status("activated", false, "", "onward", "client");
+  assert(outcome.changed && outcome.removed && outcome.handled.empty()); // step 2: a take-over at the owning server
+  outcome = served_alias_owner_status("activated", true, "onward", "onward", "client");
+  assert(!outcome.changed && outcome.handled.empty()); // nothing new
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 22.2.2.2.3 steps 12 to 15 at the MCData server serving the user: the PUBLISH names the whole set;
+// only the aliases whose status changes are passed on to the owning server.
+void Clause_22_2_2_2_3_ServedEntries() {
+  std::map<std::string, ServedAliasEntry> entries;
+  // Step 12 c: new entries are "activating" with the client's p-id-fa, each passed on (step 15 a).
+  auto onward = served_alias_candidates(entries, {"fa", "fb"}, false, "p1", false);
+  assert((onward == std::vector<std::pair<std::string, bool>>{{"fa", true}, {"fb", true}}));
+  assert(entries.at("fa").status == "activating" && entries.at("fa").publish_id == "p1" && !entries.at("fa").take_over);
+  // Step 12 a: listed again while activating or activated: as it is, nothing passed on.
+  entries.at("fa").status = "activated";
+  onward = served_alias_candidates(entries, {"fa", "fb"}, false, "p2", true);
+  assert(onward.empty() && entries.at("fa").publish_id == "p1" && entries.at("fb").status == "activating");
+  // Step 12 b: one not listed any more becomes "deactivating" (step 15 d); step 12 c: a new one with <take-over>.
+  onward = served_alias_candidates(entries, {"fa", "fc"}, false, "p3", true);
+  assert((onward == std::vector<std::pair<std::string, bool>>{{"fb", false}, {"fc", true}}));
+  assert(entries.at("fb").status == "deactivating" && entries.at("fb").publish_id == "p3");
+  assert(entries.at("fc").status == "activating" && entries.at("fc").take_over);
+  // A deactivating entry that is still not listed is not passed on again.
+  onward = served_alias_candidates(entries, {"fa", "fc"}, false, "p4", false);
+  assert(onward.empty() && entries.at("fb").publish_id == "p3");
+  // Step 12 a ii: a deactivating entry listed again is activated again (step 15 c).
+  onward = served_alias_candidates(entries, {"fa", "fb", "fc"}, false, "p5", false);
+  assert((onward == std::vector<std::pair<std::string, bool>>{{"fb", true}}));
+  assert(entries.at("fb").status == "activating" && entries.at("fb").publish_id == "p5");
+  // Step 13: Expires 0 deactivates every entry, whatever the PUBLISH lists.
+  entries.at("fb").status = "activated";
+  onward = served_alias_candidates(entries, {"fa"}, true, "p6", false);
+  assert((onward == std::vector<std::pair<std::string, bool>>{{"fa", false}, {"fb", false}, {"fc", false}}));
+  for (const auto &[alias, entry] : entries) assert(entry.status == "deactivating" && entry.publish_id == "p6");
+  assert(served_alias_candidates(entries, {}, true, "p7", false).empty());
+}
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -111,5 +170,7 @@ int main() {
   Clause_22_2_2_3_3_TakeOver();
   Clause_9A_2_2_3_3_Refresh();
   Clause_9A_2_2_3_6_Deactivate();
+  Clause_9A_2_2_2_7_OwnerStatus();
+  Clause_22_2_2_2_3_ServedEntries();
   std::cout << "alias_registry: all checks passed\n";
 }

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -57,7 +57,7 @@ func TestGroupDocumentRules(test *testing.T) {
 		AllowEmergencyCall: true, PriorityPolicy: map[string]any{"alert_users": []any{"sip:bob@mcx.test"}},
 		MCData: &GroupMCData{Members: []string{"sip:alice.mcdata@mcx.test"}, SDSSupported: true, AllowSDS: true,
 			TransmitMembers: []string{"sip:alice.mcdata@mcx.test"}}}
-	raw, err := groupDocument(group, true)
+	raw, err := (Config{}).groupDocument(group, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestGroupDocumentRules(test *testing.T) {
 			test.Errorf("%s missing in %s", want, doc)
 		}
 	}
-	// A third-party document: the rules alone (no OpenMCX configuration) give the same rights.
+	// A third-party document: the rules alone (no OpenMCS configuration) give the same rights.
 	third := strings.Split(doc, "<configuration")[0] + "</list-service></group>"
 	if !strings.Contains(doc, "<configuration") {
 		third = doc
@@ -83,7 +83,7 @@ func TestGroupDocumentRules(test *testing.T) {
 	}
 	chat := group
 	chat.Type = "chat"
-	raw, _ = groupDocument(chat, true)
+	raw, _ = (Config{}).groupDocument(chat, true)
 	if strings.Contains(string(raw), "on-network-invite-members") {
 		test.Error("a chat group invites its members")
 	}
@@ -95,7 +95,7 @@ func TestGroupDocumentRules(test *testing.T) {
 func TestGroupDocumentJoinAndReceiveOnly(test *testing.T) {
 	group := Group{ID: "sip:ops@mcx.test", Members: []string{"sip:alice@mcx.test", "sip:bob@mcx.test"},
 		PriorityPolicy: map[string]any{"receive_only_users": []any{"sip:bob@mcx.test"}}}
-	raw, _ := groupDocument(group, true)
+	raw, _ := (Config{}).groupDocument(group, true)
 	doc := string(raw)
 	if !strings.Contains(doc, ">true</join-handling>") || !strings.Contains(doc, "on-network-recvonly") {
 		test.Fatalf("join and receive-only: %s", doc)
@@ -105,7 +105,7 @@ func TestGroupDocumentJoinAndReceiveOnly(test *testing.T) {
 		test.Fatalf("read back %v: %+v", err, parsed)
 	}
 	group.CallPolicy = map[string]any{"join_members": []any{"sip:alice@mcx.test"}}
-	raw, _ = groupDocument(group, true)
+	raw, _ = (Config{}).groupDocument(group, true)
 	parsed, _ = parseGroupDocument([]byte(strings.Split(string(raw), "<configuration")[0] + "</list-service></group>"))
 	if joiners := policyIDs(parsed.CallPolicy, "join_members"); len(joiners) != 1 || joiners[0] != "sip:alice@mcx.test" {
 		test.Fatalf("join_members read back: %v in %s", parsed.CallPolicy, raw)

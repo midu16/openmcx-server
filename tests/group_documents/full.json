@@ -1,0 +1,133 @@
+{
+  "id": "sip:full\u00261@mcx.test",
+  "type": "group-broadcast",
+  "subordinate_groups": [
+    "sip:team@mcx.test"
+  ],
+  "preconfigured_use_only": true,
+  "regrouped": true,
+  "audio_cut_in": true,
+  "multi_talker": {
+    "max_talkers": 3,
+    "audio_mixing_entity": "UE",
+    "allowed": [
+      "sip:bob@mcx.test"
+    ]
+  },
+  "group_priority": 5,
+  "disabled": true,
+  "user_priorities": {
+    "sip:alice@mcx.test": 7
+  },
+  "participant_types": {
+    "sip:bob@mcx.test": "dispatcher"
+  },
+  "members": [
+    "sip:alice@mcx.test",
+    "sip:bob@mcx.test"
+  ],
+  "forbidden_deaffiliation_fas": [
+    "sip:fa1@mcx.test"
+  ],
+  "forbidden_deaffiliation_if_last_fas": [
+    "sip:fa2@mcx.test"
+  ],
+  "permitted_area": [
+    {
+      "polygon": [
+        [
+          50.1000005,
+          8.1999958
+        ],
+        [
+          50.2999967,
+          8.1999958
+        ],
+        [
+          -50.2999967,
+          -8.6000097
+        ]
+      ]
+    }
+  ],
+  "mandatory_area": [
+    {
+      "center": [
+        -33.500002,
+        151.2499917
+      ],
+      "radius": 1000,
+      "offset_angle": 10,
+      "included_angle": 179
+    }
+  ],
+  "allow_getting_member_list": true,
+  "protect_media": false,
+  "protect_floor": true,
+  "call_policy": {
+    "acknowledgement_action": "proceed",
+    "acknowledgement_timeout_ms": 2500,
+    "inactivity_timeout_ms": 1500,
+    "join_members": [
+      "sip:alice@mcx.test"
+    ],
+    "max_participants": 8,
+    "maximum_duration_ms": 120000,
+    "minimum_participants": 2,
+    "required_members": [
+      "sip:bob@mcx.test"
+    ]
+  },
+  "allow_emergency_call": true,
+  "allow_imminent_peril": true,
+  "floor_priority_caps": {
+    "sip:alice@mcx.test": 4
+  },
+  "priority_policy": {
+    "alert_users": [
+      "sip:bob@mcx.test"
+    ],
+    "emergency_timeout_ms": 60000,
+    "emergency_users": [
+      "sip:bob@mcx.test"
+    ],
+    "receive_only_users": [
+      "sip:bob@mcx.test"
+    ]
+  },
+  "mcdata": {
+    "members": [
+      "sip:alice.mcdata@mcx.test"
+    ],
+    "sds_supported": true,
+    "allow_sds": true,
+    "transmit_members": [
+      "sip:alice.mcdata@mcx.test"
+    ],
+    "max_sds_bytes": 1000,
+    "max_request_bytes": 2000,
+    "allow_emergency_alert": true,
+    "allow_enhanced_status": true,
+    "enhanced_status_values": [
+      {
+        "id": "1",
+        "value": "en route"
+      }
+    ]
+  },
+  "mcvideo": {
+    "members": [
+      "sip:alice.mcvideo@mcx.test",
+      "sip:carol.mcvideo@mcx.test"
+    ],
+    "priority_policy": {
+      "imminent_users": [
+        "sip:alice.mcvideo@mcx.test"
+      ]
+    },
+    "user_reception_priorities": {
+      "sip:alice.mcvideo@mcx.test": 9
+    },
+    "allow_emergency_call": true
+  }
+}

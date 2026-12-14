@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Group call sessions: legs, invitations, the broadcast hierarchy, setup completion, conference and group key
@@ -20,14 +20,18 @@ namespace mcx {
 // SIP core routes it to this server.
 std::string McServer::pre_established_uri() const {
   const auto &mcptt = cfg_.at(svc_.name);
-  return mcptt.value("pre_established_uri", mcptt.at("service_uri").get<std::string>() + ";mcptt-pre-established");
+  // TS 24.281 clause 6.3.1.1 (MCVideo): the PSI "that identif[ies] the pre-established session set-up" is the
+  // service's own: <service_uri>;mcvideo-pre-established (MCPTT: ;mcptt-pre-established).
+  return mcptt.value("pre_established_uri",
+                     mcptt.at("service_uri").get<std::string>() + ";" + svc_.name + "-pre-established");
 }
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 11.1.2: an MCPTT call without floor control is accepted only where uncontrolled_allowed (a
 // private call). Checks a client's SDP offer against the service, the negotiated profile and the client's
 // authenticated address. An implicit floor request (TS 24.379 clause 6.4) is no reason to refuse it.
-void McServer::validate_remote(const std::string &user, const MediaDescription &media, bool uncontrolled_allowed) {
+void McServer::validate_remote(const std::string &user, const MediaDescription &media, bool uncontrolled_allowed,
+                               bool latches) {
   // The service's media plane control and video (check_service_media).
   check_service_media(media, uncontrolled_allowed);
   if ((media.protected_media && !keys_) || (media.queueing && !cfg_.at(svc_.name).value("floor_queue", false)))
@@ -51,6 +55,10 @@ void McServer::validate_remote(const std::string &user, const MediaDescription &
     if (media.floor_address != media.address) throw std::runtime_error("SDP address is not the authenticated client");
     return;
   }
+  // RFC 4961 (media.latching): on a leg that latches, an SDP address that is not the authenticated client's is
+  // accepted, as that of a client behind a NAT, but nothing is sent to it: the leg's streams latch to the source of
+  // the client's packets (reset_latch), of the configured host only when the configuration names one.
+  if (latches && media_latching() && media.floor_address == media.address) return;
   if (expected.empty() || media.address != expected || media.floor_address != media.address)
     throw std::runtime_error("SDP address is not the authenticated client");
 }
@@ -65,6 +73,7 @@ MediaDescription McServer::initial_answer_media(const Leg &leg) const {
   if (leg.implicit_floor) {
     media.implicit_request = true;
     media.granted_audio_ssrc = leg.implicit_audio_ssrc;
+    media.granted_video_ssrc = leg.implicit_video_ssrc; // MCVideo "mc_video_ssrc" (TS 24.581 clause 14.3.8)
   }
   return media;
 }
@@ -82,9 +91,16 @@ MediaDescription McServer::priority_answer_media(const std::shared_ptr<Leg> &leg
                                                  bool upgrade) {
   accept_implicit_floor_request(
       *leg, offer,
-      upgrade_implicit_floor_accepted(offer.implicit_request, upgrade, leg->local.control == MediaControl::floor));
-  if (!leg->implicit_floor) return answer_media(*leg);
+      upgrade_implicit_floor_accepted(offer.implicit_request, upgrade, leg->local.control != MediaControl::none));
+  if (!leg->implicit_floor) {
+    // Clause 14.3.1 (TS 24.380, TS 24.581): no "mc_implicit_request" in an answer whose offer has none or whose
+    // implicit request is not accepted (the leg's media may still carry the initial INVITE's).
+    auto media = answer_media(*leg);
+    media.implicit_request = false;
+    return media;
+  }
   if (leg->floor_granted && leg->implicit_audio_ssrc) leg->implicit_audio_ssrc = leg->audio_ssrc;
+  if (leg->floor_granted && leg->implicit_video_ssrc) leg->implicit_video_ssrc = leg->video_ssrc;
   event("upgrade_implicit_floor_request_accepted", {{"user_id", leg->user}, {"dialog", leg->dialog}});
   schedule([this, leg] {
     const auto session = leg->session;
@@ -139,6 +155,7 @@ void McServer::set_leg_remote(Leg &leg, const MediaDescription &media) {
     leg.learned_floor_ssrc = 0;
     leg.floor_retries.reset();
   }
+  reset_latch(leg, media);
   leg.remote = media;
   if (media.control != MediaControl::floor || media.floor_ssrc || leg.send_floor_ssrc || !floor_ssrc_advertised(leg))
     return;
@@ -263,6 +280,7 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   if (!current_session(session)) return;
   auto *user = by_id(id);
   if (!user || has_leg(*session, id) || !policy_allows(session->policy, "join_members", id)) return;
+  if (via_non_controlling(*session, id)) return; // invited by its constituent group's non-controlling function
   std::string associated;
   if (!affiliated(id, session->group)) {
     if (session->hierarchy == "group-broadcast") {
@@ -294,7 +312,10 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
       }
     }
   }
-  if (session->dialogs.size() >= session->policy.value("max_participants", session->members.size())) return;
+  // The leg of the controlling function of a temporary group session at its non-controlling function is no member.
+  if (session->dialogs.size() - (session->non_controlling ? 1 : 0) >=
+      session->policy.value("max_participants", session->members.size()))
+    return;
   if (!user->peer.empty() && !floor_keys(*user) && !session->private_call && !session->adhoc) {
     const auto group = group_profile(session->group);
     if (group.value("protect_media", false) || group.value("protect_floor", false)) {
@@ -304,6 +325,10 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   }
   release_listened_to(id, ambient_reason("for"));
   auto leg = make_leg(id, session);
+  // TS 24.380 clause 6.3.4.8.1: in 'G: Initialising' the final SIP response of each constituent group invited is
+  // awaited. This function invites the constituent group's members itself, so the group's answer is that of the
+  // invitations sent for it.
+  if (session->floor_initialising) leg->constituent = associated.empty() ? session->group : associated;
   McpttInfo info;
   info.session_type = session->chat ? "chat" : "prearranged";
   info.request_uri = id;
@@ -312,9 +337,17 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   info.associated_group = associated;
   info.calling_group = session->group;
   info.calling_user = session->initiator;
+  // TS 24.379 clause 6.3.4.1.2 steps 6a and 6b: from the non-controlling function, the temporary group in
+  // <mcptt-calling-group-id> and the constituent group in <associated-group-id>.
+  if (!session->nc_temporary.empty()) {
+    info.calling_group = session->nc_temporary;
+    info.associated_group = session->group;
+  }
   const auto profile = group_profile(session->group);
   negotiate_priority(*leg, profile, std::uint8_t{99});
-  const auto state = priorities_[session->group];
+  // At the non-controlling function of a constituent group: the state of the temporary group session, copied from
+  // the controlling function's INVITE (clause 6.3.4.1.2 step 6); otherwise the group's own.
+  const auto state = call_priority(*session);
   populate_priority(info, state);
   auto headers = priority_headers(profile.value("priority_policy", Json::object()), state);
   // TS 24.379 clause 10.1.1.3.2 steps 7 and 8: the member's own Answer-Mode Indication (group_answer_mode).
@@ -326,7 +359,8 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   // session is invited over it (Connect, or re-INVITE then Connect); otherwise on demand (clause 4.1.2.2 NOTE).
   if (pre_session_invite_member(session, leg, *user, info)) return;
   if (!leg->replaces.empty()) headers.push_back({"Replaces", leg->replaces});
-  leg->dialog = sip_.invite(user->sip, offer_media(*leg), priority_parts(info), {}, user_route(*user, headers));
+  leg->dialog =
+      sip_.invite(user_request_uri(*user), offer_media(*leg), priority_parts(info), {}, user_route(*user, headers));
   add_leg(leg);
   event("call_fanout", {{"user_id", id}, {"session_uri", session->uri}});
 }
@@ -428,10 +462,52 @@ void McServer::invite_chat_members(const std::shared_ptr<Session> &session) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clauses 6.3.3.3 and 10.1.1.4.2 step g) ii) (TS 24.281 clause 6.3.3.3): when "there are members of the
+// group document [...] that are affiliated and are marked as <on-network-required>" (call_policy required_members,
+// the originator apart), the controlling function starts timer TNG1 (acknowledged call setup timer) "prior to sending
+// out SIP INVITE requests inviting group members". Its value (annex B.2.1) is the group document's
+// <on-network-timeout-for-acknowledgement-of-required-members> (call_policy acknowledgement_timeout_ms; without it
+// the setup timeout). A private, ad hoc or chat call has no required members.
+//
+// TS 24.379 clause 10.1.1.5.2.2 (TS 24.281 clause 9.2.1.5.2.2): the non-controlling function of a constituent group
+// starting the group's call for a temporary group session "shall wait until SIP 200 (OK) responses [...] have been
+// received from all the <on-network-required> MCPTT clients before sending a SIP 200 (OK) response back to the
+// controlling MCPTT function"; what it does when one does not answer "is beyond the scope of this specification and
+// left to implementation" (NOTE 4): here it runs TNG1 for its own group document as the controlling function of the
+// group would (complete_setup). A call joined to the session (clause 10.1.1.5.2.3) is answered at once.
+void McServer::start_acknowledged_setup(const std::shared_ptr<Session> &session, const std::string &origin) {
+  if (session->private_call || session->adhoc || session->chat || session->nc_merged || session->nc_originated) return;
+  if (session->tng1_deadline != 0 || !session->required.empty()) return; // started already (non_controlling_invite)
+  // The timer is for the answer to the originator: none when it is answered already (a temporary group session
+  // placed through a non-controlling function, clauses 10.1.1.4.2 step 14 f) and 10.1.1.5.5).
+  const auto legs = session_legs(*session);
+  if (std::none_of(legs.begin(), legs.end(), [](const auto &leg) { return leg->awaiting_answer; })) return;
+  for (const auto &id : session->policy.value("required_members", std::vector<std::string>{}))
+    if (id != origin && std::find(session->members.begin(), session->members.end(), id) != session->members.end() &&
+        affiliated(id, session->group))
+      session->required.insert(id);
+  if (session->required.empty()) return;
+  const auto timeout = session->policy.value("acknowledgement_timeout_ms",
+                                             session->policy.value("setup_timeout_ms", std::uint64_t{30000}));
+  session->tng1_deadline = monotonic_ms() + timeout;
+  event("acknowledged_call_timer_started", {{"session_uri", session->uri},
+                                            {"timer", "TNG1"},
+                                            {"timeout_ms", timeout},
+                                            {"required", session->required},
+                                            {"action", session->policy.value("acknowledgement_action", "abandon")}});
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 10.1.1.4.1.1: the controlling function invites the members of the group session, the
 // required members (clause 6.3.3.3) first, then completes the setup.
 void McServer::fanout(const std::shared_ptr<Session> &session, const std::string &origin) {
   if (!current_session(session)) return;
+  // TS 24.379 clause 10.1.1.4.1.2: the constituent groups controlled elsewhere through their non-controlling
+  // functions, which invite their members.
+  // TNG1 starts "prior to sending out SIP INVITE requests" (clause 6.3.3.3): a non-controlling function's indication
+  // of required group members counts only while it runs (clause 10.1.1.4.2).
+  start_acknowledged_setup(session, origin);
+  if (session->temporary_group) invite_non_controlling(session);
   auto invitees = session->members;
   const auto required = session->policy.value("required_members", std::vector<std::string>{});
   std::stable_sort(invitees.begin(), invitees.end(), [&](const auto &left, const auto &right) {
@@ -447,34 +523,76 @@ void McServer::fanout(const std::shared_ptr<Session> &session, const std::string
     } catch (const std::exception &error) {
       event("fanout_failed", {{"reason", error.what()}, {"user_id", id}, {"session_uri", session->uri}});
     }
+    if (has_leg(*session, id)) session->invited.insert(id);
   }
   complete_setup(session);
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 6.3.3.3: the answer to the originator once the minimum number of participants and every
-// required member have accepted; the failure once nobody is pending or at the setup timeout.
+// TS 24.379 clauses 6.3.3.3 and 10.1.1.4.2: the answer to the originator. Without affiliated required members: the
+// SIP 200 (OK) once the minimum number of participants has accepted (call_policy minimum_participants counts the
+// originator: the group document's <on-network-minimum-number-to-start> plus one). With them, while TNG1 runs, when
+// it expires and when a required member refuses: acknowledged_decision. The failure once nobody is pending or at the
+// setup timeout.
 void McServer::complete_setup(const std::shared_ptr<Session> &session) {
   if (!current_session(session) || !session->awaiting_users.empty() || session->invitation_deferred) return;
   std::shared_ptr<Leg> origin;
   std::size_t accepted = 1;
   bool pending = false;
-  std::set<std::string> accepted_ids;
+  std::set<std::string> accepted_ids, pending_ids;
   for (const auto &leg : session_legs(*session)) {
     if (leg->awaiting_answer)
       origin = leg;
     else if (leg->active) {
       ++accepted;
       accepted_ids.insert(leg->user);
-    } else
+    } else {
       pending = true;
+      pending_ids.insert(leg->user);
+    }
   }
   if (!origin) return;
-  accepted_ids.insert(origin->user);
-  bool required_present = true;
-  for (const auto &id : session->policy.value("required_members", std::vector<std::string>{}))
-    if (!accepted_ids.contains(id)) required_present = false;
-  if (accepted >= session->policy.value("minimum_participants", 2u) && required_present) {
+  const auto minimum = session->policy.value("minimum_participants", 2u);
+  bool admitted = accepted >= minimum;
+  auto decision = AcknowledgedDecision::answer;
+  std::vector<std::string> missing;
+  if (session->tng1_deadline != 0) {
+    AcknowledgedSetup setup;
+    setup.expired = monotonic_ms() >= session->tng1_deadline;
+    setup.abandon = acknowledgement_abandons(session->policy.value("acknowledgement_action", "abandon"));
+    setup.answered = accepted - 1;
+    setup.minimum = minimum > 0 ? minimum - 1 : 0;
+    setup.others_pending = pending;
+    for (const auto &id : session->required) {
+      if (accepted_ids.contains(id)) continue;
+      missing.push_back(id);
+      // A required member without a leg sent a final response, or no invitation could be sent to it.
+      ++(pending_ids.contains(id) ? setup.required_outstanding : setup.required_refused);
+    }
+    decision = acknowledged_decision(setup);
+    // A constituent group's non-controlling function answered with warning 111: its call proceeded without all the
+    // required members of its group, and the originator is told as for the temporary group's own (local policy:
+    // clause 10.1.1.5.2.2 NOTE 4 leaves the case open).
+    if (decision == AcknowledgedDecision::answer && !session->non_controlling)
+      for (const auto &leg : session_legs(*session))
+        if (leg->function_link && leg->link_without_required) decision = AcknowledgedDecision::answer_without;
+    admitted = decision == AcknowledgedDecision::answer || decision == AcknowledgedDecision::answer_without;
+    if (decision != AcknowledgedDecision::wait) {
+      // TNG1 is stopped (every required member answered, or the policy decided on a refusal) or has expired.
+      event("acknowledged_call_timer_ended",
+            {{"session_uri", session->uri},
+             {"timer", "TNG1"},
+             {"expired", setup.expired && !missing.empty()},
+             {"missing", missing},
+             {"answered", setup.answered},
+             {"outcome", decision == AcknowledgedDecision::answer           ? "acknowledged"
+                         : decision == AcknowledgedDecision::answer_without ? "proceed"
+                                                                            : "abandon"}});
+      session->tng1_deadline = 0;
+    }
+  }
+  const bool abandoned = decision == AcknowledgedDecision::abandon || decision == AcknowledgedDecision::forward_refusal;
+  if (admitted) {
     origin->awaiting_answer = false;
     // TS 24.379 clause 11.1.8.2.3 step 2b: the target's <replaces-header-value> reaches the requester.
     if (!session->replaces_value.empty())
@@ -484,21 +602,33 @@ void McServer::complete_setup(const std::shared_ptr<Session> &session) {
           info.service["replaces-header-value"] = session->replaces_value;
           part.body = service_info_xml_(info);
         }
+    // TS 24.379 clause 6.3.3.3 step 1 a) ii) (and its last but one list, step 2 c)): "the warning text set to "111
+    // group call proceeded without all required group members" in a Warning header field"; the SIP INFO request
+    // with the members that have not answered follows the ACK (send_non_acknowledged).
+    if (decision == AcknowledgedDecision::answer_without) {
+      origin->answer.headers.push_back({"Warning", warning_value(warn(Warning::proceeded_without_required))});
+      // The list of the members that have not answered goes to a client, not to the controlling function of a
+      // temporary group session.
+      session->proceeded_without = !session->non_controlling;
+    }
+    grant_implicit_in_answer(origin, session, origin->answer);
     answer_leg(origin, origin->answer);
     event("call_admitted", {{"session_uri", session->uri}, {"accepted", accepted}});
-  } else if (!pending || monotonic_ms() - session->created >= session->policy.value("setup_timeout_ms", 30000u)) {
+  } else if (abandoned || !pending ||
+             monotonic_ms() - session->created >= session->policy.value("setup_timeout_ms", 30000u)) {
     origin->awaiting_answer = false;
     SipResponse failure;
-    failure.status_code = pending ? 408 : 480;
-    failure.reason = pending ? "Request Timeout" : "Temporarily Unavailable";
-    // A private call has one callee: relay its decline/busy outcome and warning
-    // (e.g. 480 warn(Warning::declined)). Other codes map to 480.
-    static const std::set<int> relayed{480, 486, 488, 603};
-    if (session->private_call && !session->first_to_answer && session->ambient.empty() && !pending &&
-        relayed.contains(session->failure_status)) {
+    failure.status_code = abandoned || !pending ? 480 : 408;
+    failure.reason = failure.status_code == 480 ? "Temporarily Unavailable" : "Request Timeout";
+    // A private or ambient listening call has one callee: relay its failure and warning (relay_callee_failure; e.g.
+    // 480 warn(Warning::declined), or an ambient listening call's busy client), and for an ambient listening call its
+    // MIME bodies (relayed_failure_parts).
+    if (session->private_call && !session->first_to_answer && !pending &&
+        relay_callee_failure(!session->ambient.empty(), session->failure_status)) {
       failure.status_code = session->failure_status;
       failure.reason.clear();
       if (!session->failure_warning.empty()) failure.headers = {{"Warning", session->failure_warning}};
+      failure.parts = session->failure_parts;
     }
     // No media ports for a callee: lack of resources (TS 24.379 clause 11.1.1.3.1.1 step 1), retried later.
     if (session->capacity_reached && !pending) {
@@ -506,11 +636,70 @@ void McServer::complete_setup(const std::shared_ptr<Session> &session) {
       failure.reason = "Server Internal Error";
       failure.headers = {{"Retry-After", std::to_string(capacity_retry_after())}};
     }
+    // TS 24.379 clause 6.3.3.3: at the expiry of TNG1 with the action "abandon" (step 2 a)) "a SIP 480 (Temporarily
+    // Unavailable) response [...] with the warning text set to "112 group call abandoned due to required group
+    // members not part of the group session""; a required member's final SIP 4xx, 5xx or 6xx response before the
+    // expiry is forwarded with the same warning. A call that fails for want of participants while required members
+    // are missing carries the warning too (local policy; the clause leaves that case open).
+    if (abandoned || !missing.empty()) {
+      if (decision == AcknowledgedDecision::forward_refusal)
+        for (const auto &id : missing)
+          if (const auto status = session->refused.find(id); status != session->refused.end()) {
+            failure.status_code = status->second;
+            failure.reason.clear();
+            break;
+          }
+      failure.headers = {{"Warning", warning_value(warn(Warning::required_members_abandoned))}};
+      event("acknowledged_call_abandoned",
+            {{"session_uri", session->uri}, {"status", failure.status_code}, {"missing", missing}});
+    }
     answer_leg(origin, failure);
     event("call_setup_failed", {{"session_uri", session->uri}, {"status", failure.status_code}});
+    // Step 2 b) and c): BYE for each confirmed dialog, CANCEL for each non-confirmed one.
     for (const auto &leg : session_legs(*session))
       if (leg != origin) bye(leg->dialog);
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.3.3.3, its last list (TS 24.281 clause 6.3.3.3): "Upon receiving a SIP ACK to the above SIP 200
+// (OK) response" that carried warning 111, when "the user profile of MCPTT client that originated the group session
+// contains the element <allow-to-receive-non-acknowledged-users-information> and is set to a value of "true"" (the
+// user's group_call.non_acknowledged_users), the controlling function sends, in the originator's dialog, a SIP INFO
+// request with the Info-Package header field g.3gpp.mcptt-info and an application/vnd.3gpp.mcptt-info+xml body with
+// a <non-acknowledged-user> element for "each of the invited members that have not sent a SIP 200 (OK) response".
+// TS 24.281 clause 6.3.3.3 ends with the SIP 200 (OK) and its annex F.1.2 has no such element: MCPTT only.
+void McServer::send_non_acknowledged(std::string_view dialog) {
+  const auto found = legs_.find(std::string(dialog));
+  if (found == legs_.end() || !found->second->session->proceeded_without) return;
+  if (svc_.service != Service::mcptt) return;
+  auto &leg = *found->second;
+  const auto session = leg.session;
+  session->proceeded_without = false;
+  McpttInfo info;
+  for (const auto &id : session->invited) {
+    bool answered = false;
+    for (const auto &other : session_legs(*session)) answered = answered || (other->user == id && other->active);
+    if (!answered) info.non_acknowledged_users.push_back(id);
+  }
+  bool allowed = false;
+  try {
+    const auto rights = user_profile(leg.user).value("group_call", Json::object());
+    allowed = rights.is_object() && rights.value("non_acknowledged_users", false);
+  } catch (const std::exception &) {
+    // The user profile is not available: no list.
+  }
+  event("non_acknowledged_users", {{"session_uri", session->uri},
+                                   {"user_id", leg.user},
+                                   {"users", info.non_acknowledged_users},
+                                   {"sent", allowed && !info.non_acknowledged_users.empty()}});
+  // Over a pre-established session the originator has no dialog of the call to carry the request.
+  if (!allowed || info.non_acknowledged_users.empty() || !leg.pre_session.empty()) return;
+  info.request_uri = leg.user;
+  info.calling_group = session->group;
+  sip_.request_in_dialog(
+      leg.dialog, "INFO", svc_.info_mime, service_info_xml_(info),
+      {{"Info-Package", std::string(svc_.feature_tag) + "-info"}, {"Content-Disposition", "Info-Package"}});
 }
 
 //------------------------------------------------------------------------------
@@ -583,17 +772,38 @@ void McServer::notify_key(const std::string &dialog) {
     const auto &common = cfg_.at("common");
     sub.next_poll = monotonic_ms() + key_poll_ms;
     try {
-      auto reply =
-          http_.request("GET",
-                        common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
-                            "&user_id=" + url_encode(sub.user) + "&known_key_id=" + std::to_string(sub.key_id),
-                        {}, {}, common.at("client_id"), common.at("secret"));
+      const auto now = monotonic_ms();
+      const auto answer_key = sub.group + '\n' + sub.user + '\n' + std::to_string(sub.key_id);
+      std::erase_if(key_answers_, [now](const auto &held) { return held.second.until <= now; });
+      HttpResponse reply;
+      if (const auto held = key_answers_.find(answer_key); held != key_answers_.end())
+        reply = held->second.reply;
+      else {
+        reply = http_.request("GET",
+                              common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
+                                  "&user_id=" + url_encode(sub.user) + "&known_key_id=" + std::to_string(sub.key_id),
+                              {}, {}, common.at("client_id"), common.at("secret"));
+        key_answers_[answer_key] = {reply, now + key_answer_ms};
+      }
       if (reply.status == 304) return;
       if (reply.status != 200)
         terminated = true;
       else {
         auto data = reply.json();
-        sub.key_id = data.at("key_id");
+        const std::uint32_t key_id = data.at("key_id");
+        // RFC 6665 section 4.2.2 (RFC 5875 as TS 24.481 clauses 6.3.13.3.3 and 7.7 ask): a new group key, seen first
+        // by this subscription (also an initial one), is a change of state that every other subscription to the
+        // group's GKTP that knows an older key is told of now, not at its own next poll; the answers held for the
+        // group are stale.
+        bool stale = false;
+        for (auto &[other_dialog, other] : key_subscriptions_)
+          if (other_dialog != dialog && other.group == sub.group && other.key_id != 0 && other.key_id != key_id) {
+            other.next_poll = 0;
+            stale = true;
+          }
+        if (stale)
+          std::erase_if(key_answers_, [&sub](const auto &held) { return held.first.starts_with(sub.group + '\n'); });
+        sub.key_id = key_id;
         body = keying::gktp_xcap_diff(data.at("document").get<std::string>(), sub.group,
                                       common.at("gms").get<std::string>() + "/xcap-root/");
       }
@@ -791,7 +1001,7 @@ void McServer::transmit_floor(Leg &leg, const FloorPacket &packet) {
       return;
     }
   }
-  leg.floor->send(bytes, leg.remote->floor_address, leg.remote->floor_port);
+  send_to_peer(leg, LatchStream::control, bytes);
 }
 
 } // namespace mcx

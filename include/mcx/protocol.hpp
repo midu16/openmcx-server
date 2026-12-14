@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The SIP bodies of the MC services: the MCPTT and MCVideo service information (mcptt-info, mcvideo-info), location,
@@ -33,10 +33,16 @@ inline constexpr const char *mcptt_mime = mcptt_service.info_mime;
 inline constexpr const char *mcptt_location_mime = mcptt_service.location_mime;
 
 //------------------------------------------------------------------------------
-// TS 24.379 annex F.3.3: the <CurrentCoordinate> of an emergency location <Report>.
+// TS 24.379 annex F.3.3: the <CurrentCoordinate> of an emergency location <Report>, or, for a <CurrentLocation>
+// without one, its content as received.
 struct EmergencyLocation {
   // Unsigned decimal representation of each TS 23.032 clause 6.1 encoded 24-bit field.
   std::uint32_t latitude = 0, longitude = 0;
+  // TS 24.379 clause 6.2.9.1 step 2)c)i): a client configured with an <EmergencyLocationInformation> populates the
+  // <CurrentLocation> as that element asks, which need not include a <CurrentCoordinate> (e.g. <ServingEcgi> only).
+  // Such a location is kept here whole (the coordinate fields above unused) and written back as received: clause
+  // 6.3.3.1.12 step 4 copies the location-info contents of the request.
+  std::optional<location::Current> current;
 };
 
 //------------------------------------------------------------------------------
@@ -48,9 +54,22 @@ std::string emergency_location_xml(const EmergencyLocation &location, bool mcdat
 // (urn:3gpp:ns:mcvideoLocationInfo:1.0 for MCVideo, that of emergency_location_xml(location, true) for MCData).
 std::string service_location_xml(const EmergencyLocation &location, const ServiceProfile &service);
 //------------------------------------------------------------------------------
-// TS 24.379 annex F.3.2, TS 24.282 annex D.4, TS 24.281 annex F.3: reads an Emergency <Report> that carries exactly
-// a <CurrentCoordinate>.
+// TS 24.379 annex F.3.2, TS 24.282 annex D.4, TS 24.281 annex F.3: reads an Emergency <Report>: its
+// <CurrentCoordinate> (the schema's optional elements and extensions around it skipped) or, when the
+// <CurrentLocation> has none, the whole <CurrentLocation> (EmergencyLocation::current).
 EmergencyLocation parse_emergency_location(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.379 annex F.1.2 (mcpttIdListType, EntryType) and clause 11.1.1.2.1.1 14C) b), c): one <entry> of a
+// <forwarding-immediate-list> or <forwarding-other-list>: the MCPTT ID of the forwarded user (<uri-entry>), an optional
+// <display-name>, and the elements of its <anyExt> (<forwarding-sequence-number>, <forwarded-by-mcptt-id>,
+// <forwarded-by-functional-alias>, <forwarding-target-orig-id>, <forwarding-target-is-functional-alias>,
+// <forwarding-target-id>, <forwarding-reason>), in received order.
+struct ForwardingEntry {
+  std::string uri, display_name;
+  std::vector<std::pair<std::string, std::string>> ext;
+  bool operator==(const ForwardingEntry &) const = default;
+};
 
 //------------------------------------------------------------------------------
 // TS 24.379 annex F.1 and TS 24.281 annex F.1: the <mcptt-Params> (or <mcvideo-Params>) of the MC service
@@ -58,10 +77,19 @@ EmergencyLocation parse_emergency_location(std::string_view xml);
 struct McpttInfo {
   std::string access_token, session_type, request_uri, calling_user, client_id;
   std::string calling_group;
+  // TS 24.379 annex F.1.2 and F.1.3 7) (TS 24.281 annex F.1.2): <required> "true", in the SIP 183 (Session Progress)
+  // of a non-controlling function whose group document has <on-network-required> members (TS 24.379 clause
+  // 10.1.1.5.2.2 step 10) and in its INVITE to the controlling function (clause 6.3.4.1.4 step 4 f)).
+  std::optional<bool> required;
   std::optional<bool> emergency, imminent_peril, alert, broadcast;
   // <mc-org> (an xs:string after <broadcast-ind>): the mission critical organisation of an emergency alert's originator
   // (TS 24.379 clause 6.3.3.1.12 steps 2 and 3, TS 24.281 the same).
   std::string organization;
+  // TS 24.379 annex F.1.2 and F.1.3 13): <floor-state> ("floor-idle" or "floor-taken"), the state of the floor in a
+  // non-controlling MCPTT function, in its 200 (OK) to the controlling MCPTT function (clause 6.3.4.2.2.2 step 8).
+  // MCVideo: the <transmission-state> of TS 24.281 clause 6.3.4.2.2.2 step 9 ("transmit-idle" or "transmit-taken",
+  // values of this implementation), in <anyExt>.
+  std::string floor_state;
   std::string originated_by;
   std::optional<bool> alert_received;
   std::optional<bool> emergency_received;
@@ -101,6 +129,11 @@ struct McpttInfo {
   std::string preconfigured_group_id, partner_mcvideo_id, primary_mcvideo_id;
   // <anyExt><call-participants-criterias>: comma-separated ad hoc participant criteria.
   std::string participant_criteria;
+  // TS 24.379 annex F.1.2 and F.1.3 (TS 24.281 annex F.1.2, <anyExt>, xs:nonNegativeInteger):
+  // <user-requested-priority>, the application priority the MCPTT user requested (e.g. clauses 10.1.1.2.1.1 14) f),
+  // 10.1.2.2.2.1 3) c) ii) E), 17.2.2.2.1 12) c) ii)), and <used-priority>, the one the controlling function uses
+  // (clause 17.4.2.1.1 4) f), clause 17.4.2.2 2xx step 4 d)).
+  std::optional<unsigned> user_requested_priority, used_priority;
   // Functional aliases (TS 24.379 clause 9A, <anyExt>): the caller's <functional-alias-URI>,
   // the <called-functional-alias-URI> and <call-to-functional-alias-ind>.
   std::string functional_alias, called_functional_alias;
@@ -112,9 +145,22 @@ struct McpttInfo {
   std::string location_of_functional_alias;
   // <PrivateCallKMSURI> with its <uri-entry>: the KMS URI of the MCPTT ID (TS 24.379 clause 11.1.1.3.2 step 4a b iii).
   std::string private_call_kms_uri;
-  // TS 24.379 annex F.1.3 w): the <uri-entry> of each <entry> of <forwarding-other-list> (the forwardings on
-  // "no-answer" or "manual-input" of the call so far), as received (clauses 11.1.1.2.1.2 1), 11.1.9.2.1 1A)).
-  std::vector<std::string> forwarding_other_list;
+  // TS 24.379 annex F.1.3 w) and clause 11.1.1.2.1.1 14C) b) to e): the <forwarding-immediate-list> and
+  // <forwarding-other-list> of a forwarded call (the immediate forwardings, and those on "no-answer" or
+  // "manual-input", of the call so far), absent or as received (an empty list is kept as present). The controlling
+  // function copies them into the INVITE to the called user (clause 6.3.3.1.2 step 11), whose client checks them
+  // (clauses 11.1.1.2.1.2, 11.1.9.2.1 1A)).
+  std::optional<std::vector<ForwardingEntry>> forwarding_immediate_list, forwarding_other_list;
+  // TS 24.379 clause 6.3.3.1.24 5) c) i), ii) (TS 24.281 annex F.1.2, mcvideoIdListType): the
+  // <adhoc-alert-participant-list> (every user of the ad hoc group emergency alert) and the
+  // <adhoc-alert-participant-not-ack-list> (those that have not acknowledged it), mcpttIdListType: the MCPTT IDs
+  // (<uri-entry>) of their <entry> elements, absent or as received.
+  std::optional<std::vector<std::string>> adhoc_alert_participants, adhoc_alert_not_acknowledged;
+  // TS 24.379 clause 6.3.3.3 and annex F.1.3 n) (TS 24.281 annex F.1.2): the <non-acknowledged-user> elements of the
+  // SIP INFO request to the originator of an acknowledged group call that went ahead without all required members:
+  // "the MCPTT IDs of invited members to a group call that have not sent a SIP 200 (OK) response", each a contentType
+  // (<mcpttURI>).
+  std::vector<std::string> non_acknowledged_users;
   // Plain-text <anyExt> elements of the private call services (TS 24.379
   // clauses 11.1.5 to 11.1.9), keyed by element name: request-type, response-type,
   // urgency-ind, time-of-request, notify-remote-user, ric-app-level-priority,
@@ -289,6 +335,12 @@ McpttProfileRules parse_mcptt_profile_rules(std::string_view xml);
 McpttProfileRules parse_mcdata_profile_rules(std::string_view xml);
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 9.3.2.1 items 9 b vi and 9 h i with TS 24.281 clauses 20.2.1.4, 8.2.1.7.2 and 8.2.1.2: the same
+// rules of an MCVideo user profile (the functional aliases of its <FunctionalAliasList>, the affiliation rules of its
+// <MCVideoGroupInfo> elements).
+McpttProfileRules parse_mcvideo_profile_rules(std::string_view xml);
+
+//------------------------------------------------------------------------------
 // TS 24.481 clauses 7.2.4.2 and 7.2.8 with TS 24.379 clause 9.2.1.7.3: the <permitted-geographic-area> and the
 // <mandatory-geographic-area> of a group document's <list-service> (each a union of polygons and ellipsoid arcs; empty
 // when absent).
@@ -312,6 +364,18 @@ struct McdataProfile {
   // TS 24.484 clause 10.3.2.1 (EntryType of clause 9.3.2.3): the <entry> of <Common>/<GroupEmergencyAlert>: its
   // "entry-info" ("DedicatedGroup", "UseCurrentlySelectedGroup") and <uri-entry> (TS 24.282 clause 6.2.8.1.6).
   std::string group_alert_entry_info, group_alert_uri;
+  // TS 24.484 clause 10.3.2.1 item 11 b xx H) (schema MCDataGroupCallType of clause 10.3.2.3): the <entry> of
+  // <MCDataGroupInitiation> of the <EmergencyCall> and of the <ImminentPerilCall> of the <MCData-group-call> in the
+  // <anyExt> of the ruleset's <actions>: "entry-info" and <uri-entry> (TS 24.282 clause 6.2.8.1.8 1)a), 1)b));
+  // "" when absent.
+  // TS 24.484 clause 10.3.2.1 item 9 h: the <entry> of <OnNetwork>/<One-To-One-EmergencyAlert> (TS 24.282 clause
+  // 6.2.8.3.1.3 2)): "entry-info" ("UsePreConfigured", "LocallyDetermined") and <uri-entry>; "" when absent.
+  std::string one_to_one_alert_entry_info, one_to_one_alert_uri;
+  std::string emergency_group_entry_info, emergency_group_uri;
+  std::string imminent_group_entry_info, imminent_group_uri;
+  // TS 24.484 clause 10.3.2.1 item 9 i: <MCDataContentServerURI> of <OnNetwork> (its <anyExt>), the absolute URI of the
+  // media storage function of the MCData content server (TS 24.282 clause 10.2.2.1); "" when absent.
+  std::string content_server_uri;
 };
 
 //------------------------------------------------------------------------------
@@ -325,7 +389,8 @@ unsigned parse_profile_index(std::string_view xml);
 //------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.1 items 9 to 11, 9.4.2.1 and 10.4.2.1 item 4 (in the <anyExt> of <on-network>): the
 // Resource-Priority header field values of an MCPTT, MCVideo or MCData service configuration document, by level
-// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101).
+// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101). A document may have none
+// (no <on-network>, or an MCData one without its <anyExt>): no values.
 std::map<std::string, std::string> parse_service_resource_priorities(std::string_view xml);
 
 //------------------------------------------------------------------------------
@@ -343,7 +408,8 @@ ServiceProtection parse_service_protection(std::string_view xml);
 //------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.1 (MCPTT) and 9.4.2.1 item c (MCVideo): the <adhoc-group-call> of the <anyExt> of
 // <on-network>: whether the system supports ad hoc group calls (<allow-adhoc-group-call-support>; the element absent,
-// it does not, clause 9.4.2.6) and <max-no-participants>.
+// it does not, clause 9.4.2.6) and <max-no-participants>; for MCData clause 10.4.2.1, <adhoc-group-data-comn> with
+// <allow-adhoc-group-data-comn-support> (TS 24.282 clause 24.2.2.1.1).
 struct ServiceAdhoc {
   bool supported = false;
   unsigned max_participants = 0;
@@ -359,9 +425,87 @@ ServiceAdhoc parse_service_adhoc(std::string_view xml);
 struct McDataTxRxLimits {
   std::optional<std::uint64_t> max_data_size_sds, max_payload_size_sds_cplane, max_data_size_fd,
       max_data_size_auto_recv;
+  // TS 24.484 clause 10.4.2.1: <file-availability> of <on-network>: <default-file-availability> and
+  // <max-file-availability>, in seconds (TS 24.282 clause 10.2.4.4.2 step 9); absent when the document has none.
+  std::optional<std::uint64_t> default_file_availability, max_file_availability;
 };
 
 McDataTxRxLimits parse_mcdata_tx_limits(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.4.2.1 (MCPTT) with the semantics of clause 8.4.2.7: the floor control values of <on-network>:
+// <transmit-time>/<time-limit> (T2, 30 s when absent), <floor-control-queue> (queueing when present) and its
+// <depth> (1 when absent), the timers and counters of <fc-timers-counters> by their TS 24.380 names ("t1", ...,
+// "c56"; timers in milliseconds), and <max-immediate-forwardings> of the <anyExt> (item 46; 1 when absent).
+struct ServiceFloorControl {
+  std::uint64_t time_limit_ms = 30000;
+  bool queue = false;
+  unsigned queue_depth = 1;
+  std::map<std::string, std::uint64_t> timers_counters;
+  unsigned max_immediate_forwardings = 1;
+};
+
+ServiceFloorControl parse_service_floor_control(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.7 (MCPTT) and 9.4.2.7 (MCVideo): the call values of <on-network>, in milliseconds; absent
+// when the document does not have the element, and the server's own value then stands.
+struct ServiceCallSettings {
+  // MCPTT <private-call>/<hang-time>, MCVideo <private-call-hang-timer>: T4 (TS 24.380 clause 11.1.3), T1 (TS 24.581
+  // clause 11.1.3) of a private call.
+  std::optional<std::uint64_t> private_hang_ms;
+  // MCPTT <private-call>/<max-duration-with-floor-control> and <max-duration-without-floor-control>.
+  std::optional<std::uint64_t> private_max_ms, private_max_without_floor_ms;
+  // MCPTT <emergency-call>/<private-cancel-timeout> and <group-time-limit> (TNG2, TS 24.379 clause 6.3.3.5.2).
+  std::optional<std::uint64_t> private_emergency_ms, group_emergency_ms;
+  // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the <anyExt>.
+  std::optional<std::uint64_t> adhoc_hang_ms, adhoc_max_ms;
+  // MCPTT <num-levels-priority-hierarchy>, 4 to 256 (TS 24.380 clause 14.3.3).
+  std::optional<unsigned> priority_levels;
+  // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4").
+  std::map<std::string, std::uint64_t> transmission_timers;
+};
+
+ServiceCallSettings parse_service_call_settings(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.2.2.7: the settings of an MCPTT UE configuration document the client applies. A limit the document
+// does not have is absent.
+struct UeConfiguration {
+  // <Max-Simul-Call-N10>, <Max-Simul-Call-N4> and <Max-Simul-Trans-N5>.
+  std::optional<unsigned> max_private_calls, max_group_calls, max_transmissions;
+  // <Prioritized-MCPTT-Group>: the <group-priority-hierarchy> of each <MCPTT-Group-ID>, 0 the lowest, 7 the highest.
+  std::map<std::string, unsigned> group_priorities;
+  // <IPv6Preferred>, for a UE with both IPv4 and IPv6.
+  bool ipv6_preferred = false;
+};
+
+UeConfiguration parse_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.7 and 10.2.2.7: the settings of an MCVideo or MCData UE configuration document.
+struct ServiceUeConfiguration {
+  // "mcvideo" or "mcdata", by the root element.
+  std::string service;
+  // The limits of <common> by element name ("Max-Simul-Trans-Nc5", "Max-Simul-SDS-Txns-Nc4", ...).
+  std::map<std::string, unsigned> limits;
+  // The <group-priority-hierarchy> of each group by the list that has it ("Prioritized-MCVIDEO-Group",
+  // "SDS-Presentation-Priority", ...).
+  std::map<std::string, std::map<std::string, unsigned>> priorities;
+  bool ipv6_preferred = false;
+};
+
+ServiceUeConfiguration parse_service_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 10.4.2.1 items e) and f) (MCData) with clause 10.4.2.6: <file-availability>, in seconds; without
+// <max-file-availability> "there is no limit imposed on file availability time" (no value). default_s has no value in a
+// document without <on-network>.
+struct McDataFileAvailability {
+  std::optional<std::uint64_t> default_s, max_s;
+};
+
+McDataFileAvailability parse_mcdata_file_availability(std::string_view xml);
 
 //------------------------------------------------------------------------------
 // TS 24.484 clause 7.2.2.1 item 4 and clause 7.2.2.7 item 5 (TS 24.483 clause 8.2.9 GMSURI): the <GMS-URI> of the
@@ -425,6 +569,26 @@ InitialHttpProxy parse_initial_http_proxy(std::string_view xml);
 // TS 24.484 clause 7.2.2.1 item 3 f) (TS 24.483 clause 8.2.44 KMS): the <kms> of <App-Server-Info>, "the URI used to
 // contact the key management server"; the element is mandatory, its value empty when the document names none.
 std::string parse_initial_kms(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 7.2.2.7: the settings of an MCS UE initial configuration document for on-network operation.
+struct InitialConfiguration {
+  std::string domain;
+  // <Default-user-profile>: its "User-ID" and "user-profile-index"; empty and absent without one.
+  std::string default_user;
+  std::optional<unsigned> default_profile;
+  // The floor participant's timers of <Timers> by name ("T100", "T101", "T103", "T104", "T132"), in seconds.
+  std::map<std::string, unsigned> timers;
+  // The addresses by element name: "idms-auth-endpoint", "idms-token-endpoint", "http-proxy", "gms", "cms", "kms",
+  // "GMS-URI", "group-creation-XUI", "GMS-XCAP-root-URI", "CMS-XCAP-root-URI".
+  std::map<std::string, std::string> addresses;
+  // The <Server-URI> and the <IPv6-Required> of each MC service ("mcptt", "mcvideo", "mcdata").
+  std::map<std::string, std::string> servers;
+  std::map<std::string, bool> ipv6_required;
+};
+
+InitialConfiguration parse_initial_configuration(std::string_view xml);
+
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.4.2: <preconfigured-group-use-only> of a group document (<list-service>): calls on
 // the group are not allowed (TS 24.379 clause 10.1.5.2.1 step 1A, warning 167 of TS 24.379 table 4.4.2-2).
@@ -447,10 +611,13 @@ GroupFloorSettings parse_group_floor_settings(std::string_view xml);
 
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2 with TS 24.282 clause 11.1 5), 10) and 9.2.2.2.1 3)a): the SDS elements of an MCData group
-// document's <list-service>: <mcdata-allow-short-data-service> (false when absent), <mcdata-on-network-max-data-size-
-// for-SDS> (no limit when absent) and <preconfigured-group-use-only>.
+// document's <list-service>: <mcdata-allow-short-data-service>, <mcdata-on-network-max-data-size-for-SDS> (no limit
+// when absent) and <preconfigured-group-use-only>.
 struct McdataGroupSds {
-  bool allow_sds = false;
+  // <mcdata-allow-short-data-service>: "true" when absent (TS 24.481 clause 7.2.8; TS 24.282 clause 9.1 refuses an SDS
+  // when it is "false"). An SDS session needs the element present and "true" (TS 24.282 clause 11.1 10)).
+  bool allow_sds = true;
+  bool allow_sds_session = false;
   std::optional<std::uint64_t> max_sds_bytes;
   bool preconfigured_use_only = false;
   // FD (TS 24.282 clause 10.1, 11.1 step 6): <mcdata-allow-file-distribution> (an absent element allows, as TS 24.282
@@ -498,6 +665,18 @@ struct Affiliation {
   // instead of MCPTT (urn:3gpp:ns:mcpttPresInfo:1.0); at most one is set.
   bool mcdata = false;
   bool mcvideo = false;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.3.1.2 (TS 24.281 clause 8.3.1.2): the PIDF indicating per-group affiliation information of one
+// user, as an MC server sends it to the server owning the group (TS 24.379 clause 9.2.2.2.6): the group, the user,
+// the clients at which the user is interested in the group and the p-id of the publication.
+struct GroupAffiliation {
+  std::string group_id, user_id, publication_id;
+  std::vector<std::string> clients;
+  // MCVideo (urn:3gpp:ns:mcvideoPresInfo:1.0) or MCData (TS 24.282 clause 8.4.1, urn:3gpp:ns:mcdataPresInfo:1.0)
+  // instead of MCPTT (urn:3gpp:ns:mcpttPresInfo:1.0).
+  bool mcvideo = false, mcdata = false;
 };
 
 //------------------------------------------------------------------------------
@@ -659,6 +838,19 @@ MediaDescription session_media_keeping_control(const MediaDescription &negotiate
                                                const std::optional<MediaDescription> &previous);
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 6.3.2.1.4 step 8 with clause 6.3.2.1.1.2: the SDP offer of the INVITE the participating function
+// sends on a "SIP REFER request for a pre-established session" of a private (or first-to-answer, ambient listening)
+// call: the session's negotiated media (`session`, 8 a)) with the offer of the REFER entry's hname "body" (`entry`,
+// 8 b)), the implicit floor request of clause 6.4 (steps 9 and 10: the entry offer's, without one the session's,
+// `session_implicit`), no ICE attributes. Clause 11.1.2.3.1: an entry offer without a media-level section for media
+// plane control, or with "mc_no_floor_ctrl" (TS 24.380 clause 14), asks for a call without floor control; the INVITE's
+// offer then has no media-floor control section (clause 11.1.2.4.2: how the controlling function knows the call), so
+// none of the floor control fmtp attributes the session negotiated (clause 6.3.2.1.1.2 4): only "if any media plane
+// control channel is offered"), and the entry's speech SSRC (clause 11.1.3.1.2).
+MediaDescription pre_session_call_offer(const MediaDescription &session, const std::optional<MediaDescription> &entry,
+                                        bool session_implicit);
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 14.2.7: this endpoint's media for an SDP offer: "mc_floor_ssrc" (floor_ssrc) of the MCPTT media
 // plane control channel only "if multiplexing is supported" ([multiplexing]); a channel without it is written without
 // the parameter (floor_ssrc 0). MCVideo transmission control (TS 24.581 clause 14.2.7) and media without a control
@@ -688,6 +880,9 @@ struct MsrpMedia {
   std::uint16_t port = 0;
   std::vector<std::string> accept_types;
   bool secure = false; // "TCP/TLS/MSRP"
+  // RFC 8122 section 5 (RFC 4975 section 14.4): "a=fingerprint", the certificate of a "TCP/TLS/MSRP" endpoint
+  // ("sha-256 AB:CD:..."), at the session or the media level.
+  std::string fingerprint;
   // RFC 5547 attributes of a file transfer (TS 24.282 clause 10.2.5.2.1 step 1g).
   std::string file_selector, file_date, file_description;
   // RFC 5547 clause 8.2.1: the offerer's "a=file-transfer-id" (the answer repeats it, clause 8.2.2).
@@ -718,6 +913,11 @@ McpttInfo parse_service_info(std::string_view xml, const ServiceProfile &service
 //------------------------------------------------------------------------------
 // TS 24.379 annex F.1.2: writes the <mcpttinfo> document.
 std::string mcptt_info_xml(const McpttInfo &info);
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 6.3.2.1.3, 10.1.1.3.1.1 step 5 and 10.1.3.3 step 5 (TS 24.281 likewise): the <mcptt-Params> (or
+// <mcvideo-Params>) of a service information document with its <mcptt-calling-user-id> set to the MC service ID, the
+// other elements as they are.
+std::string service_info_with_calling_user(std::string_view xml, const std::string &id, const ServiceProfile &service);
 //------------------------------------------------------------------------------
 // TS 24.379 annex F.1.2: reads an <mcpttinfo> document.
 McpttInfo parse_mcptt_info(std::string_view xml);
@@ -781,6 +981,15 @@ std::string affiliation_xml(const Affiliation &affiliation, bool notification);
 // TS 24.379 clause 9.3.1.2 (TS 24.282 clause 8.4.1, TS 24.281 clause 8.3.1): reads an affiliation PIDF: a request
 // (its one tuple), or with `client` a notification, of whose tuples that client's is read (none: no group).
 Affiliation parse_affiliation(std::string_view xml, std::string_view client = {});
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.6 step 10 with the per-group syntax of clause 9.3.1.2 (TS 24.281 clauses 8.2.2.2.6 and
+// 8.3.1.2): writes the per-group affiliation PIDF, its <p-id> set and no "expires" attribute.
+std::string group_affiliation_xml(const GroupAffiliation &affiliation);
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.3.3 steps 7, 8, 11 c) i) and 12 (TS 24.281 clause 8.2.2.3.3): reads a per-group affiliation
+// PIDF: its "entity", its one <tuple> with its "id" and the "client" of each <affiliation>, and its <p-id>. A per-user
+// document (an <affiliation> with no "client") is refused.
+GroupAffiliation parse_group_affiliation(std::string_view xml);
 //------------------------------------------------------------------------------
 // TS 24.379 clause 7.2.3 with clause 7.4.1.2.2: writes the application/poc-settings+xml of a client.
 std::string poc_settings_xml(std::string_view client_id, unsigned profile_index = 0);

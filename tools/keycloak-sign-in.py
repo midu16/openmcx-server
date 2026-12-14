@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 # Signs the clients of a Keycloak lab (tools/prepare-prearranged-test.py --keycloak) in on Keycloak's own login
@@ -10,7 +10,7 @@
 # the refresh token grant (annex B.5) and never hold a password. Runs on the lab's network, after Keycloak and before
 # the clients:
 #
-#   docker run --rm --network <project>_mcx -v <lab>:<lab> -v $PWD/tools:/tools openmcx-dev:0.5 \
+#   docker run --rm --network <project>_mcx -v <lab>:<lab> -v $PWD/tools:/tools openmcx-dev:0.6 \
 #     python3 /tools/keycloak-sign-in.py <lab> [client ...]
 #
 # Specifications: TS 33.180 V19.4.0 (Rel-19), RFC 6749, RFC 7636, OpenID Connect Core 1.0.

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The MCData server's decisions of src/mcdata/media_rules.hpp: a service authorisation that uploads a new CSK is not
@@ -100,7 +100,82 @@ static void Clause_9_2_3_4_4_CalledAliasReachesTheSelectedUser() {
   assert(one_to_one_called_alias("", "sip:patrol-car-12.fa@mcx.test").empty());
 }
 
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 21.2.5A.1 and 21.3.1 for a file sent over the media plane (clause 10.2.5): its copy is deposited
+// under the media type of its file-selector (RFC 5547 section 6) and with its name in the Content-Disposition of its
+// payload part (OMA NMS clause 6.1.5); the controlling function hands a copy over to a participating function up to
+// max_store_copy_bytes.
+static void Clause_21_3_1_MediaPlaneFileCopy() {
+  assert(file_selector_type("name:\"plan.txt\" type:text/plain size:42 hash:sha-256:AB:CD") == "text/plain");
+  assert(file_selector_type("name:\"type:x/y\" size:42") == "application/octet-stream");
+  assert(file_selector_type("type:image/png;q=1 size:1") == "image/png");
+  assert(file_selector_type("size:42") == "application/octet-stream");
+  assert(file_selector_type("type:bad size:42") == "application/octet-stream");
+  assert(file_selector_type("") == "application/octet-stream");
+  assert(attachment_disposition("") == "form-data; name=\"attachments\"");
+  assert(attachment_disposition("plan.txt") == "form-data; name=\"attachments\"; filename=\"plan.txt\"");
+  assert(attachment_disposition("a\"b\\c\r\nd") == "form-data; name=\"attachments\"; filename=\"abcd\"");
+  assert(store_copy_fits(0) && store_copy_fits(max_store_copy_bytes) && !store_copy_fits(max_store_copy_bytes + 1));
+  assert(std::string_view(store_copy_mime) != "application/vnd.3gpp.mcdata-info+xml");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.1.1: the re-INVITE to the other participants passes the emergency alert of a group upgrade on
+// (3) c): <alert-ind> "true" when authorised, else "false"), marks the upgrade from imminent peril (3) d)), and on an
+// authorised cancellation of the alert copies <alert-ind> "false" and <originated-by> (4) b) ii)).
+static void Clause_6_3_7_1_1_GroupUpgradeRelaysTheAlert() {
+  auto relay = group_emergency_relay(true, false, true, true, true, true);
+  assert(relay.emergency == true && relay.alert == true && relay.alert_details && !relay.imminent_peril);
+  relay = group_emergency_relay(true, false, true, false, true, true);
+  assert(relay.emergency == true && relay.alert == false && !relay.alert_details);
+  relay = group_emergency_relay(true, true, std::nullopt, true, true, true);
+  assert(relay.alert == false && relay.imminent_peril == false);
+  relay = group_emergency_relay(false, false, false, true, true, true);
+  assert(relay.emergency == false && relay.alert == false && relay.originated_by);
+  relay = group_emergency_relay(false, false, false, true, true, false);
+  assert(relay.emergency == false && !relay.alert && !relay.originated_by);
+  relay = group_emergency_relay(false, false, std::nullopt, true, true, true);
+  assert(relay.emergency == false && !relay.alert && !relay.originated_by);
+  relay = group_emergency_relay(false, false, false, true, false, true);
+  assert(!relay.emergency && !relay.alert);
+}
+
+//------------------------------------------------------------------------------
+// RFC 4028 sections 9 and 10: the refresher's re-INVITE without an MCData-Info body refreshes the session (it was
+// answered 403 "199 expected MIME bodies", and the session expired: suite D.13.1 step 5 on the real lab).
+static void Rfc_4028_RefreshReinviteIsNotAPriorityChange() {
+  assert(reinvite_kind(false) == ReinviteKind::refresh);
+  assert(reinvite_kind(true) == ReinviteKind::priority);
+}
+
+//------------------------------------------------------------------------------
+// RFC 4145 section 4.1 with TS 24.582 clauses 6.1.1.2.1 2)b) and 12: this function connects (the lab hooks msrp-active,
+// msrp-active-pre) only to an offer that listens; over TLS exactly when the offer is msrps, which needs a certificate.
+static void Rfc_4145_AnswerSetupAndTransport() {
+  auto plan = msrp_answer_plan("actpass", 40000, false, false, false);
+  assert(!plan.refused && plan.setup == "passive" && !plan.tls);
+  plan = msrp_answer_plan("actpass", 40000, false, false, true);
+  assert(!plan.refused && plan.setup == "active" && !plan.tls);
+  plan = msrp_answer_plan("actpass", 40000, true, true, true);
+  assert(!plan.refused && plan.setup == "active" && plan.tls);
+  plan = msrp_answer_plan("actpass", 40000, true, true, false);
+  assert(!plan.refused && plan.setup == "passive" && plan.tls);
+  // an offerer that only connects is listened for, the hook notwithstanding
+  plan = msrp_answer_plan("active", 9, false, false, true);
+  assert(!plan.refused && plan.setup == "passive");
+  plan = msrp_answer_plan("actpass", 9, false, false, true); // RFC 6544 section 4.5: port 9, nothing listening
+  assert(!plan.refused && plan.setup == "passive");
+  plan = msrp_answer_plan("passive", 40000, false, true, false);
+  assert(plan.refused);
+  plan = msrp_answer_plan("actpass", 40000, true, false, false); // msrps without a certificate
+  assert(plan.refused && plan.reason.find("TLS") != std::string::npos);
+}
+
 int main() {
+  Rfc_4145_AnswerSetupAndTransport();
+  Clause_21_3_1_MediaPlaneFileCopy();
+  Rfc_4028_RefreshReinviteIsNotAPriorityChange();
+  Clause_6_3_7_1_1_GroupUpgradeRelaysTheAlert();
   Clause_9_2_3_4_4_CalledAliasReachesTheSelectedUser();
   Clause_7_3_3_CskUploadOpenedWithItsOwnCsk();
   Clause_6_3_1_3_GroupLimitsBoth();

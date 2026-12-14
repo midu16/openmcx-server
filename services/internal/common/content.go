@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // The media storage function of the MCData content server: file upload and download over HTTP, transmission
@@ -10,6 +10,7 @@
 package common
 
 import (
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -469,20 +471,27 @@ func partType(part *multipart.Part) string {
 // ------------------------------------------------------------------------------
 // Helper: currentGroup is a group this system owns as its GMS holds it now, with the
 // changes written through XCAP (TS 24.481 clauses 6.3.2 to 6.3.12), rather than as
-// configured; the configuration answers only when the GMS cannot be reached.
+// configured; the configuration answers only when the GMS cannot be reached. The content server reads the document as
+// the MCData server it belongs to (TS 24.481 clauses 5.2A and 6.3.3.2.3).
 func (svc *service) currentGroup(id string) (Group, bool) {
 	if svc.serviceClient != nil && svc.cfg.Endpoints.GMS != "" {
-		request, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(svc.cfg.Endpoints.GMS, "/")+"/internal/group?id="+url.QueryEscape(id), nil)
+		request, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(svc.cfg.Endpoints.GMS, "/")+groupsAUID+"/global/byGroupID/"+url.PathEscape(id), nil)
 		if err == nil {
 			request.SetBasicAuth(svc.cfg.ServerClientID, svc.cfg.ServerSecret)
+			request.Header.Set(assertedIdentityHeader, strconv.Quote(cmp.Or(svc.cfg.MCDataService.ServiceURI, svc.cfg.ServiceURI)))
 			if response, err := svc.serviceClient.Do(request); err == nil {
 				defer closeQuietly(response.Body)
-				var group Group
-				switch {
-				case response.StatusCode == http.StatusNotFound:
+				switch response.StatusCode {
+				case http.StatusNotFound:
 					return Group{}, false
-				case response.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&group) == nil:
-					return group, true
+				case http.StatusOK:
+					raw, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+					if err != nil {
+						break
+					}
+					if group, err := parseGroupDocument(raw); err == nil {
+						return group, true
+					}
 				}
 			}
 		}

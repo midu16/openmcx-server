@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """MCX Admin manages the accounts of a lab.
@@ -148,14 +148,15 @@ def main():
 
     # ------------------------------------------------------------------------------
     def gms_group(group_id):
-        """The GMS's internal record of the group, or {}."""
+        """The members of the group document at the GMS, read as an MCS server, or {}."""
         out = helper(
-            'internal',
+            'group',
             site['server_client_id'],
             site['server_secret'],
-            f'https://gms:8443/internal/group?id={quote(group_id)}',
+            site['service_uri'],
+            f'https://gms:8443/xcap-root/org.openmobilealliance.groups/global/byGroupID/{quote(group_id)}',
         )
-        return out['body'] if out['status'] == 200 and isinstance(out['body'], dict) else {}
+        return dict(members=out['members']) if out['status'] == 200 else {}
 
     # ------------------------------------------------------------------------------
     def client_command(role, text, config):
@@ -475,7 +476,7 @@ def main():
         oauth = clients['client-a']['oauth']
         ui = helper('console', oauth['username'], oauth['password'])
         check(
-            'ADM-08 the console page is served with the openMCX logo and a strict CSP',
+            'ADM-08 the console page is served with the openMCS logo and a strict CSP',
             ui['page'] == 200 and ui['page_logo'] and ui['page_csp'],
             ui,
         )

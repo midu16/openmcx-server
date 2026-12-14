@@ -1,6 +1,6 @@
 # Unit Test Tutorial 19: MCVideo emergency, ad hoc and regrouped video calls
 
-One computer runs the OpenMCX system from the published images, with four headless clients in place of phones. Each
+One computer runs the OpenMCS system from the published images, with four headless clients in place of phones. Each
 client sends a synthetic H.264 picture sequence as its camera. A script takes them through the MCVideo services that
 change who is called, or how urgently:
 
@@ -16,7 +16,7 @@ A capture of the lab network records every SIP message, every video packet and e
 so you can follow each call in Wireshark.
 
 The tutorial is built on the scenarios `tests/integration/mcvideo_emergency_scenario.py`,
-`tests/integration/mcvideo_adhoc_scenario.py` and `tests/integration/mcvideo_regroup_scenario.py` of the OpenMCX
+`tests/integration/mcvideo_adhoc_scenario.py` and `tests/integration/mcvideo_regroup_scenario.py` of the OpenMCS
 regression tests and uses the same images. The MCPTT counterparts are Unit Test Tutorials
 [5](../05-emergency-imminent-peril/README.md) (emergency and imminent peril), [8](../08-adhoc-group-calls/README.md)
 (ad hoc group calls) and [10](../10-dynamic-groups/README.md) (regroups): MCVideo follows the same procedures, with its
@@ -27,7 +27,7 @@ own MIME bodies and transmission control in place of floor control.
 > Video and transmission control are not encrypted in this tutorial in either mode. The HTTPS traffic to the common
 > services (sign-in, configuration, keys) stays encrypted and is not captured.
 
-<p align="center"><img src="images/architecture.svg" width="900" alt="Unit Test Tutorial 19: client-a makes emergency, ad hoc and regrouped MCVideo calls and raises emergency alerts; client-b raises imminent peril and calls a user regroup; client-c is pre-empted and refused; client-d is refused; the OpenMCX system (SIP core, MCVideo server, MCPTT and MCData servers, common services) on one computer, on the lab network 172.31.19.0/24"></p>
+<p align="center"><img src="images/architecture.svg" width="900" alt="Unit Test Tutorial 19: client-a makes emergency, ad hoc and regrouped MCVideo calls and raises emergency alerts; client-b raises imminent peril and calls a user regroup; client-c is pre-empted and refused; client-d is refused; the OpenMCS system (SIP core, MCVideo server, MCPTT and MCData servers, common services) on one computer, on the lab network 172.31.19.0/24"></p>
 
 ## The services
 
@@ -49,7 +49,7 @@ as well.
 
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
-- No phones, no camera, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCX images from
+- No phones, no camera, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from
   Docker Hub** (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
@@ -135,7 +135,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 | 7 | `client-a: mcvideo-alert on`, `off` | The emergency alert (clause 11.2.1.1): a SIP MESSAGE with `<alert-ind>` true and alice's location in `application/vnd.3gpp.mcvideo-location-info+xml`. The server answers 200, tells bob, client-c and client-d with the location (clause 11.2.3.1), and then sends alice a receipt with `<alert-ind-rcvd>` true (clause 6.3.3.1.19). The cancellation goes the same way with `<alert-ind>` false (clause 11.2.3.2). |
 | 8 | `client-a: mcvideo-adhoc <bob> <client-c>`, `mcvideo-transmit`, `mcvideo-end`, `client-b: mcvideo-transmit`, `client-a: mcvideo-hangup` | An ad hoc group call with a list (clause 22.2.2.1.1): `<session-type>adhoc` and the two MCVideo IDs in a `resource-lists` body. The server assigns the ad hoc group identity (clause 22.4.2) and names it in `<mcvideo-calling-group-id>` of its INVITEs and of alice's 200 OK; client-d is not invited. The transmission goes round as in a group call. alice, the originator, leaves and the call ends (`end_when_initiator_leaves`). |
 | 9 | `client-a: mcvideo-adhoc criteria affiliated:operations`, `client-d: mcvideo-adhoc <alice>` | The participants by criteria, in `<anyExt><call-participants-criteria>` (clause 22.2.2.1.1 step 12): every user affiliated to `operations` is invited. client-d may not make ad hoc group calls: 403 with warning `185` (clause 22.3.2.1.1); nobody is invited. |
-| 10 | `client-a: mcvideo-adhoc-alert affiliated:operations`, `cancel`; `client-b: mcvideo-adhoc-alert …` | The ad hoc group emergency alert (clause 12.1A.1.1): a SIP MESSAGE with `<adhoc-alert-ind>` true, the criteria and alice's location. The server creates an ad hoc group for it, tells the users meeting the criteria, and sends alice a receipt with `<adhoc-alert-ind-rcvd>` true (clause 12.1A.3.1). alice cancels it (clause 12.1A.3.2): the users are told, and after the 200 OK the server sends alice a receipt with `<adhoc-alert-ind>` false, `<adhoc-alert-ind-rcvd>` true and her `<mcvideo-client-id>` (clause 12.1A.3.2 step 4 g)); her client stays cancel pending (AH-MEA 4) until it arrives. bob may not raise one: 403 with `<adhoc-alert-ind>` false. |
+| 10 | `client-a: mcvideo-adhoc-alert affiliated:operations`, `cancel`; `client-b: mcvideo-adhoc-alert …` | The ad hoc group emergency alert (clause 12.1A.1.1): a SIP MESSAGE with `<adhoc-alert-ind>` true, the criteria and alice's location. The server creates an ad hoc group for it, tells the users meeting the criteria, and sends alice a receipt with `<adhoc-alert-ind-rcvd>` true (clause 12.1A.3.1). alice cancels it (clause 12.1A.3.2): the users are told, and after the 200 OK the server sends alice a receipt with `<adhoc-alert-ind>` false, `<adhoc-alert-ind-rcvd>` true and her `<mcvideo-client-id>` (clause 12.1A.3.2 step 4 g)); her client stays cancel pending (AH-MEA 4) until it arrives. bob may not raise one: his MCVideo user profile has no `<allow-activate-adhoc-group-emergency-alert>`, so his client refuses it and sends nothing (clause 6.2.8.1.27); the server would answer 403 with `<adhoc-alert-ind>` false. |
 | 11 | `client-b: mcvideo-regroup create …`, `client-a: mcvideo-regroup create <video-rg1> <video-regroup> groups operations,video-closed` | bob has no `<allow-regroup>`: 403 with warning `160` (clause 21.2.2.2). alice's request is accepted (clause 21.2.3.1): 200, and every affiliated member of both groups is told with a SIP MESSAGE (clause 21.2.2.4): a multipart body with a copy of alice's `application/vnd.3gpp.mcvideo-info+xml` body first, then the regroup body, and both Accept-Contact header fields of her request (step 3 b) and d)). Each member told is affiliated with the regroup (step 3 h)). |
 | 12 | `client-a: mcvideo-call group=<video-rg1>`, `mcvideo-transmit`, `mcvideo-hangup` | The notice made every member affiliated with the regroup (clause 21.2.1.3 step 4), so nobody sends an affiliation request for it. alice's call names the group she calls from, `operations`, in `<associated-group-id>` (clause 9.2.1.2.1.1 step 14 d) i)). The server invites the members of both groups; each INVITE names the regroup in `<mcvideo-calling-group-id>` and the member's constituent group in `<associated-group-id>` (clause 6.3.4.1.2 steps 6a and 6b). Her video reaches client-c. |
 | 13 | `client-b: mcvideo-call`, `client-b: mcvideo-regroup remove …`, `client-a: mcvideo-regroup remove <video-rg1>` | A call on `operations` while it is regrouped: 403 with warning `148`, then the server sends bob a copy of the regroup notice (clause 9.2.1.4.2 step 5 c)). bob may not remove the regroup: 403 with warning `161`. alice removes it: 200, and every member is told, without the list of groups (clause 21.2.2.5). |
@@ -220,7 +220,8 @@ What to look for, in the reference run:
   alice (1975) with `<adhoc-alert-ind-rcvd>` true. The cancellation (2004) and its MESSAGEs (2008 to
   2011), then, after its 200 OK (2012), the receipt to alice (2022) with `<adhoc-alert-ind>` false,
   `<adhoc-alert-ind-rcvd>` true, the alert's ad hoc group and her `<mcvideo-client-id>`.
-  bob's alert (2042) is refused with 403 and `<adhoc-alert-ind>` false (2046).
+  bob's alert (2042) is refused with 403 and `<adhoc-alert-ind>` false (2046). The reference run predates the
+  client's own check of step 10: in your run bob's client sends no MESSAGE, so these two frames are not there.
 - **Group regroup** (frames 2054 to 2098): bob's request (2054) refused with warning `160` (2058). alice's
   MESSAGE (2066) with `application/vnd.3gpp.mcvideo-regroup+xml`: `<mcvideo-regroup-uri>` `video-rg1`,
   `<preconfigured-group>` `video-regroup`, `<groups-for-regroup>` and `<regroup-action>create`; the 200 OK (2070);
@@ -261,7 +262,7 @@ The compose file names every image in full, all from Docker Hub:
 | `docker.io/openmcx/openmcx-mcvideo-server:1.0.0` | The MCVideo server |
 | `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
 | `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`OpenMCX/openmcx-client` repository) |
+| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
 | `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |

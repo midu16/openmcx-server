@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 package common
@@ -33,7 +33,7 @@ func mcvideoConfig(cfg Config) Config {
 			"incoming_from": []any{"sip:bob.mcvideo@mcx.test"}, "emergency": true, "emergency_any": true, "ambient_remote": true},
 		"adhoc_call": map[string]any{"allow": true, "modify": true}, "regroup": true, "allow_revoke_transmit": true,
 		"allow_video_push_to_server": true, "remote_group_selection": []any{"sip:bob.mcvideo@mcx.test"}, "max_affiliations": 2,
-		"location": map[string]any{"request": true}}
+		"location": map[string]any{"request": true}, "functional_alias_query": true}
 	cfg.Users[1].MCVideo = map[string]any{"private_call": PrivateCallPolicy{Allow: true, Callable: &no}}
 	cfg.Groups[0].MCVideo = &GroupMCVideo{Members: []string{"sip:alice.mcvideo@mcx.test", "sip:bob.mcvideo@mcx.test"}}
 	return cfg
@@ -69,7 +69,9 @@ func TestMCVideoProfileDocument(test *testing.T) {
 		"<MaxAffiliationsN2>2</MaxAffiliationsN2>",
 		`<allow-private-call xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0">true</allow-private-call>`,
 		`<allow-request-remote-initiated-ambient-viewing xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0">true</allow-request-remote-initiated-ambient-viewing>`,
-		`<allow-video-push-to-server xmlns="urn:openmcx:ns:userProfile:1.0">true</allow-video-push-to-server>`} {
+		`<allow-video-push-to-server xmlns="urn:openmcx:ns:userProfile:1.0">true</allow-video-push-to-server>`,
+		// TS 24.281 clause 20.2.2.2.10 step 1.
+		`<allow-query-functional-alias-other-user xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0">true</allow-query-functional-alias-other-user>`} {
 		if !strings.Contains(string(body), want) {
 			test.Fatalf("profile lacks %s:\n%s", want, body)
 		}
@@ -172,9 +174,9 @@ func TestMCVideoPrivateEmergencyAlert(test *testing.T) {
 		want   string
 	}{
 		{map[string]any{"allow": true, "alert": true, "alert_any": true},
-			`<PrivateEmergencyAlert><entry entry-info="LocallyDetermined"><uri-entry></uri-entry></entry></PrivateEmergencyAlert>`},
+			`<PrivateEmergencyAlert><entry entry-info="LocallyDetermined" index="0"><uri-entry></uri-entry></entry></PrivateEmergencyAlert>`},
 		{map[string]any{"allow": true, "alert": true, "alert_recipients": []any{"sip:bob.mcvideo@mcx.test"}},
-			`<PrivateEmergencyAlert><entry entry-info="UsePreConfigured"><uri-entry>sip:bob.mcvideo@mcx.test</uri-entry></entry></PrivateEmergencyAlert>`},
+			`<PrivateEmergencyAlert><entry entry-info="UsePreConfigured" index="0"><uri-entry>sip:bob.mcvideo@mcx.test</uri-entry></entry></PrivateEmergencyAlert>`},
 	} {
 		cfg := mcvideoConfig(testConfig())
 		cfg.Users[0].MCVideo["private_call"] = testCase.policy

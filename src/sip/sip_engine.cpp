@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // mcx::SipEngine (include/mcx/sip.hpp) on reSIProcate: the public operations over SipEngine::Impl (resip_impl.hpp).
@@ -14,6 +14,18 @@
 #include <stdexcept>
 
 namespace mcx {
+//------------------------------------------------------------------------------
+// RFC 6665 section 4.2.2 (include/mcx/sip.hpp).
+bool notify_failure_ends_subscription(int status) noexcept {
+  switch (status) {
+  case 404: case 405: case 408: case 410: case 416: case 480: case 481: case 482: case 483: case 484: case 485:
+  case 489: case 501: case 604:
+    return true;
+  default:
+    return false;
+  }
+}
+
 SipEngine::SipEngine(SipConfig config, SipCallbacks callbacks)
     : impl_(std::make_unique<Impl>(std::move(config), std::move(callbacks))) {}
 
@@ -241,6 +253,16 @@ void SipEngine::reinvite_sdp(std::string_view dialog_id, std::string_view sdp, c
   sip_detail::record_sdp_text(origin, text);
   impl_->send_offer(dialog_id, "INVITE", text, parts, std::move(handler), headers);
   found->second->sdp_origin = origin;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3261 sections 14.1 and 13.2.1: a re-INVITE without an offer in a confirmed dialog; the ACK answers the 2xx's.
+void SipEngine::reinvite_without_offer(std::string_view dialog_id, std::string_view answer_sdp,
+                                       const std::vector<BodyPart> &parts, SipResponseHandler handler,
+                                       const std::vector<SipHeader> &headers) {
+  impl_->ensure_started();
+  if (answer_sdp.empty()) throw std::invalid_argument("a re-INVITE without an offer needs the ACK's answer");
+  impl_->send_offer(dialog_id, "INVITE", {}, parts, std::move(handler), headers, std::string(answer_sdp));
 }
 
 //------------------------------------------------------------------------------

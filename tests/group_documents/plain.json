@@ -1,0 +1,8 @@
+{
+  "id": "sip:team@mcx.test",
+  "members": [
+    "sip:alice@mcx.test"
+  ],
+  "protect_media": false,
+  "protect_floor": false
+}

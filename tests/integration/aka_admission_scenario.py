@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """IMS AKA admission and temporary sets at the P-CSCF (aka_admission.py) in a running aka lab, from client-c's
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
-TOOLS = 'openmcx-dev:0.5'
+TOOLS = 'openmcx-dev:0.6'
 LIFETIME = 240  # docker/pcscf.cfg ipsec_temp_set_lifetime (reg-await-auth)
 
 

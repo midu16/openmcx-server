@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // SipEngine::Impl on reSIProcate: requests outside dialogs, their final
@@ -218,7 +218,7 @@ std::string SipEngine::Impl::dispatch(std::string text, Hop hop, Pending entry) 
   std::unique_ptr<resip::SipMessage> request(resip::SipMessage::make(wire, false));
   if (request == nullptr) throw std::invalid_argument("invalid SIP request");
   if (aka) aka_size_hop(*request, hop);
-  // One address lookup of the next hop's host (no NAPTR or SRV, as OpenMCX's SIP cores need), and so that the
+  // One address lookup of the next hop's host (no NAPTR or SRV, as OpenMCS's SIP cores need), and so that the
   // requests to one next hop leave in the order sent: a reSIProcate SRV lookup for a Route without port (a proxy's
   // Record-Route) would let a later request with a port overtake it. The host stays a name, which TLS verifies.
   if (hop.force_target.empty()) {
@@ -271,8 +271,24 @@ bool SipEngine::Impl::retry_with_credentials(const resip::SipMessage &challenge,
   cseq.sequence() = cseq.sequence() + 1;
   request->header(resip::h_Vias).front().param(resip::p_branch).reset(resip::Data(random_hex(12)));
   try {
+    // RFC 7616 section 3.4: the nonce count is "the count of the number of requests (including the current request)
+    // that the client has sent with the nonce value in this request", so each nonce has its own, from 00000001. One
+    // count for every nonce grew with each challenged request; a proxy checking it (Kamailio's nonce_count, whose
+    // counts stop at 255) then challenged every request again and the retry failed with 407. The nonce the stack
+    // answers is learnt on a copy first.
+    resip::SipMessage probe(*request);
+    unsigned zero = 0;
+    resip::Helper::addAuthorization(probe, challenge, resip::Data(config.username), resip::Data(config.password),
+                                    resip::Data(random_hex(8)), zero);
+    std::string nonce;
+    for (const auto *headers : {probe.exists(resip::h_Authorizations) ? &probe.header(resip::h_Authorizations) : nullptr,
+                                probe.exists(resip::h_ProxyAuthorizations) ? &probe.header(resip::h_ProxyAuthorizations)
+                                                                           : nullptr})
+      if (headers && !headers->empty() && headers->back().exists(resip::p_nonce))
+        nonce = headers->back().param(resip::p_nonce).c_str();
+    if (nonce_counts.size() >= max_nonce_counts && !nonce_counts.contains(nonce)) nonce_counts.clear();
     resip::Helper::addAuthorization(*request, challenge, resip::Data(config.username), resip::Data(config.password),
-                                    resip::Data(random_hex(8)), nonce_count);
+                                    resip::Data(random_hex(8)), nonce_counts[nonce]);
   } catch (const std::exception &error) {
     report_error(std::string("SIP digest authentication: ") + error.what());
     return false;
@@ -281,7 +297,25 @@ bool SipEngine::Impl::retry_with_credentials(const resip::SipMessage &challenge,
     report_error("SIP digest authentication: no challenge this endpoint can answer");
     return false;
   }
-  if (entry.purpose == Purpose::registration && registration) registration->cseq = cseq.sequence();
+  if (entry.purpose == Purpose::registration && registration) {
+    registration->cseq = cseq.sequence();
+    // TS 33.203 clause N.2.1.1 (SM12): what the home network's response digest in the 2xx has to be (RFC 7616
+    // section 3.5: the response with A2 = ":" request-uri), for a response made with qop "auth".
+    registration->network_digest.reset();
+    if (request->exists(resip::h_Authorizations) && !request->header(resip::h_Authorizations).empty()) {
+      const auto &sent = request->header(resip::h_Authorizations).back();
+      resip::DigestType type = resip::MD5;
+      if (sent.exists(resip::p_qop) && resip::isEqualNoCase(sent.param(resip::p_qop), resip::Symbols::auth) &&
+          resip::Helper::isDigestAlgorithmSupported(sent, type)) {
+        const auto rspauth = resip::Helper::makeResponseDigest(
+            resip::Data(config.username), resip::Data(config.password), sent.param(resip::p_realm), resip::Data::Empty,
+            sent.param(resip::p_uri), sent.param(resip::p_nonce), sent.param(resip::p_qop), sent.param(resip::p_cnonce),
+            sent.param(resip::p_nc), nullptr, type);
+        registration->network_digest = Registration::NetworkDigest{rspauth.c_str(), sent.param(resip::p_cnonce).c_str(),
+                                                                   sent.param(resip::p_nc).c_str()};
+      }
+    }
+  }
   // A request of a dialog: its CSeq is the dialog's next one; a retried INVITE or offer keeps the dialog's view.
   const auto purpose = entry.purpose;
   const auto dialog_id = entry.dialog_id;
@@ -344,10 +378,23 @@ void SipEngine::Impl::receive_response(const resip::SipMessage &message) {
     response.reason = "Invalid SIP response";
   }
   dispatch_response(response, entry.handler);
-  // RFC 6665 section 4.2.2: this side's terminating NOTIFY, answered: the subscription dialog goes.
-  if (entry.ends_subscription)
-    if (const auto dialog = dialogs.find(entry.dialog_id); dialog != dialogs.end() && !dialog->second->invite)
-      dialogs.erase(dialog);
+  // RFC 6665 section 4.2.2: this side's terminating NOTIFY, answered: the subscription dialog goes. So does the
+  // subscription of a NOTIFY that failed with a timeout or a response that removes it (481 from a subscriber that no
+  // longer knows it, ...): no further NOTIFY is sent on it, and the application is told.
+  if (!entry.notify) return;
+  const bool failed = notify_failure_ends_subscription(status);
+  if (!entry.ends_subscription && !failed) return;
+  const auto dialog = dialogs.find(entry.dialog_id);
+  if (dialog == dialogs.end() || dialog->second->invite) return;
+  dialogs.erase(dialog);
+  if (!failed || entry.ends_subscription || !callbacks.on_subscription_ended) return;
+  try {
+    callbacks.on_subscription_ended(entry.dialog_id, status);
+  } catch (const std::exception &error) {
+    report_error(std::string("subscription end handler: ") + error.what());
+  } catch (...) {
+    report_error("unknown subscription end handler error");
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -427,6 +474,20 @@ void SipEngine::Impl::register_digest(unsigned expires, std::string_view content
 void SipEngine::Impl::registration_result(const resip::SipMessage &message) {
   if (!registration) return;
   const int status = status_of(message);
+  // TS 33.203 clauses N.2.1.1 (SM12) and N.2.2.2: "If the comparison fails the UE shall abort the communication";
+  // "the UE shall consider registration as failed". The registration is not refreshed, and the application gets a
+  // failure in place of the 2xx.
+  if (status / 100 == 2 && message.isFromWire() && !network_authenticated(message)) {
+    report_error("SIP digest: the registrar's 2xx does not authenticate the network (Authentication-Info, "
+                 "TS 33.203 clause N.2.1.1)");
+    const auto handler = std::move(registration->handler);
+    registration.reset();
+    SipResponse failure;
+    failure.status_code = 403;
+    failure.reason = "Network authentication failed";
+    dispatch_response(failure, handler);
+    return;
+  }
   if (status / 100 == 2 && registration->expires > 0) {
     unsigned granted = registration->expires;
     bool contact_found = false;
@@ -458,6 +519,49 @@ void SipEngine::Impl::registration_result(const resip::SipMessage &message) {
     response.reason = "Invalid SIP response";
   }
   dispatch_response(response, registration->handler);
+}
+
+//------------------------------------------------------------------------------
+// TS 33.203 clause N.2.1.1 (SM12), RFC 7616 section 3.5: whether the 2xx to a REGISTER authenticates the home network:
+// its Authentication-Info carries the response digest (rspauth) expected for the digest response the REGISTER was sent
+// with, and repeats its cnonce and nonce count. True as well when the REGISTER carried no response with qop "auth"
+// (a registrar that offers no qop, as OpenMCS 1.0.0 did, gives nothing to compare).
+bool SipEngine::Impl::network_authenticated(const resip::SipMessage &message) const {
+  if (!registration || !registration->network_digest) return true;
+  const auto &expected = *registration->network_digest;
+  std::string text;
+  try {
+    text = std::string(get_header(response_from(message).headers, "Authentication-Info"));
+  } catch (const std::exception &) {
+    return false;
+  }
+  // auth-param = name "=" ( token / quoted-string ), separated by commas (RFC 7616 section 3.5).
+  std::map<std::string, std::string> values;
+  for (std::size_t at = 0; at < text.size();) {
+    const auto equals = text.find('=', at);
+    if (equals == std::string::npos) break;
+    auto key = sip_detail::ascii_lower(text.substr(at, equals - at));
+    key.erase(0, key.find_first_not_of(" \t,"));
+    key.erase(key.find_last_not_of(" \t") + 1);
+    std::size_t end = 0;
+    std::string value;
+    if (equals + 1 < text.size() && text[equals + 1] == '"') {
+      end = text.find('"', equals + 2);
+      if (end == std::string::npos) break;
+      value = text.substr(equals + 2, end - equals - 2);
+      end = text.find(',', end);
+    } else {
+      end = text.find(',', equals);
+      value = text.substr(equals + 1, (end == std::string::npos ? text.size() : end) - equals - 1);
+      value.erase(0, value.find_first_not_of(" \t"));
+      value.erase(value.find_last_not_of(" \t") + 1);
+    }
+    values[key] = value;
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
+  return sip_detail::ascii_lower(values["rspauth"]) == sip_detail::ascii_lower(expected.rspauth) &&
+         values["cnonce"] == expected.cnonce && values["nc"] == expected.nc;
 }
 
 //------------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Subscription to and notification of the MCData service settings (members of DataServer): the participating MCData
@@ -133,6 +133,33 @@ void DataServer::settings_subscription_tick(std::uint64_t now) {
     if (user.expires <= std::time(nullptr)) gone.insert(user.id);
   for (const auto &id : gone) end_settings_subscriptions(id, "service authorisation expired");
   settings_changed();
+}
+
+//------------------------------------------------------------------------------
+// RFC 6665 section 4.2.2: "If the NOTIFY transaction fails due to the receipt of a 404, 405, 410, 416, 480-485, 489,
+// 501, or 604 response to the NOTIFY request, the notifier MUST remove the corresponding subscription", and SHOULD on a
+// transaction timeout. The SIP engine has ended the dialog; whichever subscription this server held under it goes:
+// the affiliation status (TS 24.282 clause 8.3.2.5, the user's own or another user's), the service settings (clause
+// 7.3.6.2) or the functional alias status (clause 22.2.2.2.4, or a serving server's of clause 22.2.2.3.4).
+void DataServer::subscription_ended(const std::string &dialog, int status) {
+  Json ended = Json::array();
+  for (auto &[sip, user] : users_)
+    if (user.subscription == dialog) {
+      user.subscription.clear();
+      ended.push_back("affiliation");
+    }
+  if (other_affiliation_subscriptions_.erase(dialog)) ended.push_back("affiliation_of_another_user");
+  peer_affiliation_dialogs_.erase(dialog);
+  // TS 24.282 clause 8.3.2.10: the subscriber of a forwarded subscription is gone: it ends where it was forwarded to.
+  if (const auto relay = subscription_relays_.find(dialog);
+      relay != subscription_relays_.end() && relay->second->downstream_dialog == dialog) {
+    end_subscription_relay(relay->second, true);
+    ended.push_back("affiliation_of_another_user_forwarded");
+  }
+  if (settings_subscriptions_.erase(dialog)) ended.push_back("service_settings");
+  if (alias_subscriptions_.erase(dialog)) ended.push_back("functional_alias");
+  if (peer_alias_subscriptions_.erase(dialog)) ended.push_back("functional_alias_of_a_served_user");
+  event("subscription_ended_by_notify_failure", {{"dialog", dialog}, {"status", status}, {"subscriptions", ended}});
 }
 
 } // namespace mcx

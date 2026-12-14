@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // MSRP endpoint for the MCData media plane: message framing and chunking, MSRP URIs, multipart bodies, and
@@ -14,15 +14,20 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <pthread.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <csignal>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -334,6 +339,71 @@ std::string random_ident() {
 
 namespace {
 //------------------------------------------------------------------------------
+// Helper: whether a URI host is an IPv4 or IPv6 literal (RFC 4975 section 9 "host", RFC 3986 section 3.2.2).
+bool ip_literal(const std::string &host) {
+  unsigned char address[16];
+  return inet_pton(AF_INET, host.c_str(), address) == 1 || inet_pton(AF_INET6, host.c_str(), address) == 1;
+}
+
+//------------------------------------------------------------------------------
+// Helper: RFC 8122 section 5: the fingerprint of a certificate with the named hash function ("sha-256"), upper-case
+// hex octets separated by colons, after the function's name; empty for an unknown function.
+std::string fingerprint_of(X509 *cert, const std::string &function) {
+  std::string name;
+  for (const auto c : function)
+    if (c != '-') name += static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+  const EVP_MD *digest = EVP_get_digestbyname(name.c_str());
+  unsigned char bytes[EVP_MAX_MD_SIZE];
+  unsigned int length = 0;
+  if (!digest || X509_digest(cert, digest, bytes, &length) != 1) return {};
+  static constexpr char hex[] = "0123456789ABCDEF";
+  std::string out;
+  for (std::string::size_type c = 0; c < function.size(); ++c)
+    out += static_cast<char>(std::tolower(static_cast<unsigned char>(function[c])));
+  out += ' ';
+  for (unsigned int at = 0; at < length; ++at) {
+    if (at) out += ':';
+    out += hex[bytes[at] >> 4];
+    out += hex[bytes[at] & 0x0f];
+  }
+  return out;
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: the SHA-256 fingerprint of this endpoint's own certificate, for its SDP.
+std::string certificate_fingerprint(const std::string &cert_file) {
+  FILE *file = std::fopen(cert_file.c_str(), "r");
+  if (!file) throw std::runtime_error("cannot read the certificate " + cert_file);
+  X509 *cert = PEM_read_X509(file, nullptr, nullptr, nullptr);
+  std::fclose(file);
+  if (!cert) throw std::runtime_error("no certificate in " + cert_file);
+  auto out = fingerprint_of(cert, "sha-256");
+  X509_free(cert);
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// RFC 8122 section 5: hash function names and hex octets compare case-insensitively.
+bool same_fingerprint(std::string_view first, std::string_view second) {
+  const auto split = [](std::string_view value) {
+    while (!value.empty() && value.front() == ' ') value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) value.remove_suffix(1);
+    return value;
+  };
+  first = split(first);
+  second = split(second);
+  const auto space = first.find(' ');
+  if (space == std::string_view::npos || first.size() != second.size() || second.find(' ') != space) return false;
+  if (first.size() <= space + 1) return false;
+  for (std::size_t at = 0; at < first.size(); ++at)
+    if (std::tolower(static_cast<unsigned char>(first[at])) != std::tolower(static_cast<unsigned char>(second[at])))
+      return false;
+  return true;
+}
+
+namespace {
+//------------------------------------------------------------------------------
 // Helper: runs an OpenSSL call that may write on the socket with SIGPIPE blocked in this thread, and discards the
 // SIGPIPE it raised. OpenSSL writes with write(), not send(MSG_NOSIGNAL): a peer that has closed its end would
 // otherwise stop the process instead of failing the call with EPIPE. The signal disposition of the process is left
@@ -372,7 +442,7 @@ struct Endpoint::State {
   SSL_CTX *tls = nullptr;
   SSL *session = nullptr;
   bool handshaken = false;
-  std::string expected_name;
+  std::string expected_name, expected_fingerprint;
 
   void configure(const TlsConfig &config) {
     tls = SSL_CTX_new(TLS_method());
@@ -386,6 +456,7 @@ struct Endpoint::State {
       throw std::runtime_error("MSRP TLS configuration failed");
     SSL_CTX_set_verify(tls, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
     expected_name = config.expected_name;
+    expected_fingerprint = config.expected_fingerprint;
   }
 
   void start_tls(bool server) {
@@ -394,11 +465,35 @@ struct Endpoint::State {
     if (server)
       SSL_set_accept_state(session);
     else {
-      if (expected_name.empty()) throw std::runtime_error("MSRP TLS needs the peer's expected name");
-      SSL_set_tlsext_host_name(session, expected_name.c_str());
-      if (SSL_set1_host(session, expected_name.c_str()) != 1) throw std::runtime_error("MSRP TLS host check failed");
+      // RFC 4975 section 14.4: a peer named by the fingerprint of its SDP is checked by that fingerprint (handshake),
+      // the chain still against the trusted CA; otherwise by the host of its MSRP URI (section 5.4).
+      if (expected_fingerprint.empty()) {
+        if (expected_name.empty()) throw std::runtime_error("MSRP TLS needs the peer's expected name");
+        auto *param = SSL_get0_param(session);
+        if (ip_literal(expected_name)) {
+          // RFC 6066 section 3: no literal IP address in the server name indication; the iPAddress subjectAltName.
+          if (X509_VERIFY_PARAM_set1_ip_asc(param, expected_name.c_str()) != 1)
+            throw std::runtime_error("MSRP TLS address check failed");
+        } else {
+          SSL_set_tlsext_host_name(session, expected_name.c_str());
+          if (SSL_set1_host(session, expected_name.c_str()) != 1)
+            throw std::runtime_error("MSRP TLS host check failed");
+        }
+      } else if (!expected_name.empty() && !ip_literal(expected_name)) {
+        SSL_set_tlsext_host_name(session, expected_name.c_str());
+      }
       SSL_set_connect_state(session);
     }
+  }
+
+  // RFC 4975 section 14.4 with RFC 8122 section 5: the peer's certificate has the fingerprint its SDP gave.
+  bool fingerprint_matches() const {
+    if (expected_fingerprint.empty()) return true;
+    X509 *peer_cert = SSL_get0_peer_certificate(session);
+    if (!peer_cert) return false;
+    const auto space = expected_fingerprint.find(' ');
+    if (space == std::string::npos) return false;
+    return same_fingerprint(expected_fingerprint, fingerprint_of(peer_cert, expected_fingerprint.substr(0, space)));
   }
 
   // Drives the handshake; true once it has completed.
@@ -406,6 +501,11 @@ struct Endpoint::State {
     if (!session || handshaken) return true;
     const auto result = without_sigpipe([&] { return SSL_do_handshake(session); });
     if (result == 1) {
+      if (!fingerprint_matches()) {
+        // RFC 4975 section 14.4: "the endpoint MUST tear down the media session immediately".
+        fail("MSRP TLS peer certificate does not match the SDP fingerprint");
+        return false;
+      }
       handshaken = true;
       return true;
     }
@@ -422,15 +522,27 @@ struct Endpoint::State {
   std::string incoming, outgoing;
   // Reassembly of a chunked message (RFC 4975 section 5.1), by Message-ID.
   std::map<std::string, Message> partial;
-  std::set<std::string> outstanding; // SENDs of ours that are not answered yet
+  std::map<std::string, std::string> outstanding; // SENDs of ours that are not answered yet: transaction -> Message-ID
+  std::string binding;                            // the transaction of our binding SEND while it is unanswered
+  // TS 24.582 clauses 6.1.1.2.1 p4 2. and 7.1.2.1 (RFC 4975 section 5.1): the further chunks of a message wait for the
+  // 200 (OK) response to the chunk before; one SEND chunk of ours is in flight at a time.
+  std::deque<Message> waiting;
 
   ~State() {
     shutdown();
     if (tls) SSL_CTX_free(tls);
   }
 
+  // Helper: RFC 8446 section 6.1 (RFC 5246 section 7.2.1): a TLS connection this side closes ends with its
+  // close_notify alert, once, without waiting for the peer's (the connection is closed right after).
+  void close_notify() {
+    if (handshaken && connection >= 0) without_sigpipe([&] { return SSL_shutdown(session); });
+    ERR_clear_error();
+  }
+
   void shutdown() {
     if (session) {
+      close_notify();
       SSL_free(session);
       session = nullptr;
     }
@@ -442,11 +554,17 @@ struct Endpoint::State {
 
   // TS 24.582 clause 12 (keep_listening): a persistent listener outlives its connections.
   bool persistent = false;
+  // expect_peer(): the peer's MSRP URI of the SDP; whether the current connection's first request matched it; the
+  // connections refused for not matching.
+  std::optional<Uri> expected;
+  bool bound = false;
+  std::size_t refused = 0;
 
   // Helper: the connection alone ends; the listener waits for the next one, whose binding SEND names the peer again
   // (RFC 6135). What was buffered for the ended connection goes with it.
   void drop_connection() {
     if (session) {
+      close_notify();
       SSL_free(session);
       session = nullptr;
     }
@@ -458,6 +576,9 @@ struct Endpoint::State {
     outgoing.clear();
     partial.clear();
     outstanding.clear();
+    binding.clear();
+    waiting.clear();
+    bound = false;
   }
 
   void fail(const std::string &reason) {
@@ -469,6 +590,16 @@ struct Endpoint::State {
   }
 
   void queue(const Message &message) { outgoing += encode(message); }
+
+  // Helper: the next waiting SEND chunk goes out once no chunk of ours is unanswered (TS 24.582 clause 6.1.1.2.1 p4 2.:
+  // "shall wait for a 200 (OK) response to each MSRP SEND request sent").
+  void advance() {
+    if (!outstanding.empty() || waiting.empty()) return;
+    const auto next = std::move(waiting.front());
+    waiting.pop_front();
+    outstanding.emplace(next.transaction, next.message_id);
+    queue(next);
+  }
 
   void flush() {
     if (session && !handshake()) return;
@@ -561,6 +692,9 @@ struct Endpoint::State {
   void read() {
     char buffer[8192];
     if (session && !handshake()) return;
+    // The end of the connection is reported after what arrived before it is handled (a response, such as the 481 of a
+    // refused binding, followed by the close).
+    std::string ended;
     while (connection >= 0 && session) {
       // A read may write too (TLS 1.3 key update, alerts).
       const auto received = without_sigpipe([&] { return SSL_read(session, buffer, sizeof(buffer)); });
@@ -574,20 +708,26 @@ struct Endpoint::State {
       }
       const auto error = SSL_get_error(session, received);
       if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) break;
-      fail(error == SSL_ERROR_ZERO_RETURN ? "MSRP connection closed by the peer"
-                                          : "MSRP TLS connection lost while reading");
-      return;
+      // A peer that closes its connection (RFC 4975 section 8; TS 24.582 clause 8: after the session's release)
+      // with close_notify, or with a bare TCP FIN (an "unexpected EOF" to OpenSSL 3; RFC 8446 section 6.1 lets a
+      // party close without it once it has nothing more to send), closes it as over TCP; any other error loses it.
+      const auto reason = ERR_peek_error();
+      const bool closed = error == SSL_ERROR_ZERO_RETURN || (error == SSL_ERROR_SYSCALL && reason == 0) ||
+                          (error == SSL_ERROR_SSL && ERR_GET_REASON(reason) == SSL_R_UNEXPECTED_EOF_WHILE_READING);
+      ERR_clear_error();
+      ended = closed ? "MSRP connection closed by the peer" : "MSRP TLS connection lost while reading";
+      break;
     }
     while (connection >= 0 && !session) {
       const auto received = ::recv(connection, buffer, sizeof(buffer), 0);
       if (received == 0) {
-        fail("MSRP connection closed by the peer");
-        return;
+        ended = "MSRP connection closed by the peer";
+        break;
       }
       if (received < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-        fail("MSRP connection lost while reading");
-        return;
+        ended = "MSRP connection lost while reading";
+        break;
       }
       incoming.append(buffer, static_cast<std::size_t>(received));
       if (incoming.size() > max_message) {
@@ -595,6 +735,13 @@ struct Endpoint::State {
         return;
       }
     }
+    const auto before = connection;
+    consume();
+    if (!ended.empty() && connection >= 0 && connection == before) fail(ended);
+  }
+
+  // RFC 4975 section 9: the complete messages received, handled in order.
+  void consume() {
     while (!incoming.empty()) {
       Message message;
       std::size_t used = 0;
@@ -608,8 +755,57 @@ struct Endpoint::State {
       incoming.erase(0, used);
       if (message.method.empty()) {
         // A response to one of our SENDs; the last one completes the transfer.
-        if (outstanding.erase(message.transaction) && outstanding.empty() && callbacks.sent) callbacks.sent();
+        const auto answered = outstanding.find(message.transaction);
+        if (answered == outstanding.end()) continue;
+        if (answered->first == binding) {
+          // TS 24.582 clauses 6.1.1.2.1 p2, 7.1.2.1 p2: the content goes "on receiving MSRP 200 (OK) response to the
+          // first MSRP SEND request" (the binding one); a refused binding fails the connection
+          outstanding.erase(answered);
+          binding.clear();
+          if (message.status != 200) {
+            fail("MSRP binding SEND refused: " + std::to_string(message.status));
+            return;
+          }
+          advance();
+          flush();
+          continue;
+        }
+        if (message.status != 200 && callbacks.refused) {
+          // RFC 4975 section 7.1.1 with TS 24.582 clauses 6.1.1.2.1 p5, 6.1.2.5.1 p3, 7.1.2.1 p4: a non-200 response
+          // fails the message: its other chunks are no longer waited for and its further chunks are not sent
+          // (6.1.1.2.1 p5 1., 6.1.2.5.1 p3 1.: "shall abort transmission of these further MSRP chunks"), and the
+          // transfer is not complete
+          const auto id = answered->second;
+          std::erase_if(outstanding, [&id](const auto &entry) { return entry.second == id; });
+          std::erase_if(waiting, [&id](const Message &chunk) { return chunk.message_id == id; });
+          callbacks.refused(message.status, message.comment);
+          advance();
+          flush();
+          continue;
+        }
+        outstanding.erase(answered);
+        if (!waiting.empty()) {
+          advance(); // TS 24.582 clause 6.1.1.2.1 p4 1.-2.: the next chunk after the 200 to the one before
+          flush();
+        } else if (outstanding.empty() && callbacks.sent) {
+          callbacks.sent();
+        }
         continue;
+      }
+      // RFC 4975 sections 5.4 and 7.3, RFC 6135 section 4 (expect_peer): the first request on an accepted connection
+      // binds it when it is a SEND for this session from the peer of the SDP; otherwise 481 and the connection closed.
+      if (expected && !bound) {
+        const bool matches = message.method == "SEND" && !message.to_path.empty() && !message.from_path.empty() &&
+                             message.to_path.front().session == local.session &&
+                             message.from_path.front().session == expected->session;
+        if (!matches) {
+          if (message.method == "SEND") respond(message, 481, "Session Does Not Exist");
+          flush();
+          ++refused;
+          drop_connection();
+          return;
+        }
+        bound = true;
       }
       // A listening endpoint learns the peer from the path of the first request,
       // which for an active peer is the empty SEND that binds the connection.
@@ -664,6 +860,11 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
   state_->callbacks = std::move(callbacks);
   if (peer.secure && !tls) throw std::runtime_error("an msrps peer needs TLS");
   if (peer.secure && !state_->tls) state_->configure(*tls);
+  if (peer.secure) {
+    // An endpoint that listened with TLS (its own certificate) connects instead: this peer's identity.
+    state_->expected_name = tls->expected_name;
+    state_->expected_fingerprint = tls->expected_fingerprint;
+  }
   state_->peer = peer;
   state_->local = local;
   if (state_->listener >= 0) {
@@ -686,21 +887,26 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
     state_->start_tls(false);
   }
 
-  // RFC 6135: the active endpoint binds the connection with an empty SEND.
+  // RFC 6135: the active endpoint binds the connection with an empty SEND. It asks for the transaction response (no
+  // "Failure-Report: no"), which the content waits for: TS 24.582 clauses 6.1.1.2.1 p2 and 7.1.2.1 p2 send the SDS /
+  // the file "on receiving MSRP 200 (OK) response to the first MSRP SEND request" (TS 37.579-1 table 5.3C.2.3-1
+  // steps 7-8); State::advance holds the SENDs queued meanwhile.
   Message bind;
   bind.transaction = random_ident();
   bind.method = "SEND";
   bind.message_id = random_ident();
   bind.to_path = std::vector<Uri>{peer};
   bind.from_path = std::vector<Uri>{state_->local};
-  bind.failure_report = "no";
+  state_->outstanding.emplace(bind.transaction, bind.message_id);
+  state_->binding = bind.transaction;
   state_->queue(bind);
 }
 
 //------------------------------------------------------------------------------
 // RFC 4975 sections 7.1.1 and 5.1: sends a body as one message in SEND chunks of 2048 bytes with Byte-Range; an
-// empty body is one empty chunk.
-void Endpoint::send(const std::string &content_type, const std::string &body) {
+// empty body is one empty chunk. TS 24.582 clauses 6.1.1.2.1 p4 and 7.1.2.1: each further chunk is sent once the
+// chunk before it is answered 200 (OK) (State::advance).
+void Endpoint::send(const std::string &content_type, const std::string &body, const SendForm &form) {
   if (state_->peer.host.empty()) throw std::runtime_error("MSRP peer is not known yet");
   const auto id = random_ident();
   const auto total = body.size();
@@ -717,23 +923,26 @@ void Endpoint::send(const std::string &content_type, const std::string &body) {
     message.range_end = at + message.body.size();
     message.total = total;
     message.complete = at + chunk_size >= total;
-    state_->outstanding.insert(message.transaction);
-    state_->queue(message);
+    if (form.success_report) message.success_report = "yes"; // RFC 4975 section 7.1.2
+    state_->waiting.push_back(std::move(message));
     if (total == 0) break;
   }
+  state_->advance();
   state_->flush();
 }
 
 //------------------------------------------------------------------------------
 // TS 24.582 clause 6.4.1: several MCData bodies travel in one multipart/mixed body.
-void Endpoint::send_parts(const std::vector<std::pair<std::string, std::string>> &parts) {
-  if (parts.size() == 1) return send(parts.front().first, parts.front().second);
+void Endpoint::send_parts(const std::vector<std::pair<std::string, std::string>> &parts, const SendForm &form) {
+  if (parts.size() == 1) return send(parts.front().first, parts.front().second, form);
   const auto boundary = "msrp-" + random_ident();
   std::string body;
-  for (const auto &[type, content] : parts)
+  auto ordered = parts;
+  if (form.reverse_parts) std::reverse(ordered.begin(), ordered.end());
+  for (const auto &[type, content] : ordered)
     body += "--" + boundary + "\r\nContent-Type: " + type + "\r\n\r\n" + content + "\r\n";
   body += "--" + boundary + "--\r\n";
-  send("multipart/mixed; boundary=" + boundary, body);
+  send("multipart/mixed; boundary=" + (form.quoted_boundary ? "\"" + boundary + "\"" : boundary), body, form);
 }
 
 //------------------------------------------------------------------------------
@@ -777,6 +986,27 @@ void Endpoint::keep_listening() { state_->persistent = true; }
 //------------------------------------------------------------------------------
 // Helper: the callbacks of the communication now using the endpoint.
 void Endpoint::set_callbacks(Callbacks callbacks) { state_->callbacks = std::move(callbacks); }
+
+//------------------------------------------------------------------------------
+// RFC 4975 sections 5.4 and 7.3, RFC 6135 section 4: the peer (from the SDP) whose first SEND binds an accepted
+// connection (State::read checks it).
+void Endpoint::expect_peer(const Uri &peer, const std::string &fingerprint) {
+  state_->expected = peer;
+  if (!fingerprint.empty()) state_->expected_fingerprint = fingerprint;
+}
+
+//------------------------------------------------------------------------------
+// Helper: the accepted connections refused because their first request did not match (expect_peer).
+std::size_t Endpoint::refused_connections() const { return state_->refused; }
+
+//------------------------------------------------------------------------------
+// TS 24.582 clause 12.1: the connection ends; a listener stays for the next one.
+void Endpoint::disconnect() {
+  if (state_->listener >= 0)
+    state_->drop_connection();
+  else
+    state_->shutdown();
+}
 
 //------------------------------------------------------------------------------
 // Helper: whether a message can be sent: the connection is up (and its TLS handshake complete) and the peer is known.

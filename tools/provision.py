@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-# OpenMCX Licence Information : AGPL-3.0-or-later
+# OpenMCS Licence Information : AGPL-3.0-or-later
 #
 
 """Create an isolated lab's credentials and configuration without overwriting it.
@@ -15,7 +15,7 @@ user is provisioned for IMS AKA ("auth": "aka"), the configuration of the P-CSCF
 
 Lab provisioning only: the identities follow TS 23.280 clause 8.1, the public service identities
 TS 24.282 clause 4.2.1 and TS 24.281 clause 4.2, the MCData configuration TS 24.484 clauses 10.3
-and 10.4, the MCPTT UE (instance ID) of every client TS 24.484 clause 8.2.1A, the MCVideo server roles (participating, controlling) TS 24.281 clause 6.3.
+and 10.4, the MCPTT UE (instance ID) of every client TS 24.484 clause 8.2.1A, the MCVideo server roles (participating, controlling) TS 24.281 clause 6.3, the MCData server roles TS 23.282 clause 6.4.3.1.2.
 
 Specifications: TS 23.280 V19.10.1, TS 24.281 V19.6.0, TS 24.282 V19.7.0, TS 24.482 V19.1.0,
 TS 24.484 V19.6.0, TS 29.228 V19.2.0, TS 33.203 V19.1.0, TS 33.180 V19.4.0 (all Rel-19); TS 33.210;
@@ -73,7 +73,8 @@ INSERT INTO version(table_name,table_version) VALUES ('presentity',5),('active_w
 def mcptt_servers(source, key="servers", prefix="mcptt", default="mcptt-server"):
     """MCPTT servers by name, in order: {"role": both|participating|controlling,
     "users": client roles served}. Without "servers", one combined mcptt-server.
-    The MCVideo servers are listed the same way under "mcvideo_servers"."""
+    The MCVideo servers are listed the same way under "mcvideo_servers", the MCData servers
+    under "mcdata_servers" (TS 23.282 clause 6.4.3.1.2)."""
     entries = source.get(key) or [{"name": default, "role": "both"}]
     servers = {}
     for entry in entries:
@@ -127,12 +128,28 @@ def server_roles(servers, name, service):
 
 
 # ------------------------------------------------------------------------------
-def service_servers(mcdata_user, mcvideo_user, video_servers=("mcvideo-server",)):
+def participating_servers(servers, name, ids):
+    """The participating server of each user served by another server, for a server that controls calls (TS 24.379
+    clause 10.1.1.4.1.1 NOTE 4: how the controlling function finds it is out of the scope of TS 24.379): ids maps
+    client roles to MC service IDs. Empty for a participating-only server or a single combined one."""
+    if len(servers) == 1 or servers[name]["role"] == "participating":
+        return {}
+    served = {
+        ids[role]: server_name
+        for server_name, server in servers.items()
+        if server_name != name and server["role"] != "controlling"
+        for role in server["users"]
+    }
+    return {"participating_servers": served} if served else {}
+
+
+# ------------------------------------------------------------------------------
+def service_servers(mcdata_user, mcvideo_user, video_servers=("mcvideo-server",), data_servers=("mcdata-server",)):
     """The servers of the MC services other than MCPTT, each with its PSI user:
     MCData (TS 24.282) and MCVideo (TS 24.281, the openmcx-mcvideo-server executable with
-    the MCVideo profile), every MCVideo server asserting the MCVideo PSI. A lab without
-    mcvideo-server simply never matches it."""
-    return [("mcdata-server", mcdata_user)] + [(name, mcvideo_user) for name in video_servers]
+    the MCVideo profile), every MCVideo server asserting the MCVideo PSI and every MCData
+    server the MCData PSI. A lab without mcvideo-server simply never matches it."""
+    return [(name, mcdata_user) for name in data_servers] + [(name, mcvideo_user) for name in video_servers]
 
 
 # ------------------------------------------------------------------------------
@@ -151,7 +168,7 @@ def as_routes(servers, service_user, others):
     lines.append("#!else")
     for name, user in known:
         lines += [
-            f'    if ($tls_peer_subject_cn == "{name}") {{',
+            f'    if ($tls_peer_verified == 1 && $tls_peer_subject_cn == "{name}") {{',
             f'        dns_query("{name}", "as");',
             f'        if ($si == $dns(as=>addr[0])) {{ $var(from_as) = 1; $var(as_user) = "{user}"; return; }}',
             '    }',
@@ -161,26 +178,26 @@ def as_routes(servers, service_user, others):
 
 
 # ------------------------------------------------------------------------------
-def service_as_routes(others, video_servers=None, users_by_role=None):
+def service_as_routes(others, video_servers=None, users_by_role=None, data_servers=None):
     """Kamailio lines sending a request for a PSI in others to its server. With
     several MCVideo servers, a user's request for the MCVideo PSI goes to the
-    participating MCVideo server serving that user (TS 24.281 clause 6.3.2)."""
-    video_servers = video_servers or {}
-    serving = [
-        server_name for server_name, video_server in video_servers.items() if video_server["role"] != "controlling"
-    ]
+    participating MCVideo server serving that user (TS 24.281 clause 6.3.2); with
+    several MCData servers likewise for the MCData PSI (TS 24.282 clause 6.3.1)."""
+    split = {**(video_servers or {}), **(data_servers or {})}
     lines = []
     for debug, port, transport in ((True, 5060, "tcp"), (False, 5061, "tls")):
         lines.append("#!ifdef SIP_DEBUG_NO_TLS" if debug else "#!else")
         done = set()
         for name, user in others:
-            if name in video_servers:
+            if name in split:
                 if user in done:
                     continue
                 done.add(user)
+                family = video_servers if name in (video_servers or {}) else data_servers
+                serving = [server_name for server_name, server in family.items() if server["role"] != "controlling"]
                 if len(serving) > 1:
                     for server in serving:
-                        for role in video_servers[server]["users"]:
+                        for role in family[server]["users"]:
                             lines.append(
                                 f'    if ($rU == "{user}" && $fU == "{users_by_role[role]}") {{ $du = "sip:{server}:{port};transport={transport}"; $var(service_as) = 1; return; }}'
                             )
@@ -212,6 +229,65 @@ def participating_routes(servers, users_by_role):
 
 
 # ------------------------------------------------------------------------------
+def save_mcdata_server(save, name, servers, mcdata_service, service, endpoints, site, message_store, content_server):
+    """The configuration of one MCData server: combined, or participating or controlling with its peers
+    (TS 23.282 clause 6.4.3.1.2)."""
+    save(
+        f"{name}.json",
+        {
+            "sip": {
+                "listen": "0.0.0.0",
+                "advertise": name,
+                "port": 5061,
+                "core_uri": "sip:sip-core:5061;transport=tls",
+                "identity": mcdata_service,
+                "username": "",
+                "password": "",
+            },
+            "tls": {
+                "ca_file": "/config/tls/ca.crt",
+                "cert_file": f"/config/tls/{name}.crt",
+                "key_file": f"/config/tls/{name}.key",
+            },
+            "control_fifo": "/run/mcx/control",
+            "status_file": f"/artifacts/{name}/status.json",
+            "trusted_core": "sip-core",
+            "common": {
+                **{function: endpoints[function] for function in ("idms", "gms", "cms")},
+                "client_id": site["server_client_id"],
+                "secret": site["server_secret"],
+            },
+            "mcdata": {
+                "service_uri": mcdata_service,
+                # TS 24.484 clause 6.3.13.2.3 a) 1): the PSI of the CMS, whose SIP front the MCPTT server is.
+                "cms_psi": service,
+                "max_payload_size_sds_cplane_bytes": 1000,
+                "max_data_size_sds_bytes": 4000,
+                "max_data_size_fd_bytes": 4000,
+                "adhoc": {"allow": True, "max_participants": 8, "lifetime_ms": 1800000},
+                "redelivery": {"tdp1_ms": 60000, "max_attempts": 3, "retention_ms": 600000, "max_held": 1000},
+                "aggregation": {"enabled": True, "tdc1_ms": 5000, "max_per_message": 50},
+                "fd": {
+                    "content_server": endpoints["content"],
+                    "content_server_internal": content_server,
+                    "max_data_size_auto_recv_bytes": 0,
+                    "max_file_availability_ms": 600000,
+                    "default_file_availability_ms": 120000,
+                    "intent_before_release_ms": 0,
+                    "tdc3_ms": 15000,
+                    "extension_ms": 120000,
+                },
+                "media": {"session_ms": 30000, "idle_ms": 300000},
+                "msgstore": {"uri": message_store, "store": "mcdata"},
+                # TS 23.282 clause 6.4.3.1.2: the role of this MCData server and its peers (none when combined).
+                **server_roles(servers, name, mcdata_service),
+            },
+        },
+    )
+    (ROOT / "artifacts" / name).mkdir(parents=True, exist_ok=True)
+
+
+# ------------------------------------------------------------------------------
 def positive_days(text):
     """--certificate-days: a whole number of days, at least 1."""
     days = int(text)
@@ -226,7 +302,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--input", type=pathlib.Path, default=ROOT / "config/lab.json")
     parser.add_argument("--output", type=pathlib.Path, default=ROOT / "config/generated")
-    # The validity of the lab CA and of the certificates it signs, in days (OpenMCX's own CA: its validity period is
+    # The validity of the lab CA and of the certificates it signs, in days (OpenMCS's own CA: its validity period is
     # local policy); 30 by default: default pending maintainer choice (no spec value).
     parser.add_argument("--certificate-days", type=positive_days, default=30)
     # Card-backed IMS AKA users ("card": ICCID): the owner-only key file of the cards (CSV with at least iccid and imsi
@@ -240,6 +316,7 @@ def main():
     mcvideo_user = source.get("mcvideo_user", "mcvideo")
     servers = mcptt_servers(source)
     video_servers = mcptt_servers(source, "mcvideo_servers", "mcvideo", "mcvideo-server")
+    data_servers = mcptt_servers(source, "mcdata_servers", "mcdata", "mcdata-server")
     for value in [domain, source["service_user"], source["group_user"], mcdata_user, mcvideo_user] + [
         source_user[field] for source_user in source["users"] for field in ("role", "username", "mcptt_user")
     ]:
@@ -309,7 +386,7 @@ def main():
         "-days",
         args.certificate_days,
         "-subj",
-        "/CN=OpenMCX local lab CA",
+        "/CN=OpenMCS local lab CA",
         "-addext",
         "basicConstraints=critical,CA:TRUE,pathlen:0",
         "-addext",
@@ -319,7 +396,7 @@ def main():
         [
             "sip-core",
             *servers,
-            "mcdata-server",
+            *data_servers,
             *video_servers,
             "mcx-user-db",
             "http-proxy",
@@ -585,62 +662,22 @@ TLS_Cred = "/config/tls/{role}.crt", "/config/tls/{role}.key";
 TLS_CA = "/config/tls/ca.crt";
 {connect}''',
         )
-    save(
-        "mcdata-server.json",
-        {
-            "sip": {
-                "listen": "0.0.0.0",
-                "advertise": "mcdata-server",
-                "port": 5061,
-                "core_uri": "sip:sip-core:5061;transport=tls",
-                "identity": mcdata_service,
-                "username": "",
-                "password": "",
-            },
-            "tls": {
-                "ca_file": "/config/tls/ca.crt",
-                "cert_file": "/config/tls/mcdata-server.crt",
-                "key_file": "/config/tls/mcdata-server.key",
-            },
-            "control_fifo": "/run/mcx/control",
-            "status_file": "/artifacts/mcdata-server/status.json",
-            "trusted_core": "sip-core",
-            "common": {
-                **{function: endpoints[function] for function in ("idms", "gms", "cms")},
-                "client_id": site["server_client_id"],
-                "secret": site["server_secret"],
-            },
-            "mcdata": {
-                "service_uri": mcdata_service,
-                "max_payload_size_sds_cplane_bytes": 1000,
-                "max_data_size_sds_bytes": 4000,
-                "max_data_size_fd_bytes": 4000,
-                "adhoc": {"allow": True, "max_participants": 8, "lifetime_ms": 1800000},
-                "redelivery": {"tdp1_ms": 60000, "max_attempts": 3, "retention_ms": 600000, "max_held": 1000},
-                "aggregation": {"enabled": True, "tdc1_ms": 5000, "max_per_message": 50},
-                "fd": {
-                    "content_server": endpoints["content"],
-                    "content_server_internal": content_server,
-                    "max_data_size_auto_recv_bytes": 0,
-                    "max_file_availability_ms": 600000,
-                    "default_file_availability_ms": 120000,
-                    "intent_before_release_ms": 0,
-                    "tdc3_ms": 15000,
-                    "extension_ms": 120000,
-                },
-                "media": {"session_ms": 30000, "idle_ms": 300000},
-                "msgstore": {"uri": message_store, "store": "mcdata"},
-            },
-        },
-    )
-    (ROOT / "artifacts" / "mcdata-server").mkdir(parents=True, exist_ok=True)
+    for data_server in data_servers:
+        save_mcdata_server(save, data_server, data_servers, mcdata_service, service, endpoints, site, message_store,
+                           content_server)
+    # TS 33.203 clause O.2.1: the name under which the clients reach the SIP core when it asks them for no
+    # certificate ("sip_core": {"client_certificates": "none", "access_name": ...}; the tls.cfg below). It has to be
+    # a name of the SIP core's certificate (sip-core.<domain> is one) that the clients resolve.
+    access_name = source.get("sip_core", {}).get("access_name") or "sip-core"
+    if not re.fullmatch(r"[A-Za-z0-9.-]+", access_name):
+        raise SystemExit('lab.json: "sip_core": {"access_name"} is a host name')
     for role in [*servers] + [source_user["role"] for source_user in source["users"]]:
         cfg = {
             "sip": {
                 "listen": "0.0.0.0",
                 "advertise": role,
                 "port": 5061,
-                "core_uri": "sip:sip-core:5061;transport=tls",
+                "core_uri": f"sip:{'sip-core' if role in servers else access_name}:5061;transport=tls",
             },
             "tls": {
                 "ca_file": "/config/tls/ca.crt",
@@ -664,6 +701,10 @@ TLS_CA = "/config/tls/ca.crt";
                     # TS 24.481 clause 6.3.13.3.1: the PSI of its GMS subscription proxy function, when the lab names
                     # one apart from the MCPTT PSI.
                     **({"gms_subscription_psi": f"sip:{source['gms_user']}@{domain}"} if source.get("gms_user") else {}),
+                    # TS 24.484 clause 6.2.4.1 (TS 24.481 clause 6.2.5.1 for the GMS): the authorized MCS server list,
+                    # the PSIs of the MCVideo and MCData servers, which subscribe to their service configuration
+                    # documents (TS 24.484 clause 6.3.13.3.2.4) at the CMS's SIP front, this server.
+                    "mcs_servers": [mcvideo_service, mcdata_service],
                     "max_talk_ms": 30000,
                     "adhoc_call": {"enabled": True, "max_participants": 8},
                 },
@@ -672,6 +713,16 @@ TLS_CA = "/config/tls/ca.crt";
                 peers={source_user["mcptt_id"]: entry["role"] for source_user, entry in zip(users, source["users"])},
             )
             cfg["mcptt"].update(server_roles(servers, role, service))
+            cfg["mcptt"].update(
+                participating_servers(
+                    servers,
+                    role,
+                    {
+                        entry["role"]: source_user["mcptt_id"]
+                        for source_user, entry in zip(users, source["users"], strict=True)
+                    },
+                )
+            )
         else:
             user = users[[source_user["role"] for source_user in source["users"]].index(role)]
             cfg["sip"].update(identity=user["sip_uri"], username=user["username"], password=user["sip_password"])
@@ -738,7 +789,7 @@ TLS_CA = "/config/tls/ca.crt";
                 msgstore={"store": "mcdata"},
                 # TS 24.481 clause 6.3.13.2.1 step b, TS 24.483 clause 8.2.9 GMSURI: the GMS subscription proxy PSI of
                 # the group document and group key subscriptions; the MCPTT PSI (the MCPTT server provides that
-                # function, as openmcx-admin's <GMS-URI>) unless the lab names one apart ("gms_user").
+                # function, as openmcs-admin's <GMS-URI>) unless the lab names one apart ("gms_user").
                 gms={
                     "subscription_psi": f"sip:{source['gms_user']}@{domain}" if source.get("gms_user") else service
                 },
@@ -788,6 +839,8 @@ TLS_CA = "/config/tls/ca.crt";
                 },
                 "mcvideo": {
                     "service_uri": mcvideo_service,
+                    # TS 24.484 clause 6.3.13.2.3 a) 1): the PSI of the CMS, whose SIP front the MCPTT server is.
+                    "cms_psi": service,
                     "max_talk_ms": 30000,
                     **server_roles(video_servers, name, mcvideo_service),
                 },
@@ -804,7 +857,7 @@ TLS_CA = "/config/tls/ca.crt";
     # presence module checks its tables' versions at start-up (a race otherwise, the import going on while the
     # healthcheck already passes).
     sql += PRESENCE_TABLES
-    sql += "CREATE TABLE subscriber (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, username VARCHAR(64) NOT NULL, domain VARCHAR(64) NOT NULL, password VARCHAR(64) NOT NULL, ha1 VARCHAR(128) NOT NULL DEFAULT '', ha1b VARCHAR(128) NOT NULL DEFAULT '', UNIQUE(username,domain));\n"
+    sql += "CREATE TABLE subscriber (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, username VARCHAR(64) NOT NULL, domain VARCHAR(64) NOT NULL, password VARCHAR(64) NOT NULL, ha1 VARCHAR(128) NOT NULL DEFAULT '', ha1b VARCHAR(128) NOT NULL DEFAULT '', ha1_sha256 VARCHAR(128) NOT NULL DEFAULT '', ha1b_sha256 VARCHAR(128) NOT NULL DEFAULT '', UNIQUE(username,domain));\n"
     # The per-IMPI subscription (TS 29.228 clause 6.3.1 step 4): its public user identity, its authentication scheme
     # and, for IMS AKA, the K, OPc and AMF of the vectors (TS 33.102 clause 6.3.2). Identities not listed use SIP
     # digest from the subscriber table.
@@ -822,11 +875,14 @@ TLS_CA = "/config/tls/ca.crt";
             impu, default = (isim["impu"], f"'{user['sip_uri']}'") if "impu" in isim else (user["sip_uri"], "NULL")
             sql += f"INSERT INTO ims_subscription(impi,impu,default_impu,domain,auth_scheme,k,opc,amf) VALUES ('{isim['impi']}','{impu}',{default},'{domain}','aka',UNHEX('{isim['k']}'),UNHEX('{isim['opc']}'),UNHEX('{isim['amf']}'));\n"
             continue
-        # Digest hashes only (RFC 2617 section 3.2.2.2), the realm being the domain; the SIP
-        # password stays in the client's configuration.
-        ha1 = hashlib.md5(f"{user['username']}:{domain}:{user['sip_password']}".encode()).hexdigest()
-        ha1b = hashlib.md5(f"{user['username']}@{domain}:{domain}:{user['sip_password']}".encode()).hexdigest()
-        sql += f"INSERT INTO subscriber(username,domain,password,ha1,ha1b) VALUES ('{user['username']}','{domain}','','{ha1}','{ha1b}');\n"
+        # Digest hashes only (RFC 7616 section 3.4.2), the realm being the domain; the SIP password stays in the
+        # client's configuration. TS 33.203 clause N.2.1.1: H(A1) with SHA-256 and with MD5 (the SD-AV's two hashes),
+        # each also for the username given with its domain (ha1b).
+        plain = f"{user['username']}:{domain}:{user['sip_password']}".encode()
+        full = f"{user['username']}@{domain}:{domain}:{user['sip_password']}".encode()
+        hashes = [hashlib.md5(plain), hashlib.md5(full), hashlib.sha256(plain), hashlib.sha256(full)]
+        values = "','".join(value.hexdigest() for value in hashes)
+        sql += f"INSERT INTO subscriber(username,domain,password,ha1,ha1b,ha1_sha256,ha1b_sha256) VALUES ('{user['username']}','{domain}','','{values}');\n"
     for probe, isim in probe_isims.items():
         sql += f"INSERT INTO ims_subscription(impi,impu,domain,auth_scheme,k,opc,amf) VALUES ('{isim['impi']}','sip:{probe}@{domain}','{domain}','aka',UNHEX('{isim['k']}'),UNHEX('{isim['opc']}'),UNHEX('{isim['amf']}'));\n"
         save(f"aka-probe-{probe}.json", {"identity": f"sip:{probe}@{domain}", "isim": isim})
@@ -839,7 +895,7 @@ TLS_CA = "/config/tls/ca.crt";
     (out / "sip-db.sql").chmod(0o644)
     template = (ROOT / "docker/kamailio.cfg").read_text()
     users_by_role = {entry["role"]: entry["username"] for entry in source["users"]}
-    others = service_servers(mcdata_user, mcvideo_user, list(video_servers))
+    others = service_servers(mcdata_user, mcvideo_user, list(video_servers), list(data_servers))
     # TS 24.229 clauses 5.2.3 and 5.4.2.1: the IOI "that identifies the sending network" in the P-Charging-Vector of the
     # reg event dialogs; its form is the operator's (RFC 7315 gen-value): "charging": {"ioi": ...}, the domain by default
     # (maintainer 2026-11-01).
@@ -853,7 +909,7 @@ TLS_CA = "/config/tls/ca.crt";
         "@MCVIDEO_USER@": mcvideo_user,
         "@DB_PASSWORD@": dbpassword,
         "@AS_ROUTES@": as_routes(servers, source["service_user"], others),
-        "@SERVICE_AS_ROUTES@": service_as_routes(others, video_servers, users_by_role),
+        "@SERVICE_AS_ROUTES@": service_as_routes(others, video_servers, users_by_role, data_servers),
         "@PARTICIPATING_ROUTES@": participating_routes(servers, users_by_role),
     }.items():
         template = template.replace(old, new)
@@ -864,24 +920,52 @@ TLS_CA = "/config/tls/ca.crt";
     # A GMS-URI apart from the MCPTT PSI ("gms_user"), served by the MCPTT server (TS 24.481 clause 6.3.13.3.1).
     if source.get("gms_user"):
         template = "#!define GMS_PSI\n" + template
+    # TS 33.203 clause O.2.1: no certificate asked of the clients (see tls.cfg below).
+    if source.get("sip_core", {}).get("client_certificates") == "none":
+        template = "#!define NO_CLIENT_CERTIFICATES\n" + template
+    # The clients' name of the SIP core is one of its own: their preloaded Route names it (RFC 3261 section 16.4).
+    if access_name != "sip-core":
+        template = template.replace(f'alias="{domain}"\n', f'alias="{domain}"\nalias="{access_name}"\n', 1)
     # The S-CSCF procedures of IMS AKA, only in a lab with an IMS AKA identity.
     if aka:
         template = "#!define WITH_AKA\n" + template
     save("kamailio.cfg", template)
+    # TS 33.203 clause O.2.1: "The P-CSCF shall not request a certificate in a Server Hello Message from the UE."
+    # OpenMCS's default is the opposite: every peer of the SIP core, the clients included, presents a certificate of
+    # the system CA (the lab's, or the device certificate of the Credential Service, whose revocation list then closes
+    # SIP access for a revoked device). "sip_core": {"client_certificates": "none"} follows the annex: the SIP core's
+    # TLS asks for no certificate, except from a peer that names it "sip-core" (the server name indication of the
+    # application servers, the P-CSCF and the Credential Service, which stay mutually authenticated). The clients then
+    # reach it under another name of its certificate, "sip_core": {"access_name": ...} (the P-CSCF name they are
+    # given), and are authenticated by SIP digest alone; one that still says "sip-core" is asked as before.
+    sip_core = source.get("sip_core", {})
+    client_certificates = sip_core.get("client_certificates", "required")
+    if client_certificates not in ("required", "none"):
+        raise SystemExit('lab.json: "sip_core": {"client_certificates"} is "required" or "none"')
+    mutual = "verify_certificate = yes\nrequire_certificate = yes\n"
+    tls_common = f"method = TLSv1.2+\ncipher_list = {TLS12_CIPHERS}\n"
     if aka:
         # The P-CSCF: two pairs of protected ports per IMS AKA user, room for a re-registration's new security
-        # associations (TS 33.203 clause 7.4); TLS to the SIP core with its own certificate.
+        # associations (TS 33.203 clause 7.4); TLS to the SIP core with its own certificate (naming the SIP core
+        # "sip-core" when that selects the mutually authenticated side of it).
         pcscf = (ROOT / "docker/pcscf.cfg").read_text()
         pcscf = pcscf.replace("@IPSEC_MAX_CONN@", str(2 * len(isims) + 2)).replace("@IOI@", ioi).replace("@DOMAIN@", domain)
         save("pcscf.cfg", pcscf)
+        pcscf_keys = "private_key = /config/tls/pcscf.key\ncertificate = /config/tls/pcscf.crt\nca_list = /config/tls/ca.crt\n"
         save(
             "pcscf-tls.cfg",
-            f"[server:default]\nmethod = TLSv1.2+\ncipher_list = {TLS12_CIPHERS}\nverify_certificate = yes\nrequire_certificate = yes\nprivate_key = /config/tls/pcscf.key\ncertificate = /config/tls/pcscf.crt\nca_list = /config/tls/ca.crt\n[client:default]\nmethod = TLSv1.2+\ncipher_list = {TLS12_CIPHERS}\nverify_certificate = yes\nrequire_certificate = yes\nprivate_key = /config/tls/pcscf.key\ncertificate = /config/tls/pcscf.crt\nca_list = /config/tls/ca.crt\n",
+            f"[server:default]\n{tls_common}{mutual}{pcscf_keys}[client:default]\n{tls_common}{mutual}{pcscf_keys}"
+            + ("server_name = sip-core\n" if client_certificates == "none" else ""),
         )
-    save(
-        "tls.cfg",
-        f"[server:default]\nmethod = TLSv1.2+\ncipher_list = {TLS12_CIPHERS}\nverify_certificate = yes\nrequire_certificate = yes\nprivate_key = /config/tls/sip-core.key\ncertificate = /config/tls/sip-core.crt\nca_list = /config/tls/ca.crt\n[client:default]\nmethod = TLSv1.2+\ncipher_list = {TLS12_CIPHERS}\nverify_certificate = yes\nrequire_certificate = yes\nprivate_key = /config/tls/sip-core.key\ncertificate = /config/tls/sip-core.crt\nca_list = /config/tls/ca.crt\n",
-    )
+    core_keys = "private_key = /config/tls/sip-core.key\ncertificate = /config/tls/sip-core.crt\nca_list = /config/tls/ca.crt\n"
+    if client_certificates == "none":
+        core_tls = (
+            f"[server:default]\n{tls_common}verify_certificate = no\nrequire_certificate = no\n{core_keys}"
+            f"[server:any]\nserver_name = sip-core\n{tls_common}{mutual}{core_keys}"
+        )
+    else:
+        core_tls = f"[server:default]\n{tls_common}{mutual}{core_keys}"
+    save("tls.cfg", core_tls + f"[client:default]\n{tls_common}{mutual}{core_keys}")
     print(f"Provisioned {out}; credentials and CA expire after {args.certificate_days} days. Explicit clear media/floor lab policy.")
 
 

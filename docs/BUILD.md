@@ -1,4 +1,4 @@
-# Building OpenMCX
+# Building OpenMCS
 
 Everything builds in Docker; nothing is installed on the host. The images and what runs in which container are
 listed in `docs/IMAGES.md`.
@@ -6,7 +6,7 @@ listed in `docs/IMAGES.md`.
 ## 1. Development image (once, and when a pinned dependency changes)
 
 ```sh
-docker build -t openmcx-dev:0.5 -f docker/Dockerfile.dev .
+docker build -t openmcx-dev:0.6 -f docker/Dockerfile.dev .
 ```
 
 Ubuntu 24.04 with the compilers and the libraries the programs link, plus reSIProcate, libsrtp and Go built from pinned
@@ -44,7 +44,7 @@ so building every target compiles once.
 Ubuntu 24.04 is the default; 26.04 is supported too:
 
 ```sh
-tools/build-images --ubuntu 26.04 0.1-u2604   # builds openmcx-dev:0.5-ubuntu26.04 first when missing
+tools/build-images --ubuntu 26.04 0.1-u2604   # builds openmcx-dev:0.6-ubuntu26.04 first when missing
 ```
 
 The pinned base image of each release is in `dependencies/lock.json` (`base_images`; `base_image` is the default,
@@ -54,10 +54,10 @@ version); `docker/packages <release> <part>` lists them for both Dockerfiles. re
 fetched from the same pinned sources on both. By hand:
 
 ```sh
-docker build -t openmcx-dev:0.5-ubuntu26.04 -f docker/Dockerfile.dev \
+docker build -t openmcx-dev:0.6-ubuntu26.04 -f docker/Dockerfile.dev \
   --build-arg BASE_IMAGE=<base_images 26.04> --build-arg UBUNTU=26.04 .
 docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1-u2604 -f docker/Dockerfile \
-  --build-arg DEV_IMAGE=openmcx-dev:0.5-ubuntu26.04 --build-arg RUNTIME_BASE=<base_images 26.04> \
+  --build-arg DEV_IMAGE=openmcx-dev:0.6-ubuntu26.04 --build-arg RUNTIME_BASE=<base_images 26.04> \
   --build-arg UBUNTU=26.04 .
 ```
 
@@ -80,10 +80,10 @@ there (it says so); the platform verifies no SHA-1 signature either.
 docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1-centos -f docker/Dockerfile.centos .
 ```
 
-## 3. Client image (openmcx-client repository)
+## 3. Client image (openmcs-client repository)
 
 ```sh
-linux/tools/build-image -t openmcx-client:0.1 --server ../openmcx-server
+linux/tools/build-image -t openmcx-client:0.1 --server ../openmcs-server
 ```
 
 The client builds against this repository's libraries; the image is a slim Ubuntu image like the server targets,

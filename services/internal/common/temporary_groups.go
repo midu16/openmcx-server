@@ -1,5 +1,5 @@
 //
-// OpenMCX Licence Information : AGPL-3.0-or-later
+// OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
 // Temporary MCS groups: formation by a GMOP group regroup creation request, the group regroup check and
@@ -15,6 +15,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -52,12 +53,50 @@ func gmopCreationResponse(etag string) []byte {
 }
 
 // ------------------------------------------------------------------------------
-// Helper: whether two <on-network-regrouped> marks name the same temporary group, requestor and constituents.
-func sameRegroupMark(left, right *TemporaryRegroup) bool {
-	if left == nil || right == nil {
-		return left == right
+// Helper: whether two <on-network-regrouped> marks are the same, or both absent.
+func sameRegroupMark(left, right *TemporaryRegroup) bool { return reflect.DeepEqual(left, right) }
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.14.3.1 step d: the <on-network-regrouped> mark of a temporary group's constituent groups, with
+// the priority and the protection of the temporary group.
+func regroupMark(temporary Group, requestor string) *TemporaryRegroup {
+	return &TemporaryRegroup{TGI: temporary.ID, Requestor: requestor, Constituents: temporary.TemporaryConstituents,
+		GroupPriority: temporary.GroupPriority, ProtectMedia: &temporary.ProtectMedia, ProtectFloor: &temporary.ProtectFloor}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.11.1: the priority and the protection in the marks of the constituent groups are those of the
+// temporary group's document, so a change of that document changes them. The caller holds groupDocs.mu.
+func (svc *service) updateRegroupMarksLocked(temporary Group) error {
+	for _, id := range temporary.TemporaryConstituents {
+		stored := svc.groupDocs.groups[id]
+		if stored == nil || stored.Deleted {
+			continue
+		}
+		group, err := parseGroupDocument(stored.XML)
+		if err != nil {
+			return err
+		}
+		if group.RegroupedBy == nil || group.RegroupedBy.TGI != temporary.ID {
+			continue
+		}
+		mark := regroupMark(temporary, group.RegroupedBy.Requestor)
+		if reflect.DeepEqual(mark, group.RegroupedBy) {
+			continue
+		}
+		group.RegroupedBy = mark
+		raw, err := svc.cfg.groupDocument(group, true)
+		if err != nil {
+			return err
+		}
+		doc := *stored
+		doc.XML, doc.Version = raw, stored.Version+1
+		if err := svc.saveDocumentLocked(&doc); err != nil {
+			return err
+		}
+		svc.groupDocs.groups[id] = &doc
 	}
-	return left.TGI == right.TGI && left.Requestor == right.Requestor && slices.Equal(left.Constituents, right.Constituents)
+	return nil
 }
 
 // ------------------------------------------------------------------------------
@@ -90,7 +129,7 @@ func (svc *service) changeGroup(id string, change func(group *Group) (status int
 	if !found || status != http.StatusOK || !changed {
 		return status
 	}
-	raw, err := groupDocument(group, true)
+	raw, err := svc.cfg.groupDocument(group, true)
 	if err != nil {
 		return http.StatusInternalServerError
 	}
@@ -255,8 +294,7 @@ func (svc *service) createTemporaryGroup(writer http.ResponseWriter, request *ht
 		writeXCAPError(writer, &xcapError{Status: http.StatusConflict, Element: "uniqueness-failure", Alt: []string{alt}})
 		return
 	}
-	mark := &TemporaryRegroup{TGI: group.ID, Requestor: claims.MCPTTID, Constituents: group.TemporaryConstituents,
-		ProtectMedia: &group.ProtectMedia, ProtectFloor: &group.ProtectFloor}
+	mark := regroupMark(group, claims.MCPTTID)
 	// Step d: every constituent group is checked.
 	steps := []map[string]any{}
 	for _, id := range group.TemporaryConstituents {
@@ -284,7 +322,7 @@ func (svc *service) createTemporaryGroup(writer http.ResponseWriter, request *ht
 		placed = append(placed, id)
 	}
 	result["steps"] = steps
-	document, err := groupDocument(group, true)
+	document, err := svc.cfg.groupDocument(group, true)
 	if err == nil {
 		svc.groupDocs.mu.Lock()
 		doc := &storedGroupDocument{ID: group.ID, Owner: claims.MCPTTID, Document: target.name, XML: document, Version: 1}
@@ -349,8 +387,27 @@ func (svc *service) tearDownTemporaryGroup(writer http.ResponseWriter, request *
 // TS 33.180 clause 5.7: keyGroup is a group as the GMS keys it: a temporary group's
 // members are those of its constituent groups, for every MC service: the MCPTT IDs, and
 // the MCVideo and MCData IDs of the constituents' MCVideo and MCData parts (TS 24.281
-// clause 4.7.1 and TS 24.282: an MCVideo or MCData server asks for its user's own ID).
+// clause 4.7.1 and TS 24.282: an MCVideo or MCData server asks for its user's own ID). TS 33.180 clause 7.3.5: "the
+// group-broadcast group ID is predefined and assigned a GMK", and the GMS gives a group's GMK to its members (clause
+// 7.3.1); the members of a group-broadcast group are its subordinate groups (TS 23.379 clause 10.6.2.5.2.1), so their
+// MCPTT members hold its GMK, besides its own members (who may start its calls).
 func (svc *service) keyGroup(original Group) Group {
+	if original.Type == "group-broadcast" {
+		out := original
+		out.Members = append([]string(nil), original.Members...)
+		for _, id := range original.SubordinateGroups {
+			subordinate, ok := svc.group(id)
+			if !ok {
+				continue
+			}
+			for _, member := range subordinate.Members {
+				if !slices.Contains(out.Members, member) {
+					out.Members = append(out.Members, member)
+				}
+			}
+		}
+		return out
+	}
 	if len(original.TemporaryConstituents) == 0 {
 		return original
 	}

@@ -1,8 +1,8 @@
 # Specifications followed
 
-The versions the OpenMCX code follows (docs/CODING_STYLE.md section 2.2). A file header names the specifications of
+The versions the OpenMCS code follows (docs/CODING_STYLE.md section 2.2). A file header names the specifications of
 that file; the versions are these unless the header says otherwise. The texts are the single source of truth of the
-specifications, the private repository [openMCX/ssot-specs](https://github.com/openMCX/ssot-specs), branch `v19`: one
+specifications, the private repository [openMCS/ssot-specs](https://github.com/openMCS/ssot-specs), branch `v19`: one
 version of each, its `specs.toml` listing the version, file and SHA-256 of each. The code, the conformance tests
 (openmcx-conformance-tests) and the conformance dashboard follow it. The tables below list the same versions:
 `python3 ../ssot-specs/tools/check.py --specs-md docs/SPECS.md` checks it. A version is changed in ssot-specs and
@@ -25,6 +25,7 @@ here in the same step.
 | TS 24.482 | MC services identity management | V19.1.0 | 2026-07 |
 | TS 24.483 | MC services management object | V19.2.0 | 2026-01 |
 | TS 24.484 | MC services configuration management | V19.6.0 | 2026-07 |
+| TS 24.545 | SEAL location management | V19.4.0 | 2026-02 |
 | TS 24.581 | MCVideo media plane control (transmission control) | V19.2.0 | 2026-08 |
 | TS 24.582 | MCData media plane control | V19.0.0 | 2025-10 |
 | TS 26.179 | MCPTT codecs and media handling | V19.0.0 | 2025-10 |
@@ -51,7 +52,8 @@ References to these are written in the same form but not yet checked against the
 
 | Specification | Title (short) |
 |---|---|
-| TS 24.545 | SEAL location management |
+| TS 33.310 | Network domain security; authentication framework (certificates, CRLs), V19.5.0 |
+| TS 33.203 | 3G security; access security for IP-based services (annexes N and O: SIP digest, TLS), V19.1.0 (2026-01, ETSI TS 133 203), not yet in ssot-specs |
 | TS 24.229 | IP multimedia call control based on SIP and SDP (IMS) |
 | TS 29.283 | Diameter data management applications |
 | TS 29.229 | Cx and Dx interfaces (Supported-Features AVP) |
@@ -68,6 +70,15 @@ References to these are written in the same form but not yet checked against the
 | TS 33.210 / TS 33.220 | Network domain security / generic bootstrapping architecture |
 | TS 23.289 | MC services over 5G system |
 | TS 23.003 | Numbering, addressing and identification |
+
+## OMA
+
+TS 24.282 clause 21 builds the MCData message store on this API (its reference [66]); the code cites it as
+`OMA NMS clause 6.8`. Its text is not in ssot-specs.
+
+| Specification | Title (short) | Version | Date |
+|---|---|---|---|
+| OMA-TS-REST_NetAPI_NMS | RESTful Network API for Network Message Storage | V1.0 Candidate (OMA-TS-REST_NetAPI_NMS-V1_0-20190528-C) | 2019-05 |
 
 ## IETF
 
