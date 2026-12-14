@@ -407,8 +407,7 @@ void McServer::service_authorization(const SipMessage &message, SipResponse &res
 //   steps 8 and 9: the settings are cached until the publication expires, and the answer is 200;
 //   step 10: <am-settings> is the client's current Answer-Mode Indication (its private calls, clauses 6.3.2.2.5.2 and
 //     6.3.2.2.6.2 step 5); step 10a: <multiplex-support> is kept with the binding; steps 11 and 12: the
-//     <selected-user-profile-index> is kept; this server holds one user profile per user (the one the CMS and, with
-//     MCPTT-2, the user database give), which is the active one whatever the index.
+//     <selected-user-profile-index> is kept and names the active user profile at the CMS (active_profile_query).
 // Not implemented: step 13, implicit affiliation from the user profile's <ImplicitAffiliations> (clause 9.2.2.2.15),
 // which the service authorisation (clause 7.3.3 step 13) does not do either.
 void McServer::service_settings_publish(const SipMessage &message, SipResponse &response) {
@@ -1500,6 +1499,11 @@ void McServer::invite_request(const SipMessage &message, User &user, SipResponse
     too_many_affiliations(response, user);
     return;
   }
+  if (!legs_.contains(message.dialog_id) && group_calls_exceeded(user, info)) {
+    response.status_code = 486;
+    response.headers = {{"Warning", warning_value(warn(Warning::max_group_calls))}};
+    return;
+  }
   // TS 24.379 clause 10.1.1.5.5: a call on a temporary group placed from a constituent group this server controls.
   if (!legs_.contains(message.dialog_id) && temporary_origin_request(message, user, info, response)) return;
   if (!legs_.contains(message.dialog_id) && user.peer.empty() && invite_to_controller(message, user, info, response))
@@ -1571,6 +1575,41 @@ std::optional<SipResponse> McServer::plain_reinvite(const SipMessage &message, c
   response.local_media = answer_media(*leg);
   event("session_refreshed", {{"user_id", user.id}, {"offer", offer.has_value()}});
   return response;
+}
+
+//------------------------------------------------------------------------------
+// Helper: the number of group calls the user takes part in, other than one on the given group: here, and those relayed
+// to another controlling function.
+std::size_t McServer::group_calls(const std::string &id, const std::string &except) const {
+  std::set<std::string> groups;
+  for (const auto &[dialog, leg] : legs_)
+    if (leg->user == id && leg->session && !leg->session->private_call && !leg->session->adhoc &&
+        !ended_here_.contains(dialog))
+      groups.insert(leg->session->group);
+  for (const auto &[dialog, relay] : relays_)
+    if (relay->user == id && !relay->ended && !relay->group.empty()) groups.insert(relay->group);
+  groups.erase(except);
+  return groups.size();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.1.3.1.1 step 5 (TS 24.281 clause 9.2.1.3.1.1): whether a served user's new group call goes over
+// <MaxSimultaneousCallsN6> of its profile ("group_call"."max_calls"; no limit without it). NOTE 3 (local policy): an
+// emergency or imminent peril call is an exception to the limit.
+bool McServer::group_calls_exceeded(const User &user, const McpttInfo &info) {
+  if (!user.peer.empty() || (info.session_type != "prearranged" && info.session_type != "chat") ||
+      info.emergency == true || info.imminent_peril == true)
+    return false;
+  const auto calls = group_calls(user.id, info.request_uri);
+  if (!calls) return false;
+  try {
+    const auto limit = user_profile(user.id).value("group_call", Json::object()).value("max_calls", 0u);
+    if (!limit || calls < limit) return false;
+    event("group_call_limit_reached", {{"user_id", user.id}, {"group_id", info.request_uri}, {"limit", limit}});
+    return true;
+  } catch (const std::exception &) {
+    return false; // no user profile: the procedures that need one refuse the request
+  }
 }
 
 //------------------------------------------------------------------------------

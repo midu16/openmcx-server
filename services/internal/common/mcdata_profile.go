@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 )
 
 // ------------------------------------------------------------------------------
@@ -38,7 +39,7 @@ import (
 // there.
 const (
 	mcdataProfileMIME = "application/vnd.3gpp.mcdata-user-profile+xml"
-	// <MaxTime1To1>: this system sets no time limit on a one-to-one communication; one day stands for none.
+	// <MaxTime1To1> has no value for "no limit": one day stands for none (max_time_1to1_ms 0).
 	mcdataMaxTime1To1 = "P1D"
 	// <MaxData1To1> is a positiveInteger; the largest value stands for no limit (max_data_1to1 0).
 	mcdataNoDataLimit = 4294967295
@@ -52,6 +53,7 @@ type mcdataProfileXML struct {
 	ProfileIndex int             `xml:"user-profile-index,attr"`
 	Status       bool            `xml:"Status"`
 	ProfileName  string          `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}       `xml:"Pre-selected-indication"`
 	Common       mcdataCommon    `xml:"Common"`
 	OnNetwork    mcdataOnNetwork `xml:"OnNetwork"`
 	Ruleset      *profileRuleset `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -61,14 +63,29 @@ type mcdataProfileXML struct {
 // TS 24.484 clause 10.3.2.1 item 8: the <Common> element.
 type mcdataCommon struct {
 	Index        string            `xml:"index,attr"`
-	UserAlias    struct{}          `xml:"UserAlias"`
+	UserAlias    *profileUserAlias `xml:"UserAlias,omitempty"` // profile_mandatory.go
 	UserID       profileEntry      `xml:"MCDataUserID"`
 	Organization string            `xml:"MissionCriticalOrganization"`
-	FileDist     struct{}          `xml:"FileDistribution"`
+	FileDist     mcdataFileDist    `xml:"FileDistribution"`
 	TxRx         mcdataTxRxControl `xml:"TxRxControl"`
 	GroupAlert   profileAlert      `xml:"GroupEmergencyAlert"`
 	OneToOne     *mcdataOneToOne   `xml:"One-to-One-Communication,omitempty"`
 	AnyExt       *locationURIExt   `xml:"anyExt,omitempty"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1 item 8 g: the <FileDistribution> element, with the users who may cancel a distribution
+// (added when the document is served, profile_mandatory.go).
+type mcdataFileDist struct {
+	Cancel []mcdataCancelEntry `xml:"FD-Cancel-List-Entry"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1 item 8 g i: one <FD-Cancel-List-Entry>: the MCData ID and its KMS.
+type mcdataCancelEntry struct {
+	Index string       `xml:"index,attr"`
+	ID    profileEntry `xml:"MCData-ID"`
+	KMS   profileEntry `xml:"MCData-ID-KMSURI"`
 }
 
 // ------------------------------------------------------------------------------
@@ -176,7 +193,7 @@ func mcdataProfileRights(user User) []profileRight {
 	}
 	add := func(ok bool, name string) {
 		if ok {
-			out = append(out, profileRight{mcdataProfileNS, name})
+			out = append(out, profileRight{space: mcdataProfileNS, name: name})
 		}
 	}
 	add(policy.TransmitData, "allow-transmit-data")
@@ -198,6 +215,7 @@ func mcdataProfileRights(user User) []profileRight {
 	add(policy.AdhocParticipation, "allow-adhoc-group-data-comn-participation")
 	add(policy.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	add(policy.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	add(policy.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
 	add(policy.AdhocAlert, "allow-activate-adhoc-group-emergency-alert")
 	add(policy.AdhocAlertCancel, "allow-cancel-adhoc-group-emergency-alert")
 	return out
@@ -211,7 +229,7 @@ func mcdataProfileRights(user User) []profileRight {
 // The <MCDataPrivateRecipient> <entry> (clause 10.3.2.7; TS 24.282 clauses 6.2.8.3.1.1 1)a), b) and 6.3.7.2.6): any
 // target ("LocallyDetermined") with emergency_private_any or several emergency_private_recipients (the schema holds
 // one; the server checks the list), the single recipient ("UsePreConfigured" with its MCData ID), else no target
-// ("UsePreConfigured" without a <uri-entry> value). This system has no off-network ProSe user: a zero <User-Info-ID>
+// ("UsePreConfigured" without a <uri-entry> value). This system has no off-network ProSe user: a zero <User-Info-ID> (6 octets, clause 10.3.2.6)
 // in the <ProSeUserID-entry> the schema requires stands for none.
 func mcdataEmergencyCallElement(policy *MCDataPolicy) profileElement {
 	name := func(local string) xml.Name { return xml.Name{Space: mcdataProfileNS, Local: local} }
@@ -235,7 +253,7 @@ func mcdataEmergencyCallElement(policy *MCDataPolicy) profileElement {
 		{XMLName: name("MCDataGroupInitiation"), Children: []profileElement{entry(initiation.EntryInfo, initiation.URI)}},
 		{XMLName: name("MCDataPrivateRecipient"), Children: []profileElement{entry(info, uri),
 			{XMLName: name("ProSeUserID-entry"), Attrs: []xml.Attr{{Name: xml.Name{Local: "index"}, Value: "0"}},
-				Children: []profileElement{{XMLName: name("User-Info-ID"), Text: "00"}}}}}}}
+				Children: []profileElement{{XMLName: name("User-Info-ID"), Text: "000000000000"}}}}}}}
 }
 
 // ------------------------------------------------------------------------------
@@ -287,6 +305,9 @@ func (svc *service) mcdataProfileXML(user User) mcdataProfileXML {
 		func(alias FunctionalAlias) []string { return alias.MCDataUsers })
 	if policy.MaxData1To1 > 0 {
 		doc.Common.TxRx.MaxData1To1 = int64(policy.MaxData1To1)
+	}
+	if policy.MaxTime1To1Ms > 0 {
+		doc.Common.TxRx.MaxTime1To1 = durationOf(policy.MaxTime1To1Ms)
 	}
 	if len(policy.AlertGroups) > 0 {
 		doc.Common.GroupAlert.Entry = groupInitiationEntry(policy.AlertGroups[0])
@@ -361,8 +382,9 @@ func mcdataProfileDocumentName(index int) string {
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 10.3.2.6: mcdataProfileConstraints are the validation constraints the schema does not express:
-// the XUI of the document URI and the document name, and the maximum of simultaneous service authorizations
-// (authorizationLimitConstraint).
+// the XUI of the document URI and the document name, the range of the priorities, the length of the ProSe identities, and
+// the maximum of simultaneous service authorizations (authorizationLimitConstraint). The
+// <Pre-selected-indication> concerns all the profiles of the user: preselectedConstraint.
 func mcdataProfileConstraints(raw []byte, xui, name string) error {
 	root, err := parseXMLTree(raw)
 	if err != nil {
@@ -375,6 +397,44 @@ func mcdataProfileConstraints(raw []byte, xui, name string) error {
 	if name != "mcdata-user-profile-"+index+".xml" {
 		return constraintFailure("The user profile document name does not comply with the format: 'mcdata-user-profile-<profile-index>.xml'")
 	}
+	var check func(node *xmlNode) error
+	check = func(node *xmlNode) error {
+		if node.Name.Space == mcdataProfileNS {
+			text := strings.TrimSpace(node.Text)
+			switch node.Name.Local {
+			case "RelativePresentationPriority":
+				if value, err := strconv.Atoi(strings.TrimPrefix(text, "+")); err != nil || value < 0 || value > 255 {
+					return constraintFailure("Priority value out of range")
+				}
+			case "DiscoveryGroupID":
+				if octets(text) != 3 {
+					return constraintFailure("Invalid Discovery Group ID")
+				}
+			case "ApplicationLayerGroupID":
+				if octets(text) != 3 {
+					return constraintFailure("Invalid Application Layer Group ID")
+				}
+			case "User-Info-ID":
+				if octets(text) != 6 {
+					return constraintFailure("Invalid User Info ID")
+				}
+			}
+		}
+		for _, childNode := range node.Children {
+			if err := check(childNode); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := check(root); err != nil {
+		return err
+	}
+	// A number the servers could not apply, which the schema's types let through.
+	var doc mcdataProfileXML
+	if err := xml.Unmarshal(raw, &doc); err != nil {
+		return constraintFailure("The document cannot be applied: " + err.Error())
+	}
 	return authorizationLimitConstraint(root)
 }
 
@@ -386,8 +446,17 @@ func (svc *service) mcdataProfileDocument(id string) ([]byte, int, int) {
 	if !ok || user.MCDataID == "" {
 		return nil, 0, http.StatusNotFound
 	}
+	if record, ok := svc.storedMCDataProfile(user); ok {
+		if record.Deleted {
+			return nil, user.profileIndex(), http.StatusNotFound
+		}
+		return record.XML, user.profileIndex(), http.StatusOK
+	}
 	// With the rights of an uploaded MCPTT user profile document (TS 24.484 clause 6.3.4.3).
-	doc := svc.mcdataProfileXML(svc.effectiveUser(user))
+	index := user.profileIndex()
+	choice := map[string]*int{mcpttProfileAUID: &index, mcdataProfileAUID: &index}
+	doc := svc.mcdataProfileXML(svc.effectiveUserWith(user, choice)).completed(svc, user)
+	doc.Preselected = svc.generatedPreselected(mcdataProfileAUID, user)
 	raw, err := xml.Marshal(doc)
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
@@ -409,6 +478,12 @@ func (svc *service) getMCDataProfile(writer http.ResponseWriter, request *http.R
 		return
 	}
 	raw, index, status := svc.mcdataProfileDocument(id)
+	if user, known := svc.siteUser("mcdata_id", id); known {
+		if further, ok := svc.furtherProfileNamed(mcdataProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, further, mcdataProfileMIME)
+			return
+		}
+	}
 	if status == http.StatusOK && request.PathValue("document") != mcdataProfileDocumentName(index) {
 		status = http.StatusNotFound
 	}
@@ -427,7 +502,7 @@ func (svc *service) checkMCDataProfileDocuments() error {
 		if user.MCDataID == "" {
 			continue
 		}
-		raw, err := xml.Marshal(svc.mcdataProfileXML(user))
+		raw, err := xml.Marshal(svc.mcdataProfileXML(user).completed(svc, user))
 		if err == nil {
 			err = schemaError(mcdataProfileSchema.validate(raw))
 		}

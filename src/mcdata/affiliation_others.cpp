@@ -594,7 +594,7 @@ SipResponse DataServer::negotiated_affiliation(const SipMessage &request, const 
   }
   const auto *served = by_id(target);
   if (!served) return refused(404);
-  if (!may_request_affiliation(mcdata_rights(originator))) return refused(403); // step 3
+  if (!may_recommend_affiliation(mcdata_rights(originator))) return refused(403); // step 3
   try {
     parts = seal_for(served->sip, std::move(parts));
   } catch (const CskExpired &error) {

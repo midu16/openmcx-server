@@ -132,6 +132,14 @@ ServiceSettings read_service_settings(std::string_view xml, std::string_view cli
 std::string cached_answer_mode(const ServedUser &user, std::int64_t now);
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.3 step 11 and clause 7.3.4 step 11 (TS 24.281 likewise, TS 24.282 clause 7.3.3 step 10): the
+// parameter "&profile_index=<index>" with which a server asks the CMS for a user it serves: the
+// <selected-user-profile-index> of the user's cached service settings identifies the active user profile. "" without
+// one (step 12: the CMS then takes the pre-selected profile).
+// user: the served user, nullptr for one this server does not serve.
+std::string active_profile_query(const ServedUser *user, std::int64_t now);
+
+//------------------------------------------------------------------------------
 // TS 24.379 clauses 10.1.1.3.2 steps 7 and 8 (prearranged group call) and 17.3.2.1.2 steps 7 and 8 (ad hoc group
 // call; TS 24.281 likewise): the Answer-Mode of a group call INVITE to a member, its cached Answer-Mode Indication;
 // "" (no Answer-Mode) for a member served by a peer server, whose terminating function decides by its own cache

@@ -139,11 +139,9 @@ void McServer::notify_documents(const std::string &dialog) {
       std::string current;
       bool exists = true;
       if (service_down("gms")) continue;
-      const auto &common = cfg_.at("common");
       HttpResponse reply;
       try {
-        reply = http_.request("GET", common.at("gms").get<std::string>() + "/internal/group?id=" + url_encode(group),
-                              {}, {}, common.at("client_id"), common.at("secret"));
+        reply = group_answer(group);
       } catch (const std::exception &) {
         // Status 0 stays: the GMS counts as failed below.
       }
@@ -156,7 +154,7 @@ void McServer::notify_documents(const std::string &dialog) {
       else if (reply.status != 200)
         continue;
       else
-        current = reply.json().value("document_etag", std::string{});
+        current = reply.headers.contains("etag") ? reply.headers.at("etag") : std::string{}; // RFC 4825 section 8.5
       if (!exists) {
         if (!last.empty()) changes.emplace_back(group, last, ""); // the document was removed
         last.clear();

@@ -16,9 +16,10 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
-// TS 24.484: the user profile of an MCPTT (or MCVideo) ID from the configuration management server.
+// TS 24.484: the active user profile of an MCPTT (or MCVideo) ID from the configuration management server.
 Json McServer::user_profile(const std::string &id) {
-  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id));
+  auto profile = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(id) +
+                                     active_profile_query(served_by_id(users_, id, false), std::time(nullptr)));
   if (profile.value(svc_.id_claim, "") != id) throw std::runtime_error("user profile unavailable");
   return service_user_profile(std::move(profile), id);
 }
@@ -121,6 +122,11 @@ std::optional<std::string> McServer::protected_callee_refusal(const User &callee
 // the initiator leaves, and no floor protection or required members.
 Json McServer::private_call_policy() const {
   auto policy = cfg_.at(svc_.name).value("private_call", Json::object());
+  // TS 24.484 clause 8.4.2.7 items 3 and 4 (MCVideo clause 9.4.2.7 item 18 f)): the hang time and the maximum duration
+  // of the service configuration document, in place of the server's own.
+  const auto settings = call_settings();
+  if (settings.contains("private_hang_ms")) policy["inactivity_timeout_ms"] = settings["private_hang_ms"];
+  if (settings.contains("private_max_ms")) policy["maximum_duration_ms"] = settings["private_max_ms"];
   policy["minimum_participants"] = 2;
   policy["end_when_initiator_leaves"] = true;
   policy["protect_floor"] = false;
@@ -390,6 +396,7 @@ std::optional<SipResponse> McServer::private_call_emergency(const SipMessage &me
   }
   priority.emergency = true;
   priority.emergency_users.insert(user.id);
+  priority.emergency_deadline = private_emergency_deadline();
   if (info.alert == true) {
     const auto location = message_location(message);
     if (!location) return reject(403, "emergency alert requires an Emergency location report");
@@ -433,6 +440,13 @@ std::optional<SipResponse> McServer::private_call_media_refusal(const SipMessage
   if (!message.remote_media) return reject(488);
   if (const auto refusal = protected_private_refusal(user, *message.remote_media, first_to_answer))
     return reject(488, *refusal);
+  // TS 24.484 clause 8.3.2.7 tables 22 and 23: the originating participating function lets a user protect the media and
+  // the floor control of private calls unless the profile denies it; a protected call here protects both.
+  if (message.remote_media->protected_media && user.peer.empty()) {
+    const auto policy = user_profile(user.id).value("private_call", Json::object());
+    if (private_policy_flag(policy, "deny_media_protection") || private_policy_flag(policy, "deny_floor_protection"))
+      return reject(403, warn(Warning::function_not_allowed, "user authorisation: protected private call not authorized"));
+  }
 
   // TS 33.180 clause 5.2.8.2.3 and annex D.4: a PCK keyed to a KMS that does not key the callee
   // is answered 488 with a KMS Redirect Response naming the one that does.
@@ -575,6 +589,16 @@ McServer::make_private_session(const SipMessage &message, const User &user, cons
   // TS 24.379 clause 11.1.2.4.2 and TS 24.281 clause 10.2.3: an offer without a media plane control
   // channel asks for a private call without floor (or transmission) control.
   session->no_media_control = message.remote_media->control == MediaControl::none;
+  for (const auto &id : session->members) {
+    try {
+      const auto *served = by_id(id);
+      if (served && served->peer.empty() &&
+          private_policy_flag(user_profile(id).value("private_call", Json::object()), "override_transmission"))
+        session->transmission_override.insert(id);
+    } catch (const std::exception &) {
+      // No user profile: no right.
+    }
+  }
   return session;
 }
 
@@ -849,8 +873,9 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
 bool McServer::private_resource_priority_allowed(const SipMessage &message, const PriorityState &state,
                                                  bool emergency_requested) const {
   const auto requested = std::string(get_header(message.headers, "Resource-Priority"));
-  if (requested.empty()) return true;
   const auto values = service_resource_priority();
+  // Without provisioned values a client's header cannot be judged (it may have the values of an earlier document).
+  if (requested.empty() || values.empty()) return true;
   if (requested == values.value("emergency", std::string{})) return emergency_requested || state.emergency;
   return requested == values.value("normal", std::string{});
 }
@@ -920,6 +945,7 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
     if (!authorize_emergency_private(policy, peer))
       return reject(
           403, warn(Warning::function_not_allowed, "user authorisation: emergency private call not authorized"), true);
+    if (!next.emergency) next.emergency_deadline = private_emergency_deadline();
     next.emergency = true;
     next.emergency_users.insert(user.id);
     if (info.alert == true) {
@@ -942,6 +968,7 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
           true);
     next.emergency = false;
     next.emergency_users.clear();
+    next.emergency_deadline = 0;
     if (info.alert == false) {
       const auto origin = info.originated_by.empty() ? user.id : info.originated_by;
       if (private_policy_flag(policy, "alert_cancel")) {
@@ -954,6 +981,45 @@ std::optional<SipResponse> McServer::private_priority_request(const SipMessage &
     }
   }
   return std::nullopt;
+}
+
+//------------------------------------------------------------------------------
+// The end of the in-progress emergency state of a private call that starts now: <private-cancel-timeout> of the
+// service configuration document (TS 24.484 clause 8.4.2.7 item 1 of <on-network>); 0, no end, without it.
+std::uint64_t McServer::private_emergency_deadline() const {
+  const auto limit = call_settings().value("private_emergency_ms", 0u);
+  return limit ? monotonic_ms() + limit : 0;
+}
+
+//------------------------------------------------------------------------------
+// The in-progress emergency state of a private call reached its time limit (private_emergency_deadline): the call goes
+// on as a normal one, and each party is told in a re-INVITE as of a cancellation by the other (TS 24.379 clause
+// 11.1.1.4.6).
+void McServer::expire_private_emergency(Session &session) {
+  auto &state = session.priority;
+  state.emergency = false;
+  state.emergency_users.clear();
+  state.emergency_deadline = 0;
+  session.normal_since = monotonic_ms();
+  event("private_emergency_timer_expired", {{"session_uri", session.uri}});
+  std::vector<SipHeader> headers;
+  try {
+    headers = priority_headers(cfg_.at(svc_.name), state);
+  } catch (const std::exception &error) {
+    event("priority_notification_retry", {{"reason", error.what()}});
+  }
+  for (const auto &leg : session_legs(session)) {
+    if (!leg->active) continue;
+    McpttInfo change;
+    change.session_type = "private";
+    change.request_uri = leg->user;
+    change.calling_user = leg->user == session.initiator ? session.private_request.target : session.initiator;
+    change.emergency = false;
+    const auto keep = leg->priority_notification_pending ? 1u : 0u;
+    while (leg->priority_notifications.size() > keep) leg->priority_notifications.pop_back();
+    leg->priority_notifications.push_back({std::move(change), headers});
+    send_priority_notification(leg);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -1138,9 +1204,10 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   PriorityState next = state;
   if (auto refused = private_priority_request(message, user, info, *session, response, next, correction))
     return *refused;
+  const auto requested_priority = std::string(get_header(message.headers, "Resource-Priority"));
   if (!private_resource_priority_allowed(message, state, *info.emergency) ||
-      (!*info.emergency && std::string(get_header(message.headers, "Resource-Priority")) ==
-                               service_resource_priority().value("emergency", std::string{})))
+      (!*info.emergency && !requested_priority.empty() &&
+       requested_priority == service_resource_priority().value("emergency", std::string{})))
     return reject(403, warn(Warning::function_not_allowed, "Resource-Priority not authorized by call state"));
   std::vector<SipHeader> headers;
   try {

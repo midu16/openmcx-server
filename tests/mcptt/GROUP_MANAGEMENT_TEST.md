@@ -9,13 +9,15 @@ Back to the [test index by call type](../MCPTT_TEST.md).
 | Procedure | Behavior | Reference |
 |---|---|---|
 | Documents | A group document lives in the users tree of the XUI that created it (`org.openmobilealliance.groups/users/{XUI}/{document}`), and is also addressed by its group ID (`global/byGroupID/{group}`). The groups of the site configuration are the initial documents, with no owner. Documents persist in the GMS data volume. | §7.2.10.2, RFC 4825 |
+| Content | Each member's `<entry>` has the MCPTT ID in `uri` and, for a member of the group's MCVideo or MCData part, the `<mcvideo-mcvideo-id>` or `<mcdata-mcdata-id>`. `<supported-services>` names MCPTT (with `<mcptt-speech>`), MCVideo (with `<mcvideo-video-media>`) and the MCData services the group supports (SDS, FD). What has no standard element is in the private `<configuration>` ([limits](../../docs/LIMITATIONS.md)). Checked by `tests/integration/gms_conformance_scenario.py`. | §7.2.2, §7.2.8 |
 | Creation | HTTP PUT in the requester's own users tree, by a user whose profile allows group creation. A group ID already in use, or outside the provider's domain, is refused 409 with a `<uniqueness-failure>` offering an `<alt-value>`. | §6.3.2 |
 | Changes | Replace or delete the document; create, replace, fetch or delete an element or an attribute through a node selector (`~~`, with position and attribute predicates, `@attribute`, `namespace::*` and `xmlns()` bindings). If-Match is honoured (412), and each change must leave a document that conforms to the schema and the constraints (see [schema validation](#schema-validation)). The group ID and the regrouped state cannot be changed, and a regrouped group's document cannot be deleted. | §6.3.4 to §6.3.12, §7.2.7 |
 | Authorization | The owner of the users tree may change its documents. Others may change a document only under the provider's policy: the user profile's `group_management` (`create`, and `manage` naming groups or `*`). Everyone else reads what §7.2.12 allows: the owner and managers the whole document; a member the document with its own entry, or with the whole list when `<on-network-allow-getting-member-list>` is granted. | §7.2.12 |
+| Retrieval without members | HTTP POST of a GMOP `<get-excluding-memberlist>` at the group ID or at the users tree address. Who may read the document gets it without `<list>`. | §6.3.16 |
 | Change tracking | Every change bumps the group's version. The servers read the version and the document's entity tag from the GMS. | |
 | Subscriptions | The MCPTT server is the SIP front of the GMS, and its PSI serves as both the subscription proxy PSI and the PSI for accessing documents. A client SUBSCRIBEs `Event: xcap-diff` with its access token (mcptt-info) and a resource list of group document references. A member is admitted (§7.2.12); anyone else is refused 403. The first NOTIFY carries the entity tag of every document. Later NOTIFYs carry each change (`previous-etag` and `new-etag`) and each removal (`previous-etag` only). The subscription ends at its expiry or when unsubscribed (Expires 0). | §6.3.13.2.1, §6.3.13.3.2.2 |
 | MCS server subscriptions | The MCData server subscribes, as an MCS server, to the document of each group it reads: one SUBSCRIBE per group to the MCPTT server's PSI, with a resource list naming the group document and `P-Asserted-Service` of the MCPTT ICSI. The SIP core asserts the MCData server's PSI, which the MCPTT server accepts from `mcptt.mcs_servers` for any group of the system. The MCData server keeps the documents of its active subscriptions and drops one when a NOTIFY names it, then reads it again when it next needs it. | §6.3.13.2.2 |
-| Content server | The content server reads the GMS's current view of this system's groups (`/internal/group`) for reception control, so a group created or changed with XCAP counts; the site configuration answers only when the GMS cannot be reached. | §6.3.2 to §6.3.12 |
+| Content server | The content server reads this system's groups from the GMS, as the MCData server it belongs to (TS 24.481 §6.3.3.2.3), for reception control, so a group created or changed with XCAP counts; the site configuration answers only when the GMS cannot be reached. | §6.3.2 to §6.3.12 |
 | Service configuration | Each client subscribes, after its service authorization, to its own user profile document through the CMS's subscription proxy function: a SUBSCRIBE `Event: xcap-diff` to its MCPTT server's PSI with its access token and a resource list naming `org.3gpp.mcptt.user-profile/users/{MCPTT ID}/mcptt-user-profile-{index}.xml`. A user may follow only its own profile (403). The front reads the document's entity tag from the CMS every 2 s and notifies a change; the client reads the profile again. An administrator (`config_management`) may read and replace another user's profile document with XCAP PUT (If-Match honoured, MIME type `application/vnd.3gpp.mcptt-user-profile+xml`); the CMS validates it (see [schema validation](#schema-validation)), stores it in its data directory and serves it from then on. | TS 24.484 V19.4.0 §6.3.13, §6.3.3, §6.3.4 |
 | Schema validation | See [schema validation](#schema-validation). | RFC 4825 §8.2.5, TS 24.481 §7.2.4, §7.2.7, §7.3.3, TS 24.484 §8.3.2.3, §8.3.2.6 |
 
@@ -102,6 +104,9 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =gr
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =service-config
 ```
 
+The `group-management` lab has a KMS: `group-create` writes no protection elements, and a group without them is protected
+(TS 24.481 §7.2.8), so the MCPTT server needs keys to serve it.
+
 `--group-management` gives these rights:
 
 | System | User | Rights |
@@ -147,6 +152,10 @@ server backs off from a common service that does not answer for 10 s, so the doc
 while that service restarts. CFG-03 and CFG-04 revoke a right by setting its `<cp:actions>` element to false.
 
 ### Service configuration (SC-01 to SC-05)
+
+The `stored-settings` lab (`--private-call --priority --protected --mcdata --mcvideo --group-management`) runs
+`stored_settings_scenario.py`: ST-01 to ST-10 store a document with one setting changed and measure its effect on a call;
+ST-11 to ST-14 store a second user profile, which the client selects (the list is in the script's header).
 
 The `service-config` lab (`--private-call --mcdata --mcvideo --group-management`) runs `service_config_scenario.py`:
 the servers follow their service configuration documents (TS 24.484 V19.6.0 §6.3.13.2.3, §6.3.3.2.3) while client-a,

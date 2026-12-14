@@ -25,21 +25,49 @@ std::string service_config_auid(const ServiceProfile &svc) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.8, 9.4.2.8 and 10.4.2.8: "service-config.xml", "mcvideo-service-config.xml" and
+// "mcdata-service-config.xml".
+std::string service_config_document_name(std::string_view auid) {
+  if (auid == "org.3gpp.mcvideo.service-config") return "mcvideo-service-config.xml";
+  if (auid == "org.3gpp.mcdata.service-config") return "mcdata-service-config.xml";
+  return "service-config.xml";
+}
+
+//------------------------------------------------------------------------------
 Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
   // The document's namespace is the service's (parse_service_floor_control and parse_mcdata_file_availability check
   // it for MCPTT and MCData; MCVideo by its server protection element below).
+  // A document without <on-network>, or an MCData one without its <anyExt>, has no resource priorities: no values then.
   const auto priorities = parse_service_resource_priorities(xml);
   const auto protection = parse_service_protection(xml);
   if (svc.service == Service::mcvideo && xml.find("urn:3gpp:ns:mcvideoServiceConfig:1.0") == std::string_view::npos)
     throw std::invalid_argument("not an MCVideo service configuration document");
-  Json out{{"resource_priority",
-            {{"emergency", priorities.at("emergency")},
-             {"imminent", priorities.at("imminent")},
-             {"imminent_peril", priorities.at("imminent")},
-             {"normal", priorities.at("normal")}}},
+  Json levels = Json::object();
+  for (const auto &[level, value] : priorities) levels[level] = value;
+  if (levels.contains("imminent")) levels["imminent_peril"] = levels["imminent"];
+  Json out{{"resource_priority", std::move(levels)},
            {"signalling_protection",
             {{"confidentiality", protection.confidentiality}, {"integrity", protection.integrity}}},
            {"protection_between_servers", {{"allow_signalling", protection.between_servers}}}};
+  // The values a document sets replace the server's own (call_settings); one it does not have leaves them.
+  const auto calls = parse_service_call_settings(xml);
+  Json settings = Json::object();
+  const auto setting = [&](const char *name, const auto &value) {
+    if (value) settings[name] = *value;
+  };
+  setting("private_hang_ms", calls.private_hang_ms);
+  setting("private_max_ms", calls.private_max_ms);
+  // A zero length would end each emergency as it starts: read as not set.
+  if (calls.private_emergency_ms.value_or(0)) setting("private_emergency_ms", calls.private_emergency_ms);
+  if (calls.group_emergency_ms.value_or(0)) setting("group_emergency_ms", calls.group_emergency_ms);
+  setting("adhoc_hang_ms", calls.adhoc_hang_ms);
+  setting("adhoc_max_ms", calls.adhoc_max_ms);
+  setting("priority_levels", calls.priority_levels);
+  // A retransmission timer of zero, or no transmission at all, is read as not set (T2 and C2 may be zero: no repeats).
+  auto timers = calls.transmission_timers;
+  std::erase_if(timers, [](const auto &timer) { return !timer.second && timer.first != "t2" && timer.first != "c2"; });
+  if (!timers.empty()) settings["transmission_timers"] = timers;
+  out["call_settings"] = std::move(settings);
   if (svc.service == Service::mcptt) {
     out["protection_between_servers"]["allow_floor_control"] = protection.between_servers_control;
     const auto floor = parse_service_floor_control(xml);
@@ -52,7 +80,7 @@ Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
     out["protection_between_servers"]["allow_transmission_control"] = protection.between_servers_control;
   } else {
     const auto availability = parse_mcdata_file_availability(xml);
-    out["default_file_availability_s"] = availability.default_s;
+    if (availability.default_s) out["default_file_availability_s"] = *availability.default_s;
     out["max_file_availability_s"] = availability.max_s.value_or(max_expires_s);
   }
   return out;
@@ -65,7 +93,7 @@ std::string service_config_subscription_uri(const std::string &cms_psi, const Se
 
 //------------------------------------------------------------------------------
 bool xcap_diff_names_service_config(std::string_view body, const ServiceProfile &svc) {
-  const auto wanted = service_config_auid(svc) + "/global/" + service_config_document_name;
+  const auto wanted = service_config_auid(svc) + "/global/" + service_config_document_name(service_config_auid(svc));
   for (auto at = body.find("<document"); at != std::string_view::npos; at = body.find("<document", at + 1)) {
     const auto end = body.find('>', at);
     const auto element = body.substr(at, end == std::string_view::npos ? std::string_view::npos : end - at);
@@ -186,7 +214,7 @@ void ServiceConfigClient::retrieve(std::uint64_t now) {
   const bool known = !values_.is_null();
   const auto &common = cfg_.at("common");
   const auto uri = common.at("cms").get<std::string>() + "/xcap-root/" + service_config_auid(svc_) + "/global/" +
-                   service_config_document_name;
+                   service_config_document_name(service_config_auid(svc_));
   ++retrievals_;
   try {
     std::map<std::string, std::string> headers{{"Accept", "application/vnd.3gpp." + std::string(svc_.name) +

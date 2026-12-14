@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -50,6 +51,7 @@ type profileXML struct {
 	ProfileIndex int               `xml:"user-profile-index,attr"`
 	Status       bool              `xml:"Status"`
 	ProfileName  string            `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}         `xml:"Pre-selected-indication"`
 	Common       profileCommon     `xml:"Common"`
 	OnNetwork    *profileOnNetwork `xml:"OnNetwork,omitempty"`
 	Ruleset      *profileRuleset   `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -59,7 +61,9 @@ type profileXML struct {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 8: the <Common> element.
 type profileCommon struct {
-	Index       string              `xml:"index,attr"`
+	Index string `xml:"index,attr"`
+	// Added when the document is served (profile_mandatory.go).
+	UserAlias   *profileUserAlias   `xml:"UserAlias,omitempty"`
 	MCPTTUserID profileEntry        `xml:"MCPTTUserID"`
 	PrivateCall *profilePrivateCall `xml:"PrivateCall,omitempty"`
 	GroupCall   profileGroupCall    `xml:"MCPTT-group-call"`
@@ -226,11 +230,13 @@ func (list *privateCallList) uris() []string {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 10: the <OnNetwork> element.
 type profileOnNetwork struct {
-	Index             string               `xml:"index,attr"`
-	GroupInfo         *profileEntryList    `xml:"MCPTTGroupInfo,omitempty"`
-	MaxAffiliationsN2 int                  `xml:"MaxAffiliationsN2,omitempty"`
-	EmergencyAlert    *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
-	AnyExt            *profileOnNetworkExt `xml:"anyExt,omitempty"`
+	Index             string            `xml:"index,attr"`
+	GroupInfo         *profileEntryList `xml:"MCPTTGroupInfo,omitempty"`
+	MaxAffiliationsN2 int               `xml:"MaxAffiliationsN2,omitempty"`
+	// Added when the document is served (profile_mandatory.go).
+	MaxTransmissionsN7 int                  `xml:"MaxSimultaneousTransmissionsN7,omitempty"`
+	EmergencyAlert     *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
+	AnyExt             *profileOnNetworkExt `xml:"anyExt,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -434,8 +440,15 @@ var release13Actions = map[string]bool{
 }
 
 // ------------------------------------------------------------------------------
-// Helper: profileRight is a granted right: an element name in a namespace.
-type profileRight struct{ space, name string }
+// Helper: profileRight is a right: an element name in a namespace, "true" unless it is denied.
+type profileRight struct {
+	space, name string
+	denied      bool
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the element's value.
+func (right profileRight) text() string { return strconv.FormatBool(!right.denied) }
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 11: profileRights lists the rights a user's configuration grants, as elements of
@@ -445,7 +458,7 @@ func profileRights(user User) []profileRight {
 	add := func(space string) func(bool, string) {
 		return func(ok bool, name string) {
 			if ok {
-				out = append(out, profileRight{space, name})
+				out = append(out, profileRight{space: space, name: name})
 			}
 		}
 	}
@@ -472,6 +485,13 @@ func profileRights(user User) []profileRight {
 		mcptt(private.IncomingAny, "allow-to-receive-private-call-from-any-user")
 		mcptt(private.AmbientRemote, "allow-request-remote-initiated-ambient-listening")
 		mcptt(private.AmbientLocal, "allow-request-locally-initiated-ambient-listening")
+		mcptt(private.OverrideTransmission, "allow-override-of-transmission")
+		if private.DenyMediaProtection {
+			out = append(out, profileRight{profileNS, "allow-private-call-media-protection", true})
+		}
+		if private.DenyFloorProtection {
+			out = append(out, profileRight{profileNS, "allow-private-call-floor-control-protection", true})
+		}
 	}
 	if adhoc := user.AdhocCall; adhoc != nil {
 		mcptt(adhoc.Allow, "allow-adhoc-group-call")
@@ -502,6 +522,8 @@ func profileRights(user User) []profileRight {
 	mcptt(user.TriggerRemoteFloorRequest, "allow-trigger-remote-floor-request")
 	mcptt(user.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	mcptt(user.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	mcptt(user.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
+	mcptt(user.AliasManagement, "allow-create-delete-user-alias")
 	if mcdataPolicy := user.MCData; mcdataPolicy != nil {
 		mcdata := add(mcdataProfileNS)
 		mcdata(mcdataPolicy.TransmitData, "allow-transmit-data")
@@ -551,7 +573,7 @@ func profileRulesetOf(user User) *profileRuleset {
 func rulesetOf(rights []profileRight, space string, direct map[string]bool) *profileRuleset {
 	var items, extension []profileElement
 	for _, right := range rights {
-		element := profileElement{XMLName: xml.Name{Space: right.space, Local: right.name}, Text: "true"}
+		element := profileElement{XMLName: xml.Name{Space: right.space, Local: right.name}, Text: right.text()}
 		if right.space == space && !direct[right.name] {
 			extension = append(extension, element)
 		} else {
@@ -598,6 +620,23 @@ func (rs *profileRuleset) granted(space, extNS string) map[string]bool {
 }
 
 // ------------------------------------------------------------------------------
+// Helper: whether an <actions> element of the rules, or of their <anyExt> (both in space), is "false", and none is
+// "true".
+func (rs *profileRuleset) denied(space, name string) bool {
+	if rs == nil || rs.granted(space, space)[name] {
+		return false
+	}
+	var find func([]profileElement) bool
+	find = func(items []profileElement) bool {
+		return slices.ContainsFunc(items, func(element profileElement) bool {
+			return element.XMLName.Space == space &&
+				(element.XMLName.Local == name || element.XMLName.Local == "anyExt" && find(element.Children))
+		})
+	}
+	return slices.ContainsFunc(rs.Rules, func(rule profileRule) bool { return find(rule.Actions.Items) })
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1: the MCPTT user profile document built from a user's configuration: identity, private
 // call lists, groups, N2 limit, emergency recipients and granted rights.
 func userProfileXML(user User) profileXML {
@@ -612,6 +651,7 @@ func userProfileXML(user User) profileXML {
 		doc.Common.GroupCall.Emergency.Entry = groupInitiationEntry(groupCall.EmergencyGroup)
 		doc.Common.GroupCall.Imminent.Entry = groupInitiationEntry(groupCall.ImminentGroup)
 		doc.Common.GroupCall.Alert.Entry = groupInitiationEntry(groupCall.AlertGroup)
+		doc.Common.GroupCall.MaxCallsN6 = max(groupCall.MaxCalls, 1)
 	}
 	on := &profileOnNetwork{Index: "0", MaxAffiliationsN2: user.MaxAffiliations}
 	if len(user.Groups) > 0 {
@@ -688,8 +728,8 @@ func (doc profileXML) mcpttID() string {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.6: profileConstraints are the validation constraints that the schema does not express,
 // checked after it (RFC 4825 section 8.2.5). xui is the XUI of the document URI and name the document name the
-// document is stored under, mcptt-user-profile-<profile-index>.xml (this CMS keeps one document per user, so
-// <Pre-selected-indication> is optional, clause 8.3.2.6).
+// document is stored under, mcptt-user-profile-<profile-index>.xml (the
+// <Pre-selected-indication>, which concerns all the profiles of the user: preselectedConstraint).
 func profileConstraints(raw []byte, xui, name string) error {
 	root, err := parseXMLTree(raw)
 	if err != nil {
@@ -761,9 +801,9 @@ func octets(hexText string) int {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 8.3.2.1 item 8: the user profile document the CMS serves, with the system's
+// TS 24.484 clause 8.3.2.1 item 8: the user profile document of the configuration, with the system's
 // <MissionCriticalOrganization> (item 8g) and the <LocationUserProfileURI> of the user's location user configuration
-// data document (clause 7.4.1.2).
+// data document (clause 7.4.1.2). The CMS serves it with the mandatory elements added (completed, profile_mandatory.go).
 func (svc *service) servedProfileXML(user User) profileXML {
 	doc := userProfileXML(user)
 	// Item 10 g ii: the functional aliases whose <mcptt-user-list> names the user (TS 24.379 clause 9A.2.2.2.3 step
@@ -787,7 +827,7 @@ func (svc *service) servedProfileXML(user User) profileXML {
 // generates from its configuration.
 func (svc *service) checkProfileDocuments() error {
 	for _, user := range svc.cfg.Users {
-		raw, err := xml.Marshal(svc.servedProfileXML(user))
+		raw, err := xml.Marshal(svc.servedProfileXML(user).completed(user))
 		if err == nil {
 			err = schemaError(userProfileSchema.validate(raw))
 		}

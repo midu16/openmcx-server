@@ -24,6 +24,18 @@ namespace mcx {
 Json common_document(const HttpClient &http, const Json &common, const std::string &role, const std::string &path);
 
 //------------------------------------------------------------------------------
+// TS 24.481 clauses 5.2A, 6.2.4 and 6.3.3.2.3: the answer of the GMS to this MCS server's HTTP GET of a group document
+// by its group ID (the XCAP URI of clause 7.2.10.2). As an HTTP client in a network entity the server names itself in
+// the X-3GPP-Asserted-Identity header field (TS 24.482 annex A.2.1.3), by its public service identity, which the GMS
+// has in its authorized MCS server list (clause 6.2.5.1); the server's credentials let the GMS trust it.
+HttpResponse group_document_response(const HttpClient &http, const Json &common, const std::string &identity,
+                                     const std::string &group);
+
+//------------------------------------------------------------------------------
+// Helper: the group read from that answer (parse_group_document); throws when the GMS does not give the document.
+Json group_from(const HttpResponse &response);
+
+//------------------------------------------------------------------------------
 // TS 33.180 annex B.11.2: the MC server's check of access tokens (RFC 7519) against IdMS's JWKS (oidc_jwks), fetched
 // at the first token and again for a token of a key it does not hold (IdMS has a new key), at most once a minute.
 // The configuration's "common" section names the issuer ("issuer", by default "idms") and the MC servers' audience

@@ -111,7 +111,8 @@ protected:
   struct PriorityState {
     bool emergency = false, imminent = false;
     std::set<std::string> emergency_users, imminent_users, alerts;
-    std::uint64_t emergency_deadline = 0;
+    // The ends of the in-progress emergency and imminent peril states, 0 without one.
+    std::uint64_t emergency_deadline = 0, imminent_deadline = 0;
     Json profile = Json::object();
     std::map<std::string, EmergencyLocation> alert_locations;
   };
@@ -124,6 +125,9 @@ protected:
     // never collide with a group URI; target is the called MCPTT ID.
     std::string group, uri, initiator;
     bool private_call = false;
+    // The participants of a private call whose profile lets them override the other's transmission
+    // (<allow-override-of-transmission>, TS 24.484 clause 8.3.2.7).
+    std::set<std::string> transmission_override;
     PrivateCallRequest private_request;
     // First-to-answer call (TS 24.379 clause 11.1.1): every permitted invitee rings;
     // the first to answer becomes private_request.target and the others are
@@ -645,6 +649,8 @@ protected:
     // A group the user was implicitly affiliated to for this call (TS 24.379 clause 9.2.2.2.12).
     std::string implicit_group;
     bool ended = false;
+    // The group of a relayed group call, empty for another call (group_calls).
+    std::string group;
     // T12: an ambient listening or viewing call relayed for its listened-to or
     // viewed-to user, whom a call request controlled elsewhere may take away
     // (TS 24.379 clause 11.1.6.4.3, TS 24.281 clause 15.4.3); what waits for its release.
@@ -925,6 +931,8 @@ protected:
                                        signalling_protection_ = protection;
                                      }}};
 
+  // The call settings the service configuration document has (TS 24.484 clauses 8.4.2.7 and 9.4.2.7).
+  Json call_settings() const { return service_config_.value("call_settings", Json::object()); }
   Json service_resource_priority() const { return service_config_.value("resource_priority", Json::object()); }
 
   // TS 24.379 clauses 6.6.2.3.2 and 6.6.3.3.2 (TS 24.281 likewise): the signalling protection of the service
@@ -937,6 +945,11 @@ protected:
   Json internal(const std::string &role, const std::string &path) {
     return common_document(http_, cfg_.at("common"), role, path);
   }
+  // TS 24.481 clause 6.3.3.2.3: the GMS's answer to the GET of a group document, and the group it describes.
+  HttpResponse group_answer(const std::string &group) const {
+    return group_document_response(http_, cfg_.at("common"), cfg_.at(svc_.name).at("service_uri"), group);
+  }
+  Json gms_group(const std::string &group) const { return group_from(group_answer(group)); }
 
   User &authenticated(const SipMessage &message);
   User &peer_requester(const SipMessage &message, const std::string &peer);
@@ -1537,6 +1550,11 @@ protected:
   bool adhoc_auto_commencement(const Session &session) const;
 
   unsigned session_policy_timeout(const char *key, unsigned fallback) const;
+  unsigned emergency_time_limit(const Json &policy) const;
+  std::uint64_t private_emergency_deadline() const;
+  void expire_private_emergency(Session &session);
+  std::size_t group_calls(const std::string &id, const std::string &except) const;
+  bool group_calls_exceeded(const User &user, const McpttInfo &info);
 
   std::string adhoc_group_identity() const;
 

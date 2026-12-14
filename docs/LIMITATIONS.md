@@ -35,6 +35,14 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   a server or the GMS obtains one or which identity it names; OpenMCS makes each a confidential OAuth client of the
   IdMS that obtains its token with the client credentials grant (RFC 6749 section 4.4), with its public service
   identity (the GMS URI) as subject. A KMS of another vendor serves them if it accepts such tokens of the IdMS.
+- **Site without a KMS.** A server without a `security` section has no keys. This mode is for development and simple labs;
+  a system by the specifications has a KMS (TS 22.280 R-5.12-011, TS 23.280 clause 7.4.2.2.8, and the `<kms>` of
+  TS 24.484 clause 7.2.2.1). A group is protected unless its document sets its protection elements to "false" (TS 24.481
+  clause 7.2.8), so in this mode each group must set them all to "false", for MCPTT `<protect-media>` and
+  `<protect-floor-control-signalling>`. Without keys the MCPTT server refuses calls on, and subscriptions to the document
+  of, any other group. The Linux client's `group-create` writes no such elements. Signalling protection is "true" when a
+  service configuration document does not say otherwise (TS 24.484 clauses 8.4.2.7, 9.4.2.7 and 10.4.2.7), so in this mode
+  each must have an `<on-network>` with `<signalling-protection>` set to "false": without it no user can sign in.
 - **KMS request security (TrK/InK).** The KMS and the key management clients use direct HTTPS (TS 33.180 clause 5.3.2,
   where the TrK and InK "may" be used). With a user's pre-provisioned TrK and InK (the Linux client's and the KMS's
   `security.transport_keys`; the Android client's from the `transport_keys` of its provisioning file, moved into the
@@ -691,6 +699,107 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **Documents.** The GMS and CMS validate every group and profile document they accept against the full 3GPP and OMA
   schemas, but enforce a documented subset: the `<ruleset>` actions and lists of the user profiles and the group
   elements the services act on.
+- **Several user profiles per user.** Besides the configured profile of each MC service, an administrator can store
+  further ones at other profile indexes (TS 24.484 §8.3, §9.3, §10.3); the servers apply the one whose index the client
+  publishes (`<selected-user-profile-index>`), else the one with the `<Pre-selected-indication>`, else the configured
+  one. An index without a document counts as none selected.
+  - MCX Admin shows the configured profile only. A change of the user's configuration does not change the further ones.
+  - A switch applies to what the user does from then on: a call that goes on and the affiliations stay as they are.
+  - A client cannot ask the CMS which profiles there are; it has to know the index. The Linux client starts with the
+    index of its activation, not with the pre-selected profile.
+  - The user cannot change which profile is the pre-selected one (TS 23.280 §10.1.4.6); an administrator can.
+  - A further MCPTT profile decides the MCPTT rights only, not the MCData ones it carries. The profile the user database
+    gives over MCPTT-2 is the configured one.
+- **Values the CMS fills in.** A user profile has every mandatory element of TS 24.484 §8.3.2.1, §9.3.2.1 and
+  §10.3.2.1. Where the configuration has no value: `<MaxAffiliationsN2>` and `<MaxSimultaneousCallsN6>` 4294967295 are no limit, a private recipient
+  "UsePreConfigured" with an empty `<uri-entry>` is no recipient, and the `<alias-entry>` is the user name. With MCX
+  Admin the `<FileDistribution>` list names only the user, not the users who may release anyone's distribution. An
+  uploaded document is served as it was uploaded, without additions.
+- **Stored and deleted documents.** A configuration manager can replace every document the CMS serves and delete it
+  (TS 24.484 §6.3.4.3, §6.3.5.3). What a DELETE does depends on the document:
+  - A deleted user profile or location document is gone (404) and its rights with it, until it is stored again or the
+    user's configuration changes. What others send to the user still arrives, except private calls. **The Linux client
+    reads the profile of each service it is configured for when it signs in, and does not sign in to any of them while
+    one is missing.**
+  - A UE configuration goes back to the one generated from the master document (§8.2.1A, §9.2.1A, §10.2.1A), and a service
+    configuration to the one of the configuration, as a service without one serves nobody. One that was not stored is
+    not deletable (409). The master document itself (`DEFAULT-MCPTT-UE.xml` and its MCVideo and MCData counterparts) changes only in the configuration.
+  - A stored document is the user's rights of that service, or location rights, at the servers. They have one location
+    right for all users and groups, so a location document gives the right to request locations only with all three
+    request actions, and an action under a condition gives nothing, except that
+    `<allow-to-share-location-information>` may name users. In a stored MCData profile the right to cancel a group
+    emergency and the users who may release any distribution (`<FileDistribution>`) are not applied: they stay as
+    configured.
+  - In a stored MCVideo profile `<MCVideoGroupInfo>` does not change the groups: the group documents decide the
+    members. `<allow-private-call-participation>` counts only when it is "false".
+- **UE configuration documents.** The CMS has one for each MC service and UE of a user (TS 24.484 §8.2, §9.2, §10.2). The
+  master documents are `ue_config`, `mcvideo_ue_config` and `mcdata_ue_config` of the site configuration.
+  - A user without a group of the service has no document of it (404): the schemas require a prioritized group.
+  - The four presentation priority lists of a generated MCData document are the same; a stored document can differ.
+  - The documents are in the namespaces of the schemas (`urn:3gpp:mcvideo:mcvideoUEConfig:1.0`,
+    `urn:3gpp:mcdata:mcdataUEConfig:1.0`), not the different ones of §9.2.2.4 and §10.2.2.4, and have the schemas'
+    element names, such as `<MCVIDEO-Group-Call>`.
+  - No server enforces the limits: they are the UE's. The Linux client shows the MCData ones and does not apply them.
+- **MCS UE initial configuration document** (TS 24.484 §7.2). The CMS has one for each UE, at `users/sip:<UE ID>/<UE ID>`.
+  - Its master is `ue_init_config` of the site configuration, with defaults and the system's own addresses for what it
+    leaves out; `DEFAULT-MCPTT-INITIAL-UE.xml` (§7.2.1.0) is not served.
+    Where clients reach the servers at other addresses, as through the HTTP proxy, its `gms`, `cms`, `kms` and `lms`
+    give those.
+  - The UE needs the addresses before it can read the document, so it gets them with its activation. The document is for
+    the settings and for changes. A client reports changed addresses and takes them at its next activation.
+  - `<kms>` is empty in a system without a KMS.
+- **Settings that are stored and change nothing.** They are accepted, as other vendors' documents have them and some
+  schemas require them, and the CMS or the GMS names those that a change adds in the event `settings_without_effect`:
+  - Features that are not there: `<allow-presence-status>`, `<allow-request-presence>`,
+    `<allow-query-availability-for-private-calls>`, `<allow-enable-disable-user>`, `<allow-enable-disable-UE>`.
+  - No procedure of the service specifications uses them: `<allow-imminent-peril-change>`,
+    `<allow-transmit-during-override>`, `<allow-listen-both-overriding-and-overridden>`,
+    `<RelativePresentationPriority>`, the `<broadcast-group>` hierarchy levels and the groups' `level-within-…`,
+    `<time-warning>`, `<hang-time-warning>`, `<max-user-request-time>`, the groups' `…on-network-group-priority` and
+    `<preferred-voice-encodings>` (every endpoint here uses AMR-WB).
+  - `<allow-create-group-broadcast-group>` and `<allow-create-user-broadcast-group>`: the GMS does not read the
+    profiles; a user's `group_management.create` is the right to create any group.
+  - Timers of functions that are not there: T11 and T12 (dual floor), and the MCVideo reception timers and counters
+    T6, C6, C7, T11, C11, `<reception-hang-time>` and `<on-network-reception-hang-timer>`.
+  - Not named in the event: the off-network parts, the MBMS timers, and T55, T56, C55 and C56.
+- **Limits of the settings that are applied.**
+  - `<MaxSimultaneousCallsN6>` counts the group calls a participating function serves for the user; emergency and
+    imminent peril calls are exempt. The Linux client takes part in one call at a time and never reaches a limit above
+    it. **A user profile stored with an earlier version can carry the value 1 the CMS then wrote everywhere; it is now
+    the limit.**
+  - The emergency limits: without `<private-cancel-timeout>` the emergency state of a private call has no time limit;
+    without a group timeout and `<group-time-limit>` a group's one ends after 5 minutes, as before.
+  - A protected call of this system protects the media and the floor control, so a profile that denies either refuses
+    the protected call.
+- **Parts of a document.** An element, an attribute or the namespace bindings of a document are read, stored and deleted
+  with a node selector (TS 24.484 §6.3.6 to §6.3.12; RFC 4825 §6.3). Each change is checked and stored as the whole
+  document, which then has no comments and other namespace prefixes. A new element whose place the request
+  leaves open goes where the schema allows it.
+- **Group documents at the servers** (TS 24.481 §5.2A, §6.3.3.2.3). The MCPTT, MCVideo, MCData and content servers read a
+  group document over XCAP and name themselves by their service URI (`X-3GPP-Asserted-Identity`, TS 24.482 annex A).
+  - The GMS's authorized MCS server list (§6.2.5.1) is the three service URIs of its own system. It takes the header field
+    only with the servers' client credentials (HTTP Basic), so a server of another vendor needs them too.
+  - The requests go to the GMS directly, not through an HTTP proxy as TS 24.482 annex A.2.1.3 has it.
+  - The group keys, the list of temporary groups and the provisioning by MCX Admin still use private interfaces of the GMS.
+  - The GMS and the servers have to be updated together: there is no `/internal/group` any more.
+- **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the
+  MCVideo and MCData part, and the private `<configuration>` element only adds what they cannot say:
+  - An `<entry>` stands for an MCPTT member. A member of the group's MCVideo or MCData part only has no `<entry>`, and is
+    named in `<configuration>` alone. An MCPTT member who is not in one of those parts has an `<entry>` without that ID.
+  - The GMS finds a member's MCVideo and MCData IDs in its user directory. Of a member it does not know, for example of
+    another system, they are in `<configuration>` alone.
+  - A change of an `<entry>` by another client takes effect, its MCVideo and MCData IDs included. For the other MCVideo
+    and MCData settings `<configuration>` still has precedence where it is in the document.
+  - The owner and the managers read a stored document as it was stored: one an earlier version of the GMS wrote has the
+    new elements once the group is saved again. The first save with this version counts as a change of the group.
+- **A user's own aliases.** §8.3.2.11, §9.3.2.11 and §10.3.2.11 let the user change the `<alias-entry>` elements of its
+  profile if the Access Permissions document of OMA XDM has `<allow-any-operation-own-data>`. There is no such document
+  here: the user's `alias_management` in the configuration is that rule (default: not allowed). The stored aliases are
+  lost, like any stored profile, when the user's configuration changes.
+- **Names of the service configuration documents.** They are `service-config.xml`, `mcvideo-service-config.xml` and
+  `mcdata-service-config.xml` (§8.4.2.8, §9.4.2.8, §10.4.2.8). The CMS also answers a GET of `service-config.xml` for
+  MCVideo and MCData, which earlier servers and clients, and the Android client, ask for. Servers and Linux clients of
+  this version need a CMS of this version: update the CMS first.
 - **Service configuration at the servers.** The MCVideo and MCData servers subscribe to their service configuration
   documents and retrieve them as TS 24.484 clauses 6.3.13.2.3 and 6.3.3.2.3 specify; these deviations remain:
   - The MCPTT server is the SIP front of the CMS (it answers the servers' subscriptions, clause 6.3.13.3.2.4), so it

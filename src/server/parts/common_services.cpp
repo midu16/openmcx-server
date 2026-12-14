@@ -8,6 +8,8 @@
 
 #include "parts/common_services.hpp"
 
+#include "mcx/group_document.hpp"
+
 namespace mcx {
 
 //------------------------------------------------------------------------------
@@ -16,6 +18,25 @@ Json common_document(const HttpClient &http, const Json &common, const std::stri
   return http
       .request("GET", common.at(role).get<std::string>() + path, {}, {}, common.at("client_id"), common.at("secret"))
       .json();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.3.2.3.
+HttpResponse group_document_response(const HttpClient &http, const Json &common, const std::string &identity,
+                                     const std::string &group) {
+  return http.request("GET",
+                      common.at("gms").get<std::string>() +
+                          "/xcap-root/org.openmobilealliance.groups/global/byGroupID/" + xcap_segment(group),
+                      {}, {{"X-3GPP-Asserted-Identity", "\"" + identity + "\""}}, common.at("client_id"),
+                      common.at("secret"));
+}
+
+//------------------------------------------------------------------------------
+// Helper: the group of the document.
+Json group_from(const HttpResponse &response) {
+  if (response.status != 200)
+    throw std::runtime_error("group document unavailable (HTTP " + std::to_string(response.status) + ")");
+  return parse_group_document(response.body);
 }
 
 //------------------------------------------------------------------------------

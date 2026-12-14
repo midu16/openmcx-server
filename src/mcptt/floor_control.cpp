@@ -326,7 +326,8 @@ void McpttServer::floor_request(Leg &leg, const std::shared_ptr<Session> &sessio
 // TS 24.380 clause 4.1.1.4 (local policy): the effective floor priority and pre-emption level of a participant's
 // floor request of the given Floor Priority: the priority capped by the negotiated "mc_priority", the configured cap
 // or the member's <user-priority>; the pre-emption level 3 for an emergency participant, 2 for an imminent peril
-// one, 1 for a broadcast overrider or a pre-emptive user at the pre-emptive priority, else 0. TS 24.380 clause
+// one, 1 for a broadcast overrider, a user allowed to override transmission in a private call (TS 24.484 clause
+// 8.3.2.7) or a pre-emptive user at the pre-emptive priority, else 0. TS 24.380 clause
 // 6.3.5.2.2 NOTE 5: "The initial implicit floor request will not result in pre-emption when an MCPTT client is joining
 // an ongoing MCPTT call". None for a receive-only user, whose request is denied.
 std::optional<McpttServer::FloorRank> McpttServer::floor_rank(const Leg &leg, const Session &session,
@@ -356,7 +357,8 @@ std::optional<McpttServer::FloorRank> McpttServer::floor_rank(const Leg &leg, co
       joining_talker      ? 0
       : emergency_request ? 3
       : imminent_request  ? 2
-      : (overrider || (priority_allowed(priority_policy, "floor_preemptive_users", leg.user) &&
+      : (overrider || (session.private_call && session.transmission_override.contains(leg.user)) ||
+         (priority_allowed(priority_policy, "floor_preemptive_users", leg.user) &&
                        priority >= priority_policy.value("preemptive_priority", 99u)))
           ? 1
           : 0;

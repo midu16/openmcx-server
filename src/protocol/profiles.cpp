@@ -519,14 +519,15 @@ static const char *const service_config_namespaces[] = {"urn:3gpp:ns:mcpttServic
                                                         "urn:3gpp:ns:mcdataServiceConfig:1.0"};
 
 //------------------------------------------------------------------------------
-// Helper: the <on-network> element of a service configuration document and the document's namespace.
+// Helper: the <on-network> element of a service configuration document (null when absent: clauses 8.4.2.1, 9.4.2.1 and
+// 10.4.2.1 item 3 "may include") and the document's namespace.
 static std::pair<xmlNode *, const char *> service_on_network(xmlDoc *doc) {
   auto root = xmlDocGetRootElement(doc);
   const char *ns = nullptr;
   for (const auto *candidate : service_config_namespaces)
     if (is(root, "service-configuration-info", candidate)) ns = candidate;
   if (!ns) invalid("not a service configuration document");
-  return {unique_child(unique_child(root, "service-configuration-params", ns), "on-network", ns), ns};
+  return {unique_child(unique_child(root, "service-configuration-params", ns), "on-network", ns, false), ns};
 }
 
 //------------------------------------------------------------------------------
@@ -537,8 +538,9 @@ std::map<std::string, std::string> parse_service_resource_priorities(std::string
   const auto [on, ns] = service_on_network(doc.get());
 
   // The MCData document carries them in the <anyExt> of <on-network> (clause 10.4.2.1 item 4).
-  auto holder = ns == namespaces[2] ? unique_child(on, "anyExt", ns) : on;
+  auto holder = on && ns == namespaces[2] ? unique_child(on, "anyExt", ns, false) : on;
   std::map<std::string, std::string> out;
+  if (!holder) return out;
   for (const auto &[level, element] : {std::pair{"emergency", "emergency-resource-priority"},
                                        std::pair{"imminent", "imminent-peril-resource-priority"},
                                        std::pair{"normal", "normal-resource-priority"}}) {
@@ -575,6 +577,7 @@ ServiceProtection parse_service_protection(std::string_view xml) {
     return value == "true" || value == "1";
   };
   const bool mcptt = ns == service_config_namespaces[0], mcvideo = ns == service_config_namespaces[1];
+  if (!on) return {};
   auto signalling = unique_child(on, "signalling-protection", ns, false);
   auto between = unique_child(on,
                               mcptt     ? "protection-between-mcptt-servers"
@@ -602,6 +605,7 @@ ServiceAdhoc parse_service_adhoc(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   ServiceAdhoc out;
+  if (!on) return out;
   for (auto ext = on->children; ext; ext = ext->next) {
     if (!is(ext, "anyExt", ns)) continue;
     auto adhoc = unique_child(ext, "adhoc-group-call", ns, false);
@@ -627,6 +631,7 @@ McDataTxRxLimits parse_mcdata_tx_limits(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   McDataTxRxLimits out;
+  if (!on) return out;
   if (auto availability = unique_child(on, "file-availability", ns, false)) {
     if (auto value = unique_child(availability, "default-file-availability", ns, false))
       out.default_file_availability = number(scalar(value), 0xFFFFFFFFull);
@@ -648,25 +653,33 @@ McDataTxRxLimits parse_mcdata_tx_limits(std::string_view xml) {
 }
 
 //------------------------------------------------------------------------------
-// Helper: an xs:duration of a service configuration document (XML Schema Part 2 section 3.2.6) in milliseconds: the
-// time part only ("PT" then hours, minutes and seconds, the seconds with up to three decimals), as its timers use it.
+// Helper: an xs:duration of a configuration document (XML Schema Part 2 section 3.2.6) in milliseconds: days, hours,
+// minutes and seconds, each once and in that order, the seconds with up to three decimals. Years and months, which have
+// no fixed length, and a negative duration are refused.
 static std::uint64_t duration_ms(const std::string &value) {
-  if (!value.starts_with("PT") || value.size() < 4) invalid("invalid xs:duration");
+  if (!value.starts_with("P")) invalid("invalid xs:duration");
+  static constexpr std::string_view units = "DHMS"; // in their order; "T" separates the days from the others
+  static constexpr std::uint64_t unit_ms[] = {86400000, 3600000, 60000, 1000};
   std::uint64_t total = 0;
-  std::size_t at = 2;
-  char last_unit = 0;
+  std::size_t at = 1, next_unit = 0;
+  bool time = false, any = false;
   while (at < value.size()) {
+    if (value[at] == 'T') {
+      if (time || ++at == value.size()) invalid("invalid xs:duration");
+      time = true;
+      next_unit = std::max<std::size_t>(next_unit, 1);
+      continue;
+    }
     const auto start = at;
     while (at < value.size() && (std::isdigit(static_cast<unsigned char>(value[at])) || value[at] == '.')) ++at;
     if (at == start || at == value.size()) invalid("invalid xs:duration");
     const auto amount = value.substr(start, at - start);
-    const char unit = value[at++];
-    // H, M and S, each once and in that order; only the seconds may have a fraction.
-    if ((unit != 'H' && unit != 'M' && unit != 'S') || (last_unit && unit <= last_unit && unit != 'S') ||
-        last_unit == 'S' || (unit != 'S' && amount.find('.') != std::string::npos))
-      invalid("invalid xs:duration");
-    last_unit = unit;
+    const auto unit = units.find(value[at++]);
     const auto dot = amount.find('.');
+    if (unit == std::string_view::npos || unit < next_unit || (unit > 0) != time ||
+        (unit != 3 && dot != std::string::npos))
+      invalid("invalid xs:duration");
+    next_unit = unit + 1;
     const auto whole = number(amount.substr(0, dot), 0xFFFFFFFFu);
     std::uint64_t fraction_ms = 0;
     if (dot != std::string::npos) {
@@ -676,8 +689,10 @@ static std::uint64_t duration_ms(const std::string &value) {
       fraction.resize(3, '0');
       fraction_ms = number(fraction, 999);
     }
-    total += whole * (unit == 'H' ? 3600000ull : unit == 'M' ? 60000ull : 1000ull) + fraction_ms;
+    total += whole * unit_ms[unit] + fraction_ms;
+    any = true;
   }
+  if (!any) invalid("invalid xs:duration");
   return total;
 }
 
@@ -687,6 +702,7 @@ ServiceFloorControl parse_service_floor_control(std::string_view xml) {
   const auto [on, ns] = service_on_network(doc.get());
   if (ns != service_config_namespaces[0]) invalid("not an MCPTT service configuration document");
   ServiceFloorControl out;
+  if (!on) return out;
   if (auto transmit = unique_child(on, "transmit-time", ns, false))
     if (auto limit = unique_child(transmit, "time-limit", ns, false)) out.time_limit_ms = duration_ms(scalar(limit));
   if (auto queue = unique_child(on, "floor-control-queue", ns, false)) {
@@ -720,12 +736,153 @@ ServiceFloorControl parse_service_floor_control(std::string_view xml) {
 }
 
 //------------------------------------------------------------------------------
+ServiceCallSettings parse_service_call_settings(std::string_view xml) {
+  auto doc = document(xml);
+  const auto [on, ns] = service_on_network(doc.get());
+  ServiceCallSettings out;
+  if (!on) return out;
+  const auto duration = [ns](xmlNode *parent, const char *name) -> std::optional<std::uint64_t> {
+    auto element = parent ? unique_child(parent, name, ns, false) : nullptr;
+    if (!element) return std::nullopt;
+    return duration_ms(scalar(element));
+  };
+  if (ns == service_config_namespaces[0]) {
+    const auto call = unique_child(on, "private-call", ns, false);
+    out.private_hang_ms = duration(call, "hang-time");
+    out.private_max_ms = duration(call, "max-duration-with-floor-control");
+    out.private_max_without_floor_ms = duration(call, "max-duration-without-floor-control");
+    const auto emergency = unique_child(on, "emergency-call", ns, false);
+    out.private_emergency_ms = duration(emergency, "private-cancel-timeout");
+    out.group_emergency_ms = duration(emergency, "group-time-limit");
+    if (auto levels = unique_child(on, "num-levels-priority-hierarchy", ns, false))
+      out.priority_levels = number(scalar(levels), 256);
+  }
+  // TS 24.484 clause 9.4.2.3 tc-timers-counters-R14Type: T100 to T104 are numbers of seconds, the server's timers
+  // xs:duration.
+  static const std::pair<const char *, const char *> seconds[] = {{"T100-transmission-request", "t100"},
+                                                                  {"T101-transmission-end-request", "t101"},
+                                                                  {"T102-queue-position-request", "t102"},
+                                                                  {"T103-receive-media-request", "t103"},
+                                                                  {"T104-receive-media-release", "t104"}};
+  static const std::pair<const char *, const char *> durations[] = {{"T2-transmission-idle", "t2"},
+                                                                    {"T3-transmission-revoke", "t3"},
+                                                                    {"T4-transmission-granted", "t4"}};
+  static const std::pair<const char *, const char *> counters[] = {{"C2-transmission-idle", "c2"},
+                                                                   {"C4-transmission-granted", "c4"}};
+  for (auto ext = on->children; ext; ext = ext->next) {
+    if (!is(ext, "anyExt", ns)) continue;
+    if (auto adhoc = unique_child(ext, "adhoc-group-call", ns, false)) {
+      out.adhoc_hang_ms = duration(adhoc, "hang-time");
+      out.adhoc_max_ms = duration(adhoc, "max-duration-of-call");
+    }
+    auto timers = ns == service_config_namespaces[1] ? unique_child(ext, "tc-timers-counters-R14", ns, false) : nullptr;
+    if (!timers) continue;
+    out.private_hang_ms = duration(timers, "private-call-hang-timer");
+    for (const auto &[element, name] : seconds)
+      if (auto timer = unique_child(timers, element, ns, false))
+        out.transmission_timers[name] = number(scalar(timer), 255) * 1000ull;
+    for (const auto &[element, name] : durations)
+      if (const auto value = duration(timers, element)) out.transmission_timers[name] = *value;
+    for (const auto &[element, name] : counters)
+      if (auto counter = unique_child(timers, element, ns, false))
+        out.transmission_timers[name] = number(scalar(counter), 255);
+  }
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 8.2.2.1 and 8.2.2.3: <mcptt-UE-configuration> with <common> and <on-network>; a limit is a
+// positiveInteger.
+UeConfiguration parse_ue_configuration(std::string_view xml) {
+  static constexpr const char *ns = "urn:3gpp:mcptt:mcpttUEConfig:1.0";
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  if (!is(root, "mcptt-UE-configuration", ns)) invalid("wrong UE configuration root");
+  UeConfiguration out;
+  const auto limit = [](xmlNode *parent, const char *name) -> std::optional<unsigned> {
+    auto element = parent ? unique_child(parent, name, ns, false) : nullptr;
+    if (!element) return std::nullopt;
+    const auto value = static_cast<unsigned>(number(scalar(element), 0xFFFFFFFFu));
+    if (!value) invalid("a limit of the UE configuration is 0");
+    return value;
+  };
+  if (const auto common = unique_child(root, "common", ns, false)) {
+    out.max_private_calls = limit(unique_child(common, "private-call", ns, false), "Max-Simul-Call-N10");
+    const auto call = unique_child(common, "MCPTT-Group-Call", ns, false);
+    out.max_group_calls = limit(call, "Max-Simul-Call-N4");
+    out.max_transmissions = limit(call, "Max-Simul-Trans-N5");
+    if (const auto groups = call ? unique_child(call, "Prioritized-MCPTT-Group", ns, false) : nullptr)
+      for (auto entry = groups->children; entry; entry = entry->next)
+        if (is(entry, "MCPTT-Group-Priority", ns))
+          out.group_priorities[std::string(scalar(unique_child(entry, "MCPTT-Group-ID", ns)))] =
+              static_cast<unsigned>(number(scalar(unique_child(entry, "group-priority-hierarchy", ns)), 0xFFFFFFFFu));
+  }
+  if (const auto on = unique_child(root, "on-network", ns, false))
+    if (const auto preferred = unique_child(on, "IPv6Preferred", ns, false)) {
+      const auto value = scalar(preferred);
+      out.ipv6_preferred = value == "true" || value == "1";
+    }
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.3 and 10.2.2.3: in <common>, each call or service element has its limits (a positiveInteger)
+// and its list of group priorities.
+ServiceUeConfiguration parse_service_ue_configuration(std::string_view xml) {
+  struct Service {
+    const char *name, *ns, *root, *entry, *group;
+  };
+  static constexpr Service services[] = {
+      {"mcvideo", "urn:3gpp:mcvideo:mcvideoUEConfig:1.0", "mcvideo-UE-configuration", "MCVIDEO-Group-Priority",
+       "MCVIDEO-Group-ID"},
+      {"mcdata", "urn:3gpp:mcdata:mcdataUEConfig:1.0", "mcdata-UE-configuration", "MCData-Group-Priority",
+       "MCData-Group-ID"}};
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  const auto service = std::find_if(std::begin(services), std::end(services),
+                                    [&](const Service &one) { return is(root, one.root, one.ns); });
+  if (service == std::end(services)) invalid("wrong MCVideo or MCData UE configuration root");
+  const auto *ns = service->ns;
+  ServiceUeConfiguration out;
+  out.service = service->name;
+  const auto local_name = [](const xmlNode *node) { return std::string(reinterpret_cast<const char *>(node->name)); };
+  const auto ours = [&](const xmlNode *node) {
+    return node->type == XML_ELEMENT_NODE && node->ns && xmlStrEqual(node->ns->href, BAD_CAST ns);
+  };
+  if (const auto common = unique_child(root, "common", ns, false))
+    for (auto part = common->children; part; part = part->next) {
+      if (!ours(part)) continue;
+      for (auto item = part->children; item; item = item->next) {
+        if (!ours(item)) continue;
+        const auto name = local_name(item);
+        if (name.starts_with("Max-")) {
+          const auto value = static_cast<unsigned>(number(scalar(item), 0xFFFFFFFFu));
+          if (!value) invalid("a limit of the UE configuration is 0");
+          out.limits[name] = value;
+          continue;
+        }
+        for (auto entry = item->children; entry; entry = entry->next)
+          if (is(entry, service->entry, ns))
+            out.priorities[name][std::string(scalar(unique_child(entry, service->group, ns)))] = static_cast<unsigned>(
+                number(scalar(unique_child(entry, "group-priority-hierarchy", ns)), 0xFFFFFFFFu));
+      }
+    }
+  if (const auto on = unique_child(root, "on-network", ns, false))
+    if (const auto preferred = unique_child(on, "IPv6Preferred", ns, false)) {
+      const auto value = scalar(preferred);
+      out.ipv6_preferred = value == "true" || value == "1";
+    }
+  return out;
+}
+
+//------------------------------------------------------------------------------
 McDataFileAvailability parse_mcdata_file_availability(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   if (ns != service_config_namespaces[2]) invalid("not an MCData service configuration document");
-  auto availability = unique_child(on, "file-availability", ns);
   McDataFileAvailability out;
+  if (!on) return out;
+  auto availability = unique_child(on, "file-availability", ns);
   out.default_s = number(scalar(unique_child(availability, "default-file-availability", ns)), 0xFFFFFFFFu);
   if (auto max = unique_child(availability, "max-file-availability", ns, false))
     out.max_s = number(scalar(max), 0xFFFFFFFFu);
@@ -770,6 +927,41 @@ std::string parse_initial_kms(std::string_view xml) {
   auto root = xmlDocGetRootElement(doc.get());
   if (!is(root, "mcptt-UE-initial-configuration", ns)) invalid("wrong UE initial configuration root");
   return scalar(unique_child(unique_child(unique_child(root, "on-network", ns), "App-Server-Info", ns), "kms", ns));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 7.2.2.1: the <on-network> part of the document, which an off-network document does not have.
+InitialConfiguration parse_initial_configuration(std::string_view xml) {
+  static constexpr const char *ns = "urn:3gpp:mcptt:mcpttUEinitConfig:1.0";
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  if (!is(root, "mcptt-UE-initial-configuration", ns)) invalid("wrong UE initial configuration root");
+  InitialConfiguration out;
+  out.domain = attr(root, "domain");
+  if (const auto profile = unique_child(root, "Default-user-profile", ns, false)) {
+    out.default_user = attr(profile, "User-ID");
+    out.default_profile = static_cast<unsigned>(number(attr(profile, "user-profile-index"), 255));
+  }
+  const auto on = unique_child(root, "on-network", ns, false);
+  if (!on) return out;
+  const auto timers = unique_child(on, "Timers", ns);
+  for (const auto *name : {"T100", "T101", "T103", "T104", "T132"})
+    out.timers[name] = static_cast<unsigned>(number(scalar(unique_child(timers, name, ns)), 255));
+  const auto servers = unique_child(on, "App-Server-Info", ns);
+  for (const auto *name : {"idms-auth-endpoint", "idms-token-endpoint", "http-proxy", "gms", "cms", "kms"})
+    out.addresses[name] = scalar(unique_child(servers, name, ns));
+  for (const auto *name : {"GMS-URI", "group-creation-XUI", "GMS-XCAP-root-URI", "CMS-XCAP-root-URI"})
+    out.addresses[name] = scalar(unique_child(on, name, ns));
+  const auto extension = unique_child(on, "anyExt", ns, false);
+  for (const auto &[service, name] : {std::pair{"mcptt", "MCPTT-Service-Details"},
+                                      std::pair{"mcvideo", "MCVideo-Service-Details"},
+                                      std::pair{"mcdata", "MCData-Service-Details"}})
+    if (const auto details = extension ? unique_child(extension, name, ns, false) : nullptr) {
+      out.servers[service] = scalar(unique_child(details, "Server-URI", ns));
+      const auto required = scalar(unique_child(details, "IPv6-Required", ns));
+      out.ipv6_required[service] = required == "true" || required == "1";
+    }
+  return out;
 }
 
 //------------------------------------------------------------------------------
@@ -870,7 +1062,8 @@ McdataGroupSds parse_mcdata_group_sds(std::string_view xml) {
   auto doc = document(xml);
   auto list_service = group_list_service(doc.get());
   McdataGroupSds out;
-  out.allow_sds = group_flag(list_service, "mcdata-allow-short-data-service");
+  if (unique_child(list_service, "mcdata-allow-short-data-service", mcpttgi_ns, false))
+    out.allow_sds = out.allow_sds_session = group_flag(list_service, "mcdata-allow-short-data-service");
   out.preconfigured_use_only = group_flag(list_service, "preconfigured-group-use-only");
   if (auto max = unique_child(list_service, "mcdata-on-network-max-data-size-for-SDS", mcpttgi_ns, false))
     out.max_sds_bytes = number(scalar(max), 0xFFFFFFFFull);

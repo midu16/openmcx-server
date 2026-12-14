@@ -43,7 +43,7 @@ func TestMCDataPrivateRecipientInOneToOne(test *testing.T) {
 		}
 		return doc[start : strings.Index(doc, "</One-to-One-Communication>")+len("</One-to-One-Communication>")]
 	}
-	const prose = `<ProSeUserID-entry index="0"><User-Info-ID>00</User-Info-ID></ProSeUserID-entry>`
+	const prose = `<ProSeUserID-entry index="0"><User-Info-ID>000000000000</User-Info-ID></ProSeUserID-entry>`
 	cases := []struct {
 		name   string
 		policy *MCDataPolicy

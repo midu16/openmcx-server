@@ -44,9 +44,10 @@ std::string document_user(const FunctionalAliasStatus &status, const std::string
 } // namespace
 
 //------------------------------------------------------------------------------
-// Helper: the MCData user profile (TS 24.484) subset served by the CMS (see MCDataPolicy in the CMS).
+// Helper: the active MCData user profile (TS 24.484) subset served by the CMS (see MCDataPolicy in the CMS).
 Json DataServer::profile(const std::string &mcdata_id) {
-  const auto user = internal("cms", "/internal/user?mcdata_id=" + url_encode(mcdata_id));
+  const auto user = internal("cms", "/internal/user?mcdata_id=" + url_encode(mcdata_id) +
+                                        active_profile_query(served_by_id(users_, mcdata_id, false), std::time(nullptr)));
   if (user.value("mcdata_id", "") != mcdata_id) throw std::runtime_error("MCData user profile unavailable");
   return user;
 }

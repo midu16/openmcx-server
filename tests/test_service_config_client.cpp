@@ -104,6 +104,75 @@ void VideoAndDataDocumentValues() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 8.4.2.7 items 1 to 6 of <on-network> and clause 9.4.2.7 item 18: the call settings a document has
+// (private call hang time and duration, emergency time limits, ad hoc call limits, priority levels, MCVideo timers); one
+// it does not have is absent, so that the server's own value stands, and an emergency time limit of zero is not set.
+void CallSettings() {
+  const auto settings = [](const std::string &xml, const ServiceProfile &svc) {
+    return service_config_values(xml, svc).at("call_settings");
+  };
+  const auto mcptt = settings(
+      document("mcptt",
+               "<emergency-call><private-cancel-timeout>PT2M</private-cancel-timeout><group-time-limit>P1DT1H"
+               "</group-time-limit></emergency-call><private-call><hang-time>PT20S</hang-time>"
+               "<max-duration-with-floor-control>PT1H</max-duration-with-floor-control></private-call>"
+               "<num-levels-priority-hierarchy>7</num-levels-priority-hierarchy><fc-timers-counters/>" +
+                   priorities() +
+                   "<anyExt><adhoc-group-call><allow-adhoc-group-call-support>true</allow-adhoc-group-call-support>"
+                   "<max-no-participants>5</max-no-participants><hang-time>PT15S</hang-time><max-duration-of-call>PT30M"
+                   "</max-duration-of-call></adhoc-group-call></anyExt>"),
+      mcptt_service);
+  assert((mcptt == Json{{"private_hang_ms", 20000},
+                        {"private_max_ms", 3600000},
+                        {"private_emergency_ms", 120000},
+                        {"group_emergency_ms", 90000000},
+                        {"adhoc_hang_ms", 15000},
+                        {"adhoc_max_ms", 1800000},
+                        {"priority_levels", 7}}));
+  assert(settings(document("mcptt", "<fc-timers-counters/>" + priorities()), mcptt_service).empty());
+  assert(settings(document("mcptt", "<emergency-call><group-time-limit>PT0S</group-time-limit></emergency-call>"
+                                    "<fc-timers-counters/>" + priorities()), mcptt_service).empty());
+
+  const auto video = settings(
+      document("mcvideo", priorities() +
+                              "<anyExt><tc-timers-counters-R14><T100-transmission-request>2</T100-transmission-request>"
+                              "<private-call-hang-timer>PT25S</private-call-hang-timer><T2-transmission-idle>PT0S"
+                              "</T2-transmission-idle><T3-transmission-revoke>PT2S</T3-transmission-revoke>"
+                              "<T4-transmission-granted>PT0S</T4-transmission-granted><C4-transmission-granted>5"
+                              "</C4-transmission-granted></tc-timers-counters-R14></anyExt>"),
+      mcvideo_service);
+  assert(video.at("private_hang_ms") == 25000 && video.size() == 2);
+  assert((video.at("transmission_timers") == Json{{"t100", 2000}, {"t2", 0}, {"t3", 2000}, {"c4", 5}}));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: <on-network> is optional, and so is the <anyExt> with the MCData
+// resource priorities: such a document is read, with the default values and no resource priorities.
+void DocumentsWithoutOptionalParts() {
+  for (const auto *svc : {&mcptt_service, &mcvideo_service, &mcdata_service}) {
+    const std::string name(svc->name);
+    const auto values = service_config_values("<service-configuration-info xmlns=\"urn:3gpp:ns:" + name +
+                                                  "ServiceConfig:1.0\"><service-configuration-params domain=\"x\">"
+                                                  "<common/></service-configuration-params></service-configuration-info>",
+                                              *svc);
+    assert(values.at("resource_priority").is_object() && values.at("resource_priority").empty());
+    assert(values.at("signalling_protection").at("confidentiality") == true);
+    assert(values.at("signalling_protection").at("integrity") == true);
+    assert(values.at("protection_between_servers").at("allow_signalling") == true);
+    assert(!values.contains("default_file_availability_s"));
+    if (name == "mcptt") {
+      assert(values.at("transmit_time_limit_ms") == 30000 && values.at("floor_queue") == false);
+      assert(values.at("fc_timers_counters").empty() && values.at("max_immediate_forwardings") == 1);
+    }
+  }
+  const auto data = service_config_values(
+      document("mcdata", "<file-availability><default-file-availability>90</default-file-availability>"
+                         "</file-availability>"),
+      mcdata_service);
+  assert(data.at("resource_priority").empty() && data.at("default_file_availability_s") == 90);
+}
+
+//------------------------------------------------------------------------------
 // Helper: whether reading the document fails.
 bool refused(const std::string &xml, const ServiceProfile &svc) {
   try {
@@ -120,7 +189,8 @@ void InvalidDocumentsRefused() {
   const auto video = document("mcvideo", priorities());
   assert(refused(video, mcptt_service) && refused(video, mcdata_service));
   assert(refused(document("mcptt", "<fc-timers-counters/>" + priorities()), mcvideo_service));
-  for (const char *duration : {"4S", "PT", "PTS", "PT4", "PT1S2M", "PT1.5M", "PT0.0001S", "P1D"})
+  for (const char *duration : {"4S", "PT", "PTS", "PT4", "PT1S2M", "PT1.5M", "PT0.0001S", "P", "P1M", "P1Y", "PT1H1H", "P1DT", "P1H",
+                               "-PT1S"})
     assert(refused(document("mcptt", std::string("<fc-timers-counters><T1-end-of-rtp-media>") + duration +
                                          "</T1-end-of-rtp-media></fc-timers-counters>" + priorities()),
                    mcptt_service));
@@ -156,7 +226,7 @@ void NotifyNamesTheDocument() {
            documents + "</xcap-diff>";
   };
   assert(xcap_diff_names_service_config(
-      diff("<document sel=\"org.3gpp.mcvideo.service-config/global/service-config.xml\" new-etag=\"a\"/>"),
+      diff("<document sel=\"org.3gpp.mcvideo.service-config/global/mcvideo-service-config.xml\" new-etag=\"a\"/>"),
       mcvideo_service));
   assert(xcap_diff_names_service_config(
       diff("<document new-etag=\"b\" sel=\"/org.3gpp.mcptt.service-config/global/service%2Dconfig.xml\"/>"),
@@ -166,15 +236,89 @@ void NotifyNamesTheDocument() {
   assert(!xcap_diff_names_service_config(
       diff("<document sel=\"org.3gpp.mcdata.user-profile/users/sip:a@x/service-config.xml\"/>"), mcdata_service));
   assert(!xcap_diff_names_service_config(
-      diff("<document sel=\"xorg.3gpp.mcdata.service-config/global/service-config.xml\"/>"), mcdata_service));
+      diff("<document sel=\"xorg.3gpp.mcdata.service-config/global/mcdata-service-config.xml\"/>"), mcdata_service));
   assert(!xcap_diff_names_service_config(diff(""), mcdata_service));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 8.2.2.3 and 8.2.2.7: the limits, group priorities and IP version of an MCPTT UE configuration
+// document; an absent element is no setting, and another root, a limit of 0 or a group without a priority is refused.
+void UeConfigurationDocument() {
+  const auto with = [](const std::string &content) {
+    return "<mcptt-UE-configuration xmlns=\"urn:3gpp:mcptt:mcpttUEConfig:1.0\" domain=\"mcx.test\">" + content +
+           "</mcptt-UE-configuration>";
+  };
+  const auto group_call = [&](const std::string &limit, const std::string &priority) {
+    return with("<common><private-call><Max-Simul-Call-N10>4</Max-Simul-Call-N10></private-call><MCPTT-Group-Call>"
+                "<Max-Simul-Call-N4>3</Max-Simul-Call-N4><Max-Simul-Trans-N5>" +
+                limit + "</Max-Simul-Trans-N5><Prioritized-MCPTT-Group><MCPTT-Group-Priority><MCPTT-Group-ID>" +
+                "sip:a@mcx.test</MCPTT-Group-ID>" + priority + "</MCPTT-Group-Priority></Prioritized-MCPTT-Group>" +
+                "</MCPTT-Group-Call></common><on-network><IPv6Preferred>1</IPv6Preferred></on-network>");
+  };
+  const std::string priority = "<group-priority-hierarchy>7</group-priority-hierarchy>";
+  const auto read = mcx::parse_ue_configuration(group_call("2", priority));
+  assert(read.max_private_calls == 4u && read.max_group_calls == 3u && read.max_transmissions == 2u);
+  assert(read.group_priorities.at("sip:a@mcx.test") == 7 && read.ipv6_preferred);
+  const auto empty = mcx::parse_ue_configuration(with(""));
+  assert(!empty.max_transmissions && empty.group_priorities.empty() && !empty.ipv6_preferred);
+  for (const auto &bad : {group_call("0", priority), group_call("2", ""), std::string("<mcptt-UE-configuration/>")}) {
+    bool refused = false;
+    try {
+      (void)mcx::parse_ue_configuration(bad);
+    } catch (const std::exception &) {
+      refused = true;
+    }
+    assert(refused);
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.3, 9.2.2.7, 10.2.2.3 and 10.2.2.7: the limits, group priorities and IP version of the MCVideo
+// and MCData UE configuration documents.
+void ServiceUeConfigurationDocuments() {
+  const auto priority = [](const std::string &name, const std::string &value) {
+    return "<" + name + "-Group-Priority><" + name + "-Group-ID>sip:a@mcx.test</" + name +
+           "-Group-ID><group-priority-hierarchy>" + value + "</group-priority-hierarchy></" + name + "-Group-Priority>";
+  };
+  const auto video = [&](const std::string &limit) {
+    return "<mcvideo-UE-configuration xmlns=\"urn:3gpp:mcvideo:mcvideoUEConfig:1.0\" domain=\"mcx.test\"><common>"
+           "<MCVIDEO-Private-Call><Max-Simul-Call-Nc10>2</Max-Simul-Call-Nc10></MCVIDEO-Private-Call>"
+           "<MCVIDEO-Group-Call><Max-Simul-Call-Nc4>3</Max-Simul-Call-Nc4><Max-Simul-Trans-Nc5>" +
+           limit + "</Max-Simul-Trans-Nc5><Prioritized-MCVIDEO-Group>" + priority("MCVIDEO", "7") +
+           "</Prioritized-MCVIDEO-Group></MCVIDEO-Group-Call></common><on-network><IPv6Preferred>true</IPv6Preferred>"
+           "<Relay-Service>false</Relay-Service></on-network><anyExt/></mcvideo-UE-configuration>";
+  };
+  const auto read = mcx::parse_service_ue_configuration(video("5"));
+  assert(read.service == "mcvideo" && read.limits.at("Max-Simul-Call-Nc10") == 2 && read.ipv6_preferred);
+  assert(read.limits.at("Max-Simul-Call-Nc4") == 3 && read.limits.at("Max-Simul-Trans-Nc5") == 5);
+  assert(read.priorities.at("Prioritized-MCVIDEO-Group").at("sip:a@mcx.test") == 7);
+  const auto data = mcx::parse_service_ue_configuration(
+      "<mcdata-UE-configuration xmlns=\"urn:3gpp:mcdata:mcdataUEConfig:1.0\" domain=\"mcx.test\"><common>"
+      "<short-data-service><Max-Simul-SDS-Txns-Nc4>4</Max-Simul-SDS-Txns-Nc4><SDS-Presentation-Priority>" +
+      priority("MCData", "255") + "</SDS-Presentation-Priority></short-data-service></common><on-network>"
+      "<IPv6Preferred>false</IPv6Preferred></on-network></mcdata-UE-configuration>");
+  assert(data.service == "mcdata" && data.limits.at("Max-Simul-SDS-Txns-Nc4") == 4 && !data.ipv6_preferred);
+  assert(data.priorities.at("SDS-Presentation-Priority").at("sip:a@mcx.test") == 255);
+  for (const auto &bad : {video("0"), video("x"), std::string("<mcptt-UE-configuration/>")}) {
+    bool refused = false;
+    try {
+      (void)mcx::parse_service_ue_configuration(bad);
+    } catch (const std::exception &) {
+      refused = true;
+    }
+    assert(refused);
+  }
 }
 } // namespace
 
 //------------------------------------------------------------------------------
 int main() {
+  ServiceUeConfigurationDocuments();
   McpttDocumentValues();
   VideoAndDataDocumentValues();
+  CallSettings();
+  UeConfigurationDocument();
+  DocumentsWithoutOptionalParts();
   InvalidDocumentsRefused();
   SubscriptionRequestUri();
   NotifyNamesTheDocument();

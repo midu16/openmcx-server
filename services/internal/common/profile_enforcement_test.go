@@ -25,10 +25,11 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 		RemoteGroupSelection: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
 		PrivateCall: &PrivateCallPolicy{Allow: true, AutomaticCommencement: true, Targets: []string{"sip:b@mcx.test"},
 			IncomingFrom: []string{"sip:c@mcx.test"}, Emergency: true, EmergencyRecipients: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
-			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, AllowForwarding: true, ForwardingOn: true, ForwardingCondition: "no-answer",
+			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, OverrideTransmission: true, DenyMediaProtection: true, AllowForwarding: true, ForwardingOn: true, ForwardingCondition: "no-answer",
 			ForwardingTarget: "sip:d@mcx.test", NoAnswerTimeout: 3500, Callable: &no},
-		AdhocCall: &AdhocCallPolicy{Allow: true, Participation: true, Modify: true, AlertParticipants: true},
-		GroupCall: &GroupCallPolicy{Emergency: true, EmergencyGroup: "sip:ops@mcx.test", Imminent: true, ImminentCancel: true,
+		AdhocCall:            &AdhocCallPolicy{Allow: true, Participation: true, Modify: true, AlertParticipants: true},
+		RecommendAffiliation: true, AliasManagement: true,
+		GroupCall: &GroupCallPolicy{MaxCalls: 3, Emergency: true, EmergencyGroup: "sip:ops@mcx.test", Imminent: true, ImminentCancel: true,
 			Alert: true, AlertCancel: true},
 		MCData: &MCDataPolicy{TransmitData: true, Targets: []string{"sip:b.data@mcx.test"}, EmergencyAlert: true, EmergencyGroupCancel: true}}
 	rendered, _ := xml.Marshal(userProfileXML(user))
@@ -40,6 +41,15 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 		ClientID: user.ClientID, MCDataID: user.MCDataID}, doc)))
 	if string(again) != string(rendered) {
 		test.Fatalf("read back differs\n got %s\nwant %s", again, rendered)
+	}
+	// TS 24.484 clause 8.3.2.7: <MaxSimultaneousCallsN6>, the rights to override transmission, to recommend an affiliation
+	// and to create aliases, and a denied protection, which only "false" denies.
+	if back := applyProfile(User{}, doc); back.GroupCall.MaxCalls != 3 || !back.PrivateCall.OverrideTransmission ||
+		!back.RecommendAffiliation || !back.AliasManagement || !back.PrivateCall.DenyMediaProtection || back.PrivateCall.DenyFloorProtection {
+		test.Fatalf("limits and rights not read back: %+v %+v", back.PrivateCall, back.GroupCall)
+	}
+	if empty := applyProfile(User{}, profileXML{}); empty.PrivateCall.DenyMediaProtection {
+		test.Fatal("protection is allowed by default")
 	}
 	// <allow-location-info-when-talking> (TS 24.484 clause 8.3.2.7) is rendered and read back.
 	if !strings.Contains(string(rendered), "allow-location-info-when-talking") || !applyProfile(User{}, doc).LocationWhenTalking {
@@ -140,9 +150,9 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 		test.Fatalf("profile at its 3GPP document name: %d", rr.Code)
 	}
 	// Only the AUID and document name of TS 24.484 clauses 8.3.2.2 and 8.3.1A.
-	for _, other := range []string{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1),
-		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1)} {
-		if got := send(handler, http.MethodGet, other, ""); got.Code != http.StatusNotFound {
+	for other, want := range map[string]int{strings.Replace(bobPath, "mcptt-user-profile-1.xml", "index", 1): http.StatusNotFound,
+		strings.Replace(bobPath, "org.3gpp.mcptt.user-profile", "3gpp.mcptt.user-profile", 1): http.StatusConflict} {
+		if got := send(handler, http.MethodGet, other, ""); got.Code != want {
 			test.Fatalf("%s: %d", other, got.Code)
 		}
 	}
@@ -153,7 +163,7 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 	if updated == rr.Body.String() {
 		test.Fatalf("the rights to withdraw are not in the profile: %s", updated)
 	}
-	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusNotFound {
+	if rr = send(handler, http.MethodPut, strings.Replace(bobPath, "-1.xml", "-2.xml", 1), updated); rr.Code != http.StatusConflict {
 		test.Fatalf("another document name: %d", rr.Code)
 	}
 	if rr = send(handler, http.MethodPut, bobPath, strings.Replace(updated, `user-profile-index="1"`, `user-profile-index="2"`, 1)); rr.Code != http.StatusConflict ||

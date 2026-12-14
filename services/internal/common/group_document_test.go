@@ -36,7 +36,7 @@ func TestGroupDocumentRoundTrip(test *testing.T) {
 		// The MCVideo server reads the MCVideo members with the group.
 		MCVideo: &GroupMCVideo{Members: []string{"sip:alice.mcvideo@mcx.test", "sip:erin.mcvideo@other.test"},
 			UserPriorities: map[string]int{"sip:erin.mcvideo@other.test": 2}}}
-	raw, err := groupDocument(group, true)
+	raw, err := (Config{}).groupDocument(group, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestGroupDocumentRoundTrip(test *testing.T) {
 	}
 	for _, want := range []string{`<group xmlns="urn:oma:xml:poc:list-service">`, `<list-service uri="sip:ops@mcx.test">`,
 		`<entry uri="sip:erin@other.test">`, `enabler="urn:urn-7:3gpp-service.ims.icsi.mcptt"`,
-		`enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata"`, `enabler="urn:urn-7:3gpp-service.ims.icsi.mcvideo"`, `<on-network-max-participant-count xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0">5<`,
+		`enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.sds"`, `enabler="urn:urn-7:3gpp-service.ims.icsi.mcvideo"`, `<on-network-max-participant-count xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0">5<`,
 		`<forbidden-deaffiliation-FAs xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0"><entry `, `sip:dispatcher.fa@mcx.test</uri-entry>`,
 		// TS 24.481 clause 7.2.4.2: the multi-talker elements of <list-service> and of the member's <entry>.
 		`<multi-talker-control xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0">true<`,
@@ -64,9 +64,12 @@ func TestGroupDocumentRoundTrip(test *testing.T) {
 		}
 	}
 	// TS 24.481 clause 6.3.16.3: without <list>.
-	bare, err := groupDocument(group, false)
+	bare, err := (Config{}).groupDocument(group, false)
 	if err != nil || strings.Contains(string(bare), "<list>") || strings.Contains(string(bare), "<entry uri=") {
 		test.Fatalf("document excluding members still lists them: %v %s", err, bare)
+	}
+	if back, err := parseGroupDocument(bare); err != nil || len(back.MCData.Members)+len(back.MCVideo.Members) != 0 {
+		test.Fatalf("document excluding members lists them in the extension: %v %s", err, bare)
 	}
 	if _, err := parseGroupDocument([]byte(`<group xmlns="urn:oma:xml:poc:list-service"><list-service/></group>`)); err == nil {
 		test.Fatal("document without uri accepted")
@@ -139,6 +142,41 @@ func TestGMSGroupDocumentExcludingMembers(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
+// TS 24.481 clause 6.3.16.3: the same request at the document's address in the users tree: the owner, who is no member,
+// and a member get it without <list>; another user 403, an address without a document 404.
+func TestGroupDocumentExcludingMembersInUsersTree(test *testing.T) {
+	cfg, key := testConfig(), testKey(test)
+	cfg.Users[0].GroupManagement = &GroupManagementPolicy{Create: true}
+	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
+	send := func(user, method, document, contentType, body string) *httptest.ResponseRecorder {
+		request := bearerRequest(method, groupsAUID+"/users/"+url.PathEscape("sip:alice@mcx.test")+"/"+document,
+			tokenFor(test, cfg, key, user, testNow, cfg.ServerClientID), strings.NewReader(body))
+		request.Header.Set("Content-Type", contentType)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, request)
+		return rr
+	}
+	for name, member := range map[string]string{"one": "sip:bob@mcx.test", "two": "sip:erin@mcx.test"} {
+		document := `<group xmlns="urn:oma:xml:poc:list-service"><list-service uri="sip:` + name + `@mcx.test"><list><entry uri="` + member + `"/></list>` +
+			`<oxe:supported-services xmlns:oxe="urn:oma:xml:xdm:extensions"><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcptt"/></oxe:supported-services></list-service></group>`
+		if rr := send("alice", http.MethodPut, name, groupDocumentMIME, document); rr.Code != http.StatusCreated {
+			test.Fatalf("creation: %d %s", rr.Code, rr.Body.String())
+		}
+	}
+	ask := `<document xmlns="urn:3gpp:ns:mcpttGMOP:1.0"><request><get-excluding-memberlist/></request></document>`
+	for _, testCase := range []struct {
+		user, document string
+		status         int
+	}{{"alice", "one", 200}, {"bob", "one", 200}, {"bob", "two", 403}, {"alice", "none", 404}} {
+		rr := send(testCase.user, http.MethodPost, testCase.document, gmopMIME, ask)
+		if rr.Code != testCase.status || (rr.Code == 200 && (strings.Contains(rr.Body.String(), "sip:bob@") ||
+			!strings.Contains(rr.Body.String(), `uri="sip:one@mcx.test"`) || !strings.HasPrefix(rr.Header().Get("Content-Type"), groupDocumentMIME))) {
+			test.Errorf("%s at %s: %d %s", testCase.user, testCase.document, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2: an uploaded MCData group document without the project extension keeps its MCData elements
 // and the transmit right of its <is-list-member> rule.
 func TestUploadedMCDataGroup(test *testing.T) {
@@ -178,7 +216,7 @@ func TestGroupDocumentAcknowledgedCall(test *testing.T) {
 		CallPolicy: map[string]interface{}{"required_members": []interface{}{"sip:bob@mcx.test"},
 			"minimum_participants": float64(3), "acknowledgement_timeout_ms": float64(4500),
 			"acknowledgement_action": "proceed"}}
-	raw, err := groupDocument(group, true)
+	raw, err := (Config{}).groupDocument(group, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -226,9 +264,150 @@ func TestGroupDocumentAcknowledgedCall(test *testing.T) {
 		}
 	}
 	// A group without the keys has none of the elements.
-	raw, err = groupDocument(Group{ID: "sip:ops@mcx.test", Members: []string{"sip:alice@mcx.test"}}, true)
+	raw, err = (Config{}).groupDocument(Group{ID: "sip:ops@mcx.test", Members: []string{"sip:alice@mcx.test"}}, true)
 	if err != nil || strings.Contains(string(raw), "on-network-required") ||
 		strings.Contains(string(raw), "minimum-number-to-start") || strings.Contains(string(raw), "acknowledgement") {
 		test.Fatalf("acknowledged call elements without a call policy: %v\n%s", err, raw)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a group document without a protection element means a protected group; the elements of the
+// document's own MC service say otherwise.
+func TestGroupProtectionDefault(test *testing.T) {
+	for _, tc := range []struct {
+		name, elements string
+		media, floor   bool
+	}{
+		{"no element", "", true, true},
+		{"media only", "<g:protect-media>false</g:protect-media>", false, true},
+		{"floor control only", "<g:protect-floor-control-signalling>false</g:protect-floor-control-signalling>", true, false},
+		{"both false", "<g:protect-media>false</g:protect-media><g:protect-floor-control-signalling>0</g:protect-floor-control-signalling>", false, false},
+		{"MCVideo", "<g:mcvideo-protect-media>false</g:mcvideo-protect-media><g:mcvideo-protect-transmission-control>false</g:mcvideo-protect-transmission-control>", false, false},
+		{"MCData", "<g:mcdata-protect-media>false</g:mcdata-protect-media><g:mcdata-protect-transmission-control>false</g:mcdata-protect-transmission-control>", false, false},
+		{"MCVideo media true", "<g:protect-media>false</g:protect-media><g:mcvideo-protect-media>true</g:mcvideo-protect-media>", true, true},
+	} {
+		group, err := parseGroupDocument([]byte(`<group xmlns="urn:oma:xml:poc:list-service" xmlns:g="urn:3gpp:ns:mcpttGroupInfo:1.0">` +
+			`<list-service uri="sip:t@mcx.test">` + tc.elements + `</list-service></group>`))
+		if err != nil || group.ProtectMedia != tc.media || group.ProtectFloor != tc.floor {
+			test.Errorf("%s: media %v floor %v, %v", tc.name, group.ProtectMedia, group.ProtectFloor, err)
+		}
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.2.2 and 7.2.8: the MCVideo part, the MCData part and the maximum duration of a group document with
+// the standard elements only; the settings of the project extension, where present, have precedence, and its members are
+// added to those of the entries.
+func TestStandardGroupDocumentServices(test *testing.T) {
+	document := func(extension string) []byte {
+		return []byte(`<group xmlns="urn:oma:xml:poc:list-service" xmlns:g="urn:3gpp:ns:mcpttGroupInfo:1.0" xmlns:cp="urn:ietf:params:xml:ns:common-policy"` +
+			` xmlns:oxe="urn:oma:xml:xdm:extensions"><list-service uri="sip:t@mcx.test"><list>` +
+			`<entry uri="sip:a@mcx.test"><g:user-priority>7</g:user-priority><g:user-reception-priority>4</g:user-reception-priority>` +
+			`<g:mcvideo-mcvideo-id uri="sip:a.v@mcx.test"/><g:mcdata-mcdata-id uri="sip:a.d@mcx.test"/></entry>` +
+			`<entry uri="sip:b@mcx.test"><g:mcvideo-mcvideo-id uri="sip:b.v@mcx.test"/><g:mcdata-mcdata-id uri="sip:b.d@mcx.test"/></entry></list>` +
+			`<cp:ruleset><cp:rule id="m"><cp:conditions><is-list-member/></cp:conditions><cp:actions>` +
+			`<g:mcvideo-allow-emergency-call>true</g:mcvideo-allow-emergency-call>` +
+			`<g:mcdata-allow-transmit-data-in-this-group>true</g:mcdata-allow-transmit-data-in-this-group></cp:actions></cp:rule></cp:ruleset>` +
+			`<oxe:supported-services><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcvideo"><oxe:group-media><g:mcvideo-video-media/></oxe:group-media></oxe:service>` +
+			`<oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.sds"/><oxe:service enabler="urn:urn-7:3gpp-service.ims.icsi.mcdata.fd"/></oxe:supported-services>` +
+			`<g:on-network-max-participant-count>5</g:on-network-max-participant-count><g:on-network-maximum-duration>PT2M</g:on-network-maximum-duration>` +
+			`<g:mcvideo-on-network-maximum-duration>PT90S</g:mcvideo-on-network-maximum-duration>` +
+			`<g:mcdata-on-network-max-data-size-for-SDS>1000</g:mcdata-on-network-max-data-size-for-SDS>` + extension + `</list-service></group>`)
+	}
+	raw := document("")
+	if err := groupDocumentSchema.validate(raw); err != nil {
+		test.Fatalf("the test document is not schema-valid: %v", err)
+	}
+	group, err := parseGroupDocument(raw)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if want := (map[string]interface{}{"max_participants": 5.0, "maximum_duration_ms": 120000.0}); !reflect.DeepEqual(group.CallPolicy, want) {
+		test.Errorf("call policy %v", group.CallPolicy)
+	}
+	if want := (&GroupMCVideo{Members: []string{"sip:a.v@mcx.test", "sip:b.v@mcx.test"}, CallPolicy: map[string]interface{}{"maximum_duration_ms": 90000.0},
+		UserPriorities: map[string]int{"sip:a.v@mcx.test": 7}, UserReceptionPriorities: map[string]int{"sip:a.v@mcx.test": 4},
+		AllowEmergencyCall: true}); !reflect.DeepEqual(group.MCVideo, want) {
+		test.Errorf("MCVideo part %#v", group.MCVideo)
+	}
+	if want := (&GroupMCData{Members: []string{"sip:a.d@mcx.test", "sip:b.d@mcx.test"}, SDSSupported: true, FDSupported: true, AllowSDS: true,
+		AllowFD: true, AllowEnhancedStatus: true, TransmitAll: true, MaxSDSBytes: 1000}); !reflect.DeepEqual(group.MCData, want) {
+		test.Errorf("MCData part %#v", group.MCData)
+	}
+	// The parts survive the GMS writing the document again (a group regroup marks it).
+	written, err := (Config{}).groupDocument(group, true)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if back, err := parseGroupDocument(written); err != nil || !reflect.DeepEqual(back, group) {
+		test.Errorf("round trip %v\n%#v\n%#v", err, group, back)
+	}
+	extended, err := parseGroupDocument(document(`<configuration xmlns="urn:openmcx:ns:groupConfiguration:1.0">` +
+		`{"call_policy":{"maximum_duration_ms":5000},"mcvideo":{"members":["sip:x.v@mcx.test"]}}</configuration>`))
+	if err != nil || extended.CallPolicy["maximum_duration_ms"] != 5000.0 ||
+		!reflect.DeepEqual(extended.MCVideo.Members, []string{"sip:a.v@mcx.test", "sip:b.v@mcx.test", "sip:x.v@mcx.test"}) {
+		test.Errorf("the extension: %v %#v", err, extended)
+	}
+	// An MCPTT group document has neither part.
+	plain, err := parseGroupDocument([]byte(`<group xmlns="urn:oma:xml:poc:list-service"><list-service uri="sip:t@mcx.test"><list><entry uri="sip:a@mcx.test"/></list></list-service></group>`))
+	if err != nil || plain.MCVideo != nil || plain.MCData != nil || plain.CallPolicy != nil {
+		test.Errorf("an MCPTT group document: %v %#v", err, plain)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.2.2 and 7.2.8: what the GMS writes of an MCVideo and MCData group for a client that does not know
+// the project extension: the members' IDs in the entries, the media of the services and the MCData enablers.
+func TestGroupDocumentServiceMembers(test *testing.T) {
+	user := func(name string) User {
+		return User{MCPTTID: "sip:" + name + "@x", MCVideoID: "sip:" + name + ".v@x", MCDataID: "sip:" + name + ".d@x"}
+	}
+	cfg := Config{Users: []User{user("c"), user("b"), user("a"), {MCPTTID: "sip:p@x"}}}
+	group := Group{ID: "sip:g@x", Members: []string{"sip:a@x", "sip:b@x", "sip:p@x"},
+		// c is a member of the MCVideo part only, b not of the MCData part.
+		MCVideo: &GroupMCVideo{Members: []string{"sip:a.v@x", "sip:b.v@x", "sip:c.v@x"}},
+		MCData:  &GroupMCData{Members: []string{"sip:a.d@x"}, SDSSupported: true, FDSupported: true, AllowSDS: true}}
+	raw, err := cfg.groupDocument(group, true)
+	if err != nil {
+		test.Fatal(err)
+	}
+	if err := validateGroupDocument(raw, ""); err != nil {
+		test.Fatalf("%v\n%s", err, raw)
+	}
+	if back, err := parseGroupDocument(raw); err != nil || !reflect.DeepEqual(back.MCVideo, group.MCVideo) || !reflect.DeepEqual(back.MCData, group.MCData) {
+		test.Errorf("round trip: %v %#v %#v", err, back.MCVideo, back.MCData)
+	}
+	// Another vendor's client reads no <configuration>.
+	head, tail, _ := strings.Cut(string(raw), "<configuration")
+	_, tail, _ = strings.Cut(tail, "</configuration>")
+	other, err := parseGroupDocument([]byte(head + tail))
+	if err != nil || !reflect.DeepEqual(other.MCVideo.Members, []string{"sip:a.v@x", "sip:b.v@x"}) || !reflect.DeepEqual(other.MCData.Members, []string{"sip:a.d@x"}) ||
+		!other.MCData.SDSSupported || !other.MCData.FDSupported || other.MCData.AllowFD || other.ProtectMedia || other.ProtectFloor {
+		test.Errorf("without the extension: %v %#v %#v", err, other.MCVideo, other.MCData)
+	}
+	const gi = ` xmlns="urn:3gpp:ns:mcpttGroupInfo:1.0"`
+	for _, want := range []string{`<mcptt-speech` + gi, `<mcvideo-video-media` + gi, `<mcvideo-protect-media` + gi + `>false<`,
+		`<mcdata-protect-transmission-control` + gi + `>false<`} {
+		if !strings.Contains(string(raw), want) {
+			test.Errorf("the document lacks %s: %s", want, raw)
+		}
+	}
+	// An entry another client removes takes the member's MCVideo and MCData membership with it.
+	start, end := strings.Index(string(raw), `<entry uri="sip:a@x">`), strings.Index(string(raw), `<entry uri="sip:b@x">`)
+	less, err := parseGroupDocument([]byte(string(raw[:start]) + string(raw[end:])))
+	if err != nil || !reflect.DeepEqual(less.MCVideo.Members, []string{"sip:b.v@x", "sip:c.v@x"}) || len(less.MCData.Members) != 0 {
+		test.Errorf("after removing an entry: %v %#v %#v", err, less.MCVideo, less.MCData)
+	}
+	// A member without the list right reads no one else's IDs.
+	own, _ := readableGroup(group, "sip:a@x", false, "sip:a.v@x", "sip:a.d@x")
+	raw, err = cfg.groupDocument(own, true)
+	if err != nil || strings.Contains(string(raw), "sip:b") || strings.Contains(string(raw), "sip:c") || !strings.Contains(string(raw), `uri="sip:a.v@x"`) {
+		test.Errorf("a member's own document: %v %s", err, raw)
+	}
+	// Neither SDS nor FD supported: no MCData service; a protected group leaves the elements out (absent means "true").
+	group.MCData.SDSSupported, group.MCData.FDSupported, group.ProtectMedia, group.ProtectFloor = false, false, true, true
+	if raw, _ = cfg.groupDocument(group, true); strings.Contains(string(raw), "icsi.mcdata") || strings.Contains(string(raw), "<mcvideo-protect") {
+		test.Errorf("unsupported MCData, protected group: %s", raw)
 	}
 }

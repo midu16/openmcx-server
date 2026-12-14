@@ -32,6 +32,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 
 CA = '/ca.crt'
 IDMS = 'https://idms:8443'
@@ -134,6 +135,16 @@ def internal(client_id, secret, url):
     except ValueError:
         parsed = None
     return dict(status=status, body=parsed)
+
+
+# ------------------------------------------------------------------------------
+def group(client_id, secret, identity, url):
+    """A group document (TS 24.481 clause 6.3.3.2.3) read as the MCS server identity: status and the member IDs."""
+    auth = base64.b64encode(f'{client_id}:{secret}'.encode()).decode()
+    headers = {'Authorization': f'Basic {auth}', 'X-3GPP-Asserted-Identity': f'"{identity}"'}
+    status, _, body = request('GET', url, None, headers)
+    entries = ET.fromstring(body).iter('{urn:oma:xml:poc:list-service}entry') if status == 200 else ()
+    return dict(status=status, members=[entry.get('uri') for entry in entries])
 
 
 # ------------------------------------------------------------------------------
@@ -263,6 +274,7 @@ if __name__ == '__main__':
                 'login': login,
                 'api': api,
                 'internal': internal,
+                'group': group,
                 'set-password': set_password,
                 'fetch': fetch,
                 'console': console,

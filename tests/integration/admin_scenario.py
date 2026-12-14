@@ -148,14 +148,15 @@ def main():
 
     # ------------------------------------------------------------------------------
     def gms_group(group_id):
-        """The GMS's internal record of the group, or {}."""
+        """The members of the group document at the GMS, read as an MCS server, or {}."""
         out = helper(
-            'internal',
+            'group',
             site['server_client_id'],
             site['server_secret'],
-            f'https://gms:8443/internal/group?id={quote(group_id)}',
+            site['service_uri'],
+            f'https://gms:8443/xcap-root/org.openmobilealliance.groups/global/byGroupID/{quote(group_id)}',
         )
-        return out['body'] if out['status'] == 200 and isinstance(out['body'], dict) else {}
+        return dict(members=out['members']) if out['status'] == 200 else {}
 
     # ------------------------------------------------------------------------------
     def client_command(role, text, config):

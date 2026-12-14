@@ -332,7 +332,7 @@ SipResponse McServer::negotiated_affiliation(const SipMessage &message, const st
   // Clause 9.2.2.2.8 step 3.
   bool authorised = false;
   try {
-    authorised = may_request_affiliation(user_profile(originator));
+    authorised = may_recommend_affiliation(user_profile(originator));
   } catch (const std::exception &) {
     authorised = false; // no user profile: no right
   }

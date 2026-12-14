@@ -185,6 +185,12 @@ void Clause_7_3_4_Settings() {
   user.settings = read_service_settings(poc_settings_xml("c1", 0, true), "c1", now + 60);
   assert(cached_answer_mode(user, now) == "Manual");
   assert(cached_answer_mode(user, now + 60).empty());
+  // Step 11: the selected user profile is asked for by its index while the settings last, else none is named (step 12).
+  ServedUser served;
+  assert(active_profile_query(&served, now).empty() && active_profile_query(nullptr, now).empty());
+  served.settings = read_service_settings(poc_settings_xml("c1", 3, false), "c1", now + 60);
+  assert(active_profile_query(&served, now) == "&profile_index=3");
+  assert(active_profile_query(&served, now + 60).empty());
   // TS 24.379 clauses 10.1.1.3.2 and 17.3.2.1.2 steps 7 and 8: a group call INVITE has the member's own Answer-Mode
   // Indication, whatever the call policy; the policy's only without cached settings; none for a member of a peer.
   assert(group_answer_mode(user, now, "Auto") == "Manual");

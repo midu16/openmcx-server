@@ -38,8 +38,8 @@ import (
 //     TS 24.484 clause 9.3.2.1 item 11 b lists directly and the later ones in its <anyExt>.
 //
 // What the schema cannot express goes in this implementation's namespace, as for
-// the MCPTT profile: the emergency private call recipients (the schema's single
-// <MCVideoPrivateRecipient> requires a ProSe user entry), a user who cannot be
+// the MCPTT profile: several emergency private call recipients (the schema has a
+// single <MCVideoPrivateRecipient>, profile_mandatory.go), a user who cannot be
 // called, and the rights of TS 24.281 that TS 24.484 has no element for (starting
 // a remote transmission, video push to and pull from the server).
 const (
@@ -55,6 +55,7 @@ type mcvideoProfileXML struct {
 	ProfileIndex int                      `xml:"user-profile-index,attr"`
 	Status       bool                     `xml:"Status"`
 	ProfileName  string                   `xml:"ProfileName,omitempty"`
+	Preselected  *struct{}                `xml:"Pre-selected-indication"`
 	Common       mcvideoCommon            `xml:"Common"`
 	OnNetwork    *mcvideoOnNetwork        `xml:"OnNetwork,omitempty"`
 	Ruleset      *profileRuleset          `xml:"urn:ietf:params:xml:ns:common-policy ruleset,omitempty"`
@@ -64,7 +65,9 @@ type mcvideoProfileXML struct {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 9.3.2.1 item 8: the <Common> element.
 type mcvideoCommon struct {
-	Index       string              `xml:"index,attr"`
+	Index string `xml:"index,attr"`
+	// Added when the document is served (profile_mandatory.go).
+	UserAlias   *profileUserAlias   `xml:"UserAlias,omitempty"`
 	UserID      profileEntry        `xml:"MCVideoUserID"`
 	PrivateCall *mcvideoPrivateCall `xml:"PrivateCall,omitempty"`
 	GroupCall   mcvideoGroupCall    `xml:"MCVideo-group-call"`
@@ -94,6 +97,20 @@ type mcvideoGroupInitiation struct {
 // TS 24.484 clause 9.3.2.1 item 8 d: the <PrivateCall> element of <Common>.
 type mcvideoPrivateCall struct {
 	List mcvideoPrivateCallList `xml:"PrivateCallList"`
+	// Item 8 d ii): added when the document is served (profile_mandatory.go).
+	Emergency *mcvideoPrivateEmergency `xml:"EmergencyCall,omitempty"`
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 9.3.2.3 (EmergencyCallType, MCVideoPrivateRecipientEntryType): the emergency private call's
+// recipient, as profilePrivateEmergency; its zero <User-Info-ID> names no ProSe user.
+type mcvideoPrivateEmergency struct {
+	Recipient struct {
+		Entry profileEntry `xml:"entry"`
+		ProSe struct {
+			UserInfoID string `xml:"User-Info-ID"`
+		} `xml:"ProSeUserID-entry"`
+	} `xml:"MCVideoPrivateRecipient"`
 }
 
 // ------------------------------------------------------------------------------
@@ -151,7 +168,10 @@ type mcvideoOnNetworkExtXML struct {
 // TS 24.484 clause 9.3.2.1 (project extension): the element of this implementation's own namespace.
 type mcvideoProfileExtension struct {
 	EmergencyRecipients *profileRecipients `xml:"emergency-private-call-recipients,omitempty"`
-	NotCallable         bool               `xml:"not-callable,omitempty"`
+	// Several recipients of a private emergency alert, where the schema has one; added when the document is served
+	// (profile_mandatory.go).
+	AlertRecipients *profileRecipients `xml:"private-emergency-alert-recipients,omitempty"`
+	NotCallable     bool               `xml:"not-callable,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -173,6 +193,7 @@ type mcvideoRights struct {
 	// <allow-request-affiliated-groups> and <allow-request-to-affiliate-other-users> (TS 24.484 clause 9.3.2.7).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
 	AffiliateOthers         bool `json:"affiliate_others,omitempty"`
+	RecommendAffiliation    bool `json:"recommend_affiliation,omitempty"`
 	// <allow-query-functional-alias-other-user> (TS 24.281 clause 20.2.2.2.10 step 1).
 	FunctionalAliasQuery bool `json:"functional_alias_query,omitempty"`
 	// The affiliation rules of the user's MCVideo groups, by group ID, in the form of the MCPTT and MCData ones
@@ -214,7 +235,7 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 	add := func(space string) func(bool, string) {
 		return func(ok bool, name string) {
 			if ok {
-				out = append(out, profileRight{space, name})
+				out = append(out, profileRight{space: space, name: name})
 			}
 		}
 	}
@@ -230,6 +251,9 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 		video(private.IncomingAny, "allow-to-receive-private-call-from-any-user")
 		video(private.AmbientRemote, "allow-request-remote-initiated-ambient-viewing")
 		video(private.AmbientLocal, "allow-request-locally-initiated-ambient-viewing")
+		if private.DenyMediaProtection {
+			out = append(out, profileRight{mcvideoProfileNS, "allow-private-call-media-protection", true})
+		}
 	}
 	alert, alertCancel := false, false
 	if private := rights.PrivateCall; private != nil {
@@ -258,6 +282,7 @@ func mcvideoProfileRights(rights mcvideoRights) []profileRight {
 	video(rights.Regroup, "allow-regroup")
 	video(rights.RequestAffiliatedGroups, "allow-request-affiliated-groups")
 	video(rights.AffiliateOthers, "allow-request-to-affiliate-other-users")
+	video(rights.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
 	video(rights.AllowRevokeTransmit, "allow-revoke-transmit")
 	video(rights.FunctionalAliasTakeover, "allow-takeover-functional-alias-other-user")
 	video(rights.FunctionalAliasQuery, "allow-query-functional-alias-other-user")
@@ -291,6 +316,7 @@ func (svc *service) mcvideoProfileXML(user User) (mcvideoProfileXML, error) {
 			return mcvideoProfileXML{}, fmt.Errorf("MCVideo group call priority %d out of range", groupCall.Priority)
 		}
 		doc.Common.GroupCall.Priority = groupCall.Priority
+		doc.Common.GroupCall.MaxCallsN6 = max(groupCall.MaxCalls, 1)
 	}
 	doc.Common.AnyExt = &locationURIExt{LocationURI: svc.locationDocumentURI(user.MCVideoID, user.profileIndex())}
 	ext := &mcvideoProfileExtension{}
@@ -383,31 +409,46 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 		}
 		return rights.AdhocCall
 	}
+	group := func() *GroupCallPolicy {
+		if rights.GroupCall == nil {
+			rights.GroupCall = &GroupCallPolicy{}
+		}
+		return rights.GroupCall
+	}
 	setters := map[string]func(){
-		"allow-private-call":                                          func() { private().Allow = true },
-		"allow-automatic-commencement":                                func() { private().AutomaticCommencement = true },
-		"allow-manual-commencement":                                   func() { private().ManualCommencement = true },
-		"allow-force-auto-answer":                                     func() { private().ForceAutoAnswer = true },
-		"allow-private-call-to-any-user":                              func() { private().AnyTarget = true },
-		"allow-emergency-private-call":                                func() { private().Emergency = true },
-		"allow-cancel-private-emergency-call":                         func() { private().EmergencyCancel = true },
-		"allow-to-receive-private-call-from-any-user":                 func() { private().IncomingAny = true },
-		"allow-request-remote-initiated-ambient-viewing":              func() { private().AmbientRemote = true },
-		"allow-request-locally-initiated-ambient-viewing":             func() { private().AmbientLocal = true },
-		"allow-adhoc-group-call":                                      func() { adhoc().Allow = true },
+		"allow-private-call":                              func() { private().Allow = true },
+		"allow-automatic-commencement":                    func() { private().AutomaticCommencement = true },
+		"allow-manual-commencement":                       func() { private().ManualCommencement = true },
+		"allow-force-auto-answer":                         func() { private().ForceAutoAnswer = true },
+		"allow-private-call-to-any-user":                  func() { private().AnyTarget = true },
+		"allow-emergency-private-call":                    func() { private().Emergency = true },
+		"allow-cancel-private-emergency-call":             func() { private().EmergencyCancel = true },
+		"allow-to-receive-private-call-from-any-user":     func() { private().IncomingAny = true },
+		"allow-request-remote-initiated-ambient-viewing":  func() { private().AmbientRemote = true },
+		"allow-request-locally-initiated-ambient-viewing": func() { private().AmbientLocal = true },
+		"allow-adhoc-group-call":                          func() { adhoc().Allow = true },
+		"allow-adhoc-group-call-participation":            func() { adhoc().Participation = true },
+		"allow-emergency-group-call":                      func() { group().Emergency = true },
+		"allow-cancel-group-emergency":                    func() { group().EmergencyCancel = true },
+		"allow-imminent-peril-call":                       func() { group().Imminent = true },
+		"allow-cancel-imminent-peril":                     func() { group().ImminentCancel = true },
+		// One element each for group and private emergency alerts (TS 24.281 clause 6.3.3.1.12).
+		"allow-activate-emergency-alert":                              func() { private().Alert, group().Alert = true, true },
+		"allow-cancel-emergency-alert":                                func() { private().AlertCancel, group().AlertCancel = true, true },
 		"allow-emergency-adhoc-group-call":                            func() { adhoc().Emergency = true },
 		"allow-imminent-peril-adhoc-group-call":                       func() { adhoc().Imminent = true },
 		"allow-to-modify-adhoc-group-call-participants-info":          func() { adhoc().Modify = true },
 		"allow-activate-adhoc-group-emergency-alert":                  func() { adhoc().Alert = true },
 		"allow-cancel-adhoc-group-emergency-alert":                    func() { adhoc().AlertCancel = true },
 		"allow-to-recv-adhoc-group-emergency-alert-participants-info": func() { adhoc().AlertParticipants = true },
-		"allow-regroup":                                               func() { rights.Regroup = true },
-		"allow-revoke-transmit":                                       func() { rights.AllowRevokeTransmit = true },
-		"allow-takeover-functional-alias-other-user":                  func() { rights.FunctionalAliasTakeover = true },
-		"allow-functional-alias-binding-with-group":                   func() { rights.FunctionalAliasBinding = true },
-		"allow-query-functional-alias-other-user":                     func() { rights.FunctionalAliasQuery = true },
-		"allow-request-affiliated-groups":                             func() { rights.RequestAffiliatedGroups = true },
-		"allow-request-to-affiliate-other-users":                      func() { rights.AffiliateOthers = true },
+		"allow-regroup":                              func() { rights.Regroup = true },
+		"allow-revoke-transmit":                      func() { rights.AllowRevokeTransmit = true },
+		"allow-takeover-functional-alias-other-user": func() { rights.FunctionalAliasTakeover = true },
+		"allow-functional-alias-binding-with-group":  func() { rights.FunctionalAliasBinding = true },
+		"allow-query-functional-alias-other-user":    func() { rights.FunctionalAliasQuery = true },
+		"allow-request-affiliated-groups":            func() { rights.RequestAffiliatedGroups = true },
+		"allow-request-to-affiliate-other-users":     func() { rights.AffiliateOthers = true },
+		"allow-recommend-to-affiliate-other-users":   func() { rights.RecommendAffiliation = true },
 	}
 	own := map[string]func(){
 		"allow-remote-transmit":        func() { rights.AllowRemoteTransmit = true },
@@ -424,13 +465,45 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 			set()
 		}
 	}
+	// TS 24.484 clause 9.3.2.7: "false" is "not authorised to participate in private calls". TS 24.281 gives an absent
+	// element no meaning, and the documents generated here leave it out.
+	if doc.Ruleset.denied(mcvideoProfileNS, "allow-private-call-participation") {
+		no := false
+		private().Callable = &no
+	}
+	// Protection is allowed by default: only "false" denies it.
+	if doc.Ruleset.denied(mcvideoProfileNS, "allow-private-call-media-protection") {
+		private().DenyMediaProtection = true
+	}
+	if limit := profileLimit(doc.Common.GroupCall.MaxCallsN6); limit > 0 {
+		group().MaxCalls = limit
+	}
+	dedicated := func(entry profileEntry, set func(string)) {
+		if entry.EntryInfo == "DedicatedGroup" && entry.URI != "" {
+			set(entry.URI)
+		}
+	}
+	dedicated(doc.Common.GroupCall.Emergency.Entry, func(id string) { group().EmergencyGroup = id })
+	dedicated(doc.Common.GroupCall.Imminent.Entry, func(id string) { group().ImminentGroup = id })
+	dedicated(doc.Common.GroupCall.Alert.Entry, func(id string) { group().AlertGroup = id })
+	if doc.Common.GroupCall.Priority != 0 {
+		group().Priority = doc.Common.GroupCall.Priority
+	}
 	if call := doc.Common.PrivateCall; call != nil {
 		for _, entry := range call.List.OnNetwork {
 			private().Targets = append(private().Targets, entry.URI.URI)
 		}
+		// The extension below takes precedence: the schema has one recipient.
+		if emergency := call.Emergency; emergency != nil {
+			if entry := emergency.Recipient.Entry; entry.EntryInfo == "LocallyDetermined" {
+				private().EmergencyAny = true
+			} else if entry.EntryInfo == "UsePreConfigured" && entry.URI != "" {
+				private().EmergencyRecipients = []string{entry.URI}
+			}
+		}
 	}
 	if on := doc.OnNetwork; on != nil {
-		rights.MaxAffiliations = on.MaxAffiliationsN2
+		rights.MaxAffiliations = profileLimit(on.MaxAffiliationsN2)
 		if on.RemoteSelection != nil {
 			for _, entry := range on.RemoteSelection.Entries {
 				rights.RemoteGroupSelection = append(rights.RemoteGroupSelection, entry.URI)
@@ -450,11 +523,12 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 	}
 	if ext := doc.Extension; ext != nil {
 		if rc := ext.EmergencyRecipients; rc != nil {
-			if rc.EntryInfo == "LocallyDetermined" {
-				private().EmergencyAny = true
-			} else {
-				private().EmergencyRecipients = rc.URIs
-			}
+			private().EmergencyAny = rc.EntryInfo == "LocallyDetermined"
+			private().EmergencyRecipients = rc.URIs
+		}
+		if rc := ext.AlertRecipients; rc != nil {
+			private().AlertAny = rc.EntryInfo == "LocallyDetermined"
+			private().AlertRecipients = rc.URIs
 		}
 		if ext.NotCallable {
 			no := false
@@ -520,11 +594,24 @@ func (svc *service) mcvideoProfileDocument(id string) ([]byte, int, int) {
 	if err != nil {
 		return nil, 0, http.StatusInternalServerError
 	}
+	if svc.mcvideoProfileDeleted(user) {
+		return nil, index, http.StatusNotFound
+	}
 	// TS 24.484 clause 6.3.4.3: the document an authorised CMC stored, while it is the latest change.
 	if stored, updated := svc.uploadedMCVideoProfile(user, generated); updated {
 		return stored, index, http.StatusOK
 	}
-	return generated, index, http.StatusOK
+	doc, err := svc.mcvideoProfileXML(user)
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError
+	}
+	doc = doc.completed(user)
+	doc.Preselected = svc.generatedPreselected(mcvideoProfileAUID, user)
+	raw, err := xml.Marshal(doc)
+	if err != nil {
+		return nil, 0, http.StatusInternalServerError
+	}
+	return append([]byte(xml.Header), raw...), index, http.StatusOK
 }
 
 // ------------------------------------------------------------------------------
@@ -541,6 +628,12 @@ func (svc *service) getMCVideoProfile(writer http.ResponseWriter, request *http.
 		return
 	}
 	raw, index, status := svc.mcvideoProfileDocument(id)
+	if user, known := svc.siteUser("mcvideo_id", id); known {
+		if further, ok := svc.furtherProfileNamed(mcvideoProfileAUID, user, request.PathValue("document")); ok {
+			writeDocument(writer, request, further, mcvideoProfileMIME)
+			return
+		}
+	}
 	if status == http.StatusOK && request.PathValue("document") != mcvideoProfileDocumentName(index) {
 		status = http.StatusNotFound
 	}
@@ -562,7 +655,7 @@ func (svc *service) checkMCVideoProfileDocuments() error {
 		doc, err := svc.mcvideoProfileXML(user)
 		var raw []byte
 		if err == nil {
-			raw, err = xml.Marshal(doc)
+			raw, err = xml.Marshal(doc.completed(user))
 		}
 		if err == nil {
 			err = schemaError(mcvideoProfileSchema.validate(raw))

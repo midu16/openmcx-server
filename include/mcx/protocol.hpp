@@ -389,7 +389,8 @@ unsigned parse_profile_index(std::string_view xml);
 //------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.1 items 9 to 11, 9.4.2.1 and 10.4.2.1 item 4 (in the <anyExt> of <on-network>): the
 // Resource-Priority header field values of an MCPTT, MCVideo or MCData service configuration document, by level
-// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101).
+// ("emergency", "imminent", "normal"), each "<namespace>.<priority>" (RFC 4412 with RFC 8101). A document may have none
+// (no <on-network>, or an MCData one without its <anyExt>): no values.
 std::map<std::string, std::string> parse_service_resource_priorities(std::string_view xml);
 
 //------------------------------------------------------------------------------
@@ -447,11 +448,61 @@ struct ServiceFloorControl {
 ServiceFloorControl parse_service_floor_control(std::string_view xml);
 
 //------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.7 (MCPTT) and 9.4.2.7 (MCVideo): the call values of <on-network>, in milliseconds; absent
+// when the document does not have the element, and the server's own value then stands.
+struct ServiceCallSettings {
+  // MCPTT <private-call>/<hang-time>, MCVideo <private-call-hang-timer>: T4 (TS 24.380 clause 11.1.3), T1 (TS 24.581
+  // clause 11.1.3) of a private call.
+  std::optional<std::uint64_t> private_hang_ms;
+  // MCPTT <private-call>/<max-duration-with-floor-control> and <max-duration-without-floor-control>.
+  std::optional<std::uint64_t> private_max_ms, private_max_without_floor_ms;
+  // MCPTT <emergency-call>/<private-cancel-timeout> and <group-time-limit> (TNG2, TS 24.379 clause 6.3.3.5.2).
+  std::optional<std::uint64_t> private_emergency_ms, group_emergency_ms;
+  // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the <anyExt>.
+  std::optional<std::uint64_t> adhoc_hang_ms, adhoc_max_ms;
+  // MCPTT <num-levels-priority-hierarchy>, 4 to 256 (TS 24.380 clause 14.3.3).
+  std::optional<unsigned> priority_levels;
+  // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4").
+  std::map<std::string, std::uint64_t> transmission_timers;
+};
+
+ServiceCallSettings parse_service_call_settings(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.2.2.7: the settings of an MCPTT UE configuration document the client applies. A limit the document
+// does not have is absent.
+struct UeConfiguration {
+  // <Max-Simul-Call-N10>, <Max-Simul-Call-N4> and <Max-Simul-Trans-N5>.
+  std::optional<unsigned> max_private_calls, max_group_calls, max_transmissions;
+  // <Prioritized-MCPTT-Group>: the <group-priority-hierarchy> of each <MCPTT-Group-ID>, 0 the lowest, 7 the highest.
+  std::map<std::string, unsigned> group_priorities;
+  // <IPv6Preferred>, for a UE with both IPv4 and IPv6.
+  bool ipv6_preferred = false;
+};
+
+UeConfiguration parse_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clauses 9.2.2.7 and 10.2.2.7: the settings of an MCVideo or MCData UE configuration document.
+struct ServiceUeConfiguration {
+  // "mcvideo" or "mcdata", by the root element.
+  std::string service;
+  // The limits of <common> by element name ("Max-Simul-Trans-Nc5", "Max-Simul-SDS-Txns-Nc4", ...).
+  std::map<std::string, unsigned> limits;
+  // The <group-priority-hierarchy> of each group by the list that has it ("Prioritized-MCVIDEO-Group",
+  // "SDS-Presentation-Priority", ...).
+  std::map<std::string, std::map<std::string, unsigned>> priorities;
+  bool ipv6_preferred = false;
+};
+
+ServiceUeConfiguration parse_service_ue_configuration(std::string_view xml);
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 10.4.2.1 items e) and f) (MCData) with clause 10.4.2.6: <file-availability>, in seconds; without
-// <max-file-availability> "there is no limit imposed on file availability time" (no value).
+// <max-file-availability> "there is no limit imposed on file availability time" (no value). default_s has no value in a
+// document without <on-network>.
 struct McDataFileAvailability {
-  std::uint64_t default_s = 0;
-  std::optional<std::uint64_t> max_s;
+  std::optional<std::uint64_t> default_s, max_s;
 };
 
 McDataFileAvailability parse_mcdata_file_availability(std::string_view xml);
@@ -518,6 +569,26 @@ InitialHttpProxy parse_initial_http_proxy(std::string_view xml);
 // TS 24.484 clause 7.2.2.1 item 3 f) (TS 24.483 clause 8.2.44 KMS): the <kms> of <App-Server-Info>, "the URI used to
 // contact the key management server"; the element is mandatory, its value empty when the document names none.
 std::string parse_initial_kms(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 7.2.2.7: the settings of an MCS UE initial configuration document for on-network operation.
+struct InitialConfiguration {
+  std::string domain;
+  // <Default-user-profile>: its "User-ID" and "user-profile-index"; empty and absent without one.
+  std::string default_user;
+  std::optional<unsigned> default_profile;
+  // The floor participant's timers of <Timers> by name ("T100", "T101", "T103", "T104", "T132"), in seconds.
+  std::map<std::string, unsigned> timers;
+  // The addresses by element name: "idms-auth-endpoint", "idms-token-endpoint", "http-proxy", "gms", "cms", "kms",
+  // "GMS-URI", "group-creation-XUI", "GMS-XCAP-root-URI", "CMS-XCAP-root-URI".
+  std::map<std::string, std::string> addresses;
+  // The <Server-URI> and the <IPv6-Required> of each MC service ("mcptt", "mcvideo", "mcdata").
+  std::map<std::string, std::string> servers;
+  std::map<std::string, bool> ipv6_required;
+};
+
+InitialConfiguration parse_initial_configuration(std::string_view xml);
+
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.4.2: <preconfigured-group-use-only> of a group document (<list-service>): calls on
 // the group are not allowed (TS 24.379 clause 10.1.5.2.1 step 1A, warning 167 of TS 24.379 table 4.4.2-2).
@@ -540,10 +611,13 @@ GroupFloorSettings parse_group_floor_settings(std::string_view xml);
 
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.2 with TS 24.282 clause 11.1 5), 10) and 9.2.2.2.1 3)a): the SDS elements of an MCData group
-// document's <list-service>: <mcdata-allow-short-data-service> (false when absent), <mcdata-on-network-max-data-size-
-// for-SDS> (no limit when absent) and <preconfigured-group-use-only>.
+// document's <list-service>: <mcdata-allow-short-data-service>, <mcdata-on-network-max-data-size-for-SDS> (no limit
+// when absent) and <preconfigured-group-use-only>.
 struct McdataGroupSds {
-  bool allow_sds = false;
+  // <mcdata-allow-short-data-service>: "true" when absent (TS 24.481 clause 7.2.8; TS 24.282 clause 9.1 refuses an SDS
+  // when it is "false"). An SDS session needs the element present and "true" (TS 24.282 clause 11.1 10)).
+  bool allow_sds = true;
+  bool allow_sds_session = false;
   std::optional<std::uint64_t> max_sds_bytes;
   bool preconfigured_use_only = false;
   // FD (TS 24.282 clause 10.1, 11.1 step 6): <mcdata-allow-file-distribution> (an absent element allows, as TS 24.282

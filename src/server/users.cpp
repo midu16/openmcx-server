@@ -71,7 +71,7 @@ std::string McServer::conference_subscriber(const std::string &dialog) const {
 // those of the constituent groups, or for a user regroup the users named.
 Json McServer::group_profile(const std::string &id) {
   if (const auto found = regroups_.find(id); found != regroups_.end()) {
-    auto group = service_members(internal("gms", "/internal/group?id=" + url_encode(found->second.preconfigured)));
+    auto group = service_members(gms_group(found->second.preconfigured));
     group["id"] = id;
     group.erase("preconfigured_use_only");
     group["regrouped"] = false;
@@ -79,7 +79,7 @@ Json McServer::group_profile(const std::string &id) {
     for (const auto &constituent : found->second.groups) {
       Json document;
       try {
-        document = service_members(internal("gms", "/internal/group?id=" + url_encode(constituent)));
+        document = service_members(gms_group(constituent));
       } catch (const std::exception &) {
         continue;
       }
@@ -94,7 +94,7 @@ Json McServer::group_profile(const std::string &id) {
     group["members"] = members;
     return with_protection(std::move(group));
   }
-  return with_protection(service_members(internal("gms", "/internal/group?id=" + url_encode(id))));
+  return with_protection(service_members(gms_group(id)));
 }
 
 //------------------------------------------------------------------------------

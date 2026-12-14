@@ -143,7 +143,7 @@ func (svc *service) documentOf(id string) (*storedGroupDocument, bool) {
 	if !ok {
 		return nil, false
 	}
-	raw, err := groupDocument(group, true)
+	raw, err := svc.cfg.groupDocument(group, true)
 	if err != nil {
 		return nil, false
 	}
@@ -275,7 +275,7 @@ func writeXCAPError(writer http.ResponseWriter, err error) {
 // TS 24.481 clause 6.3.3.3, clause 6.3.8.3, clause 6.3.11.3 and clause 6.3.12.3: fetch the document, an element, an
 // attribute or the namespace bindings (RFC 4825 section 8.3).
 func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, target xcapTarget) {
-	claims, ok := svc.authenticateBearer(writer, request)
+	claims, server, ok := svc.groupReader(writer, request)
 	if !ok {
 		return
 	}
@@ -283,7 +283,7 @@ func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, t
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}
-	full := svc.mayManage(claims.MCPTTID, target.doc)
+	full := server || svc.mayManage(claims.MCPTTID, target.doc)
 	var raw []byte
 	if full {
 		raw = target.doc.XML
@@ -299,7 +299,7 @@ func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, t
 			writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
 			return
 		}
-		if raw, err = groupDocument(readable, true); err != nil {
+		if raw, err = svc.cfg.groupDocument(readable, true); err != nil {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
 		}
@@ -449,6 +449,7 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 			doc.Version = previous.Version + 1
 		}
 		svc.groupDocs.groups[next.ID] = doc
+		svc.reportSettingsWithoutEffect(next.ID, identity, raw, nil)
 		return documentETag(raw), svc.saveDocumentLocked(doc)
 	}
 	previous := target.doc
@@ -467,7 +468,11 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 		doc.Version = stored.Version + 1
 	}
 	svc.groupDocs.groups[doc.ID] = doc
-	return documentETag(raw), svc.saveDocumentLocked(doc)
+	svc.reportSettingsWithoutEffect(next.ID, identity, raw, previous.XML)
+	if err := svc.saveDocumentLocked(doc); err != nil {
+		return "", err
+	}
+	return documentETag(raw), svc.updateRegroupMarksLocked(next)
 }
 
 // ------------------------------------------------------------------------------
@@ -539,8 +544,7 @@ func (svc *service) xcapDelete(writer http.ResponseWriter, request *http.Request
 // with the GMOP requests of the temporary group procedures (TS 24.481 clause 6.3.14 and clause 6.3.15).
 func (svc *service) routesGroupDocuments(mux *http.ServeMux) {
 	users := groupsAUID + "/users/{xui}/{rest...}"
-	// TS 24.481 clause 6.3.14.3.1: a GMOP request forming a temporary group in the users tree.
-	mux.HandleFunc("POST "+users, svc.createTemporaryGroup)
+	mux.HandleFunc("POST "+users, svc.postUsersTree)
 	for _, method := range []string{"GET", "PUT", "DELETE"} {
 		method := method
 		handle := func(target xcapTarget, writer http.ResponseWriter, request *http.Request) {

@@ -613,10 +613,11 @@ LABS = [
         ['mcptt', 'regroup', 'split'],
     ),
     # RFC 4825 section 8.2.5 with TS 24.481 clause 7.2.4 and TS 24.484 clause 8.3.2.3: schema validation of the documents.
+    # With a KMS: the clients' group documents have no protection elements, so these groups are protected (clause 7.2.8).
     lab(
         'group-management',
         'single',
-        ['--group-management'],
+        ['--group-management'] + KEYS,
         ['group_management_scenario', 'xcap_schema_scenario'],
         ['mcptt', 'common'],
     ),
@@ -672,6 +673,14 @@ LABS = [
         'single',
         ['--private-call', '--mcdata', '--mcvideo', '--group-management'],
         ['service_config_scenario'],
+        ['common', 'mcdata', 'mcptt', 'mcvideo'],
+    ),
+    # TS 24.484 and TS 24.481: the settings of the stored documents change what the servers and the client do.
+    lab(
+        'stored-settings',
+        'single',
+        ['--private-call', '--priority', *KEYS, '--mcdata', '--mcvideo', '--group-management'],
+        ['stored_settings_scenario'],
         ['common', 'mcdata', 'mcptt', 'mcvideo'],
     ),
     # TS 24.481 clause 6.3.13.2.2: the MCData server subscribing to group documents.
@@ -787,6 +796,14 @@ LABS = [
         ['--private-call', '--mcvideo', '--mcdata'] + KEYS + ['--integrity-protection', '--kms-key-period', '120'],
         ['csk_renewal_scenario'],
         ['mcptt', 'mcvideo', 'mcdata', 'protected'],
+    ),
+    # TS 24.481 clause 7.2.8 NOTE 4, TS 33.180 clause 9.4.2: a group with protected floor control and clear media.
+    lab(
+        'floor-protection',
+        'single',
+        KEYS + ['--floor-protection-only'],
+        ['floor_protection_scenario'],
+        ['mcptt', 'protected'],
     ),
     lab(
         'preempt-ssrc',

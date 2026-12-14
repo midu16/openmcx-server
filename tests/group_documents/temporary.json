@@ -1,0 +1,10 @@
+{
+  "id": "sip:temp@mcx.test",
+  "members": [],
+  "protect_media": false,
+  "protect_floor": false,
+  "temporary_constituents": [
+    "sip:a@mcx.test",
+    "sip:b@mcx.test"
+  ]
+}

@@ -10,8 +10,12 @@
 package common
 
 import (
+	"encoding/json"
 	"encoding/xml"
+	"maps"
+	"reflect"
 	"slices"
+	"strings"
 )
 
 // ------------------------------------------------------------------------------
@@ -44,6 +48,10 @@ func applyProfile(user User, doc profileXML) User {
 	private.IncomingAny = rights["allow-to-receive-private-call-from-any-user"]
 	private.AmbientRemote = rights["allow-request-remote-initiated-ambient-listening"]
 	private.AmbientLocal = rights["allow-request-locally-initiated-ambient-listening"]
+	private.OverrideTransmission = rights["allow-override-of-transmission"]
+	// TS 24.484 tables 8.3.2.7-22 and 8.3.2.7-23: protection is allowed by default, so only "false" denies it.
+	private.DenyMediaProtection = doc.Ruleset.denied(profileNS, "allow-private-call-media-protection")
+	private.DenyFloorProtection = doc.Ruleset.denied(profileNS, "allow-private-call-floor-control-protection")
 	callable := rights["allow-private-call-participation"]
 	private.Callable = &callable
 	if call := doc.Common.PrivateCall; call != nil {
@@ -99,7 +107,7 @@ func applyProfile(user User, doc profileXML) User {
 		return ""
 	}
 	groupCall := doc.Common.GroupCall
-	user.GroupCall = &GroupCallPolicy{RemoteInit: rights["allow-request-remote-init-group-call"],
+	user.GroupCall = &GroupCallPolicy{MaxCalls: profileLimit(groupCall.MaxCallsN6), RemoteInit: rights["allow-request-remote-init-group-call"],
 		Emergency: rights["allow-emergency-group-call"], EmergencyGroup: dedicated(groupCall.Emergency.Entry),
 		EmergencyCancel: rights["allow-cancel-group-emergency"],
 		Imminent:        rights["allow-imminent-peril-call"], ImminentGroup: dedicated(groupCall.Imminent.Entry),
@@ -115,9 +123,11 @@ func applyProfile(user User, doc profileXML) User {
 	user.TriggerRemoteFloorRequest = rights["allow-trigger-remote-floor-request"]
 	user.RequestAffiliatedGroups = rights["allow-request-affiliated-groups"]
 	user.AffiliateOthers = rights["allow-request-to-affiliate-other-users"]
+	user.RecommendAffiliation = rights["allow-recommend-to-affiliate-other-users"]
+	user.AliasManagement = rights["allow-create-delete-user-alias"]
 	user.Groups, user.MaxAffiliations, user.RemoteGroupSelection = nil, 0, nil
 	if on := doc.OnNetwork; on != nil {
-		user.MaxAffiliations = on.MaxAffiliationsN2
+		user.MaxAffiliations = profileLimit(on.MaxAffiliationsN2)
 		if on.AnyExt != nil && on.AnyExt.RemoteSelection != nil {
 			for _, entry := range on.AnyExt.RemoteSelection.Entries {
 				user.RemoteGroupSelection = append(user.RemoteGroupSelection, entry.URI)
@@ -185,17 +195,318 @@ func (svc *service) uploadedProfile(user User) ([]byte, bool) {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 6.3.4.3: effectiveUser is the user as the servers enforce it: with the rights of an uploaded MCPTT
-// user profile document, when there is one.
-func (svc *service) effectiveUser(user User) User {
-	raw, ok := svc.uploadedProfile(user)
+// TS 24.484 clauses 6.3.4.3 and 6.3.5.3: effectiveUser is the user as the servers enforce it: with the rights of the
+// MCPTT, MCVideo and MCData user profile documents and of the location document an administrator stored, and without
+// those of a deleted document. The MCData document comes last: it decides the MCData rights, which the MCPTT one
+// carries too. Of several profiles of a service it is the active one (activeProfile) with no index selected.
+func (svc *service) effectiveUser(user User) User { return svc.effectiveUserWith(user, nil) }
+
+// ------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.3 steps 11 and 12 (TS 24.281, TS 24.282 likewise): effectiveUserWith is effectiveUser with the
+// profile index the client selected, by the AUID of the service's user profiles. A further MCPTT profile decides the
+// MCPTT rights only: the MCData ones are those of the MCData profiles, or as without it.
+func (svc *service) effectiveUserWith(user User, selected map[string]*int) User {
+	configured := user
+	if svc.mcpttProfileDeleted(configured) {
+		user = applyProfile(user, profileXML{})
+		user.Regroup, user.MCData = false, configured.MCData
+	} else if raw, ok := svc.uploadedProfile(configured); ok {
+		var doc profileXML
+		if err := xml.Unmarshal(raw, &doc); err != nil {
+			svc.logEvent("user_profile_unreadable", map[string]any{"user_id": user.MCPTTID, "error": err.Error()})
+		} else {
+			user = applyProfile(user, doc)
+		}
+	}
+	if raw, _ := svc.activeProfile(mcpttProfileAUID, configured, selected[mcpttProfileAUID]); raw != nil {
+		var doc profileXML
+		if err := xml.Unmarshal(raw, &doc); err != nil { // checked when it was stored
+			svc.logEvent("user_profile_unreadable", map[string]any{"user_id": user.MCPTTID, "error": err.Error()})
+			doc = profileXML{}
+		}
+		data := user.MCData
+		user = applyProfile(configured, doc)
+		user.MCData = data
+	}
+	if raw, _ := svc.activeProfile(mcvideoProfileAUID, configured, selected[mcvideoProfileAUID]); raw != nil {
+		var doc mcvideoProfileXML
+		err := xml.Unmarshal(raw, &doc)
+		record := map[string]any{"private_call": map[string]any{"callable": false}}
+		if err == nil {
+			var applied map[string]any
+			if applied, err = applyMCVideoProfile(configured.MCVideo, doc, svc.cfg.Endpoints.KMS); err == nil {
+				record = applied
+			}
+		}
+		if err != nil {
+			svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		}
+		user.MCVideo = record
+	} else if svc.mcvideoProfileDeleted(configured) {
+		user.MCVideo = map[string]any{"private_call": map[string]any{"callable": false}}
+		if location, ok := configured.MCVideo["location"]; ok { // the location document's rights, not the profile's
+			user.MCVideo["location"] = location
+		}
+	} else if doc, ok := svc.storedMCVideoProfile(configured); ok {
+		if record, err := applyMCVideoProfile(configured.MCVideo, doc, svc.cfg.Endpoints.KMS); err != nil {
+			svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		} else {
+			user.MCVideo = record
+		}
+	}
+	if record, ok := svc.activeMCDataProfile(configured, selected[mcdataProfileAUID]); ok {
+		var doc mcdataProfileXML
+		if record.Deleted || xml.Unmarshal(record.XML, &doc) != nil { // checked when it was stored
+			user.MCData = &MCDataPolicy{}
+		} else {
+			user.MCData = applyMCDataProfile(configured.MCData, doc, svc.cfg.Endpoints.KMS)
+		}
+	}
+	if record, ok := svc.storedLocationDocument(configured); ok {
+		user.Location = locationPolicyOf(configured.Location, record.XML)
+		// The MCVideo server has the location rights in its own record; the document is valid for each of the user's IDs.
+		if user.MCVideoID != "" {
+			var video *LocationPolicy
+			raw, err := json.Marshal(configured.MCVideo["location"])
+			if err == nil {
+				err = json.Unmarshal(raw, &video)
+			}
+			if err != nil {
+				video = nil
+			}
+			user.MCVideo = maps.Clone(user.MCVideo)
+			if user.MCVideo == nil {
+				user.MCVideo = map[string]any{}
+			}
+			user.MCVideo["location"] = locationPolicyOf(video, record.XML)
+		}
+	} else if user.Location != nil && len(user.Location.ShareWith) == 0 {
+		policy := *user.Location
+		policy.ShareWith = nil
+		user.Location = &policy
+	}
+	return user
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the record of the user's active MCData user profile, when it is not the one of the configuration.
+func (svc *service) activeMCDataProfile(user User, selected *int) (storedCMSDocument, bool) {
+	if raw, _ := svc.activeProfile(mcdataProfileAUID, user, selected); raw != nil {
+		return storedCMSDocument{XML: raw}, true
+	}
+	return svc.storedMCDataProfile(user)
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1 item 11 b: mcdataRegroup is the user's <allow-regroup> for MCData: of the MCData user
+// profile document an administrator stored or deleted, else as configured (one setting for the services).
+func (svc *service) mcdataRegroup(user User, selected *int) bool {
+	record, ok := svc.activeMCDataProfile(user, selected)
 	if !ok {
-		return user
+		return user.Regroup
 	}
-	var doc profileXML
-	if err := xml.Unmarshal(raw, &doc); err != nil {
-		svc.logEvent("user_profile_unreadable", map[string]any{"user_id": user.MCPTTID, "error": err.Error()})
-		return user
+	var doc mcdataProfileXML
+	return !record.Deleted && xml.Unmarshal(record.XML, &doc) == nil && doc.Ruleset.granted(mcdataProfileNS, mcdataProfileNS)["allow-regroup"]
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 10.3.2.1: applyMCDataProfile returns the MCData record with what the MCData user profile document
+// says, the inverse of mcdataProfileXML; kms is the system's. An element absent from the document grants nothing. These
+// parts of the record have no element in the document, or are applied by the client alone, and stay as configured:
+// <allow-cancel-group-emergency>, the right to release any user's communication (it is in the <FileDistribution> of the
+// other users' documents), the affiliation rules and the groups of an emergency or imminent peril communication.
+// Where the schema has one entry and the record a list, the document generated shows the list's first entry or
+// "LocallyDetermined": read back unchanged, it keeps the list.
+func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms string) *MCDataPolicy {
+	policy := MCDataPolicy{}
+	if configured != nil {
+		policy = *configured
 	}
-	return applyProfile(user, doc)
+	rights := doc.Ruleset.granted(mcdataProfileNS, mcdataProfileNS)
+	policy.TransmitData = rights["allow-transmit-data"]
+	policy.EmergencyAlert = rights["allow-activate-emergency-alert"]
+	policy.AlertCancel = rights["allow-cancel-emergency-alert"]
+	policy.AlertCancelAnyUser = rights["allow-cancel-emergency-alert-any-user"]
+	policy.StoreComms = rights["allow-store-comms-in-msgstore"]
+	policy.StorePrivateComms = rights["allow-store-private-comms-in-msgstore"]
+	policy.FunctionalAliasTakeover = rights["allow-takeover-functional-alias-other-user"]
+	policy.FunctionalAliasBinding = rights["allow-functional-alias-binding-with-group"]
+	policy.IncomingAny = rights["allow-one-to-one-communication-from-any-user"]
+	policy.EmergencyGroup = rights["allow-emergency-group-call"]
+	policy.ImminentPeril = rights["allow-imminent-peril-call"]
+	policy.ImminentPerilCancel = rights["allow-cancel-imminent-peril"]
+	policy.EmergencyPrivate = rights["allow-emergency-private-call"]
+	policy.EmergencyPrivateCancel = rights["allow-cancel-private-emergency-call"]
+	policy.Adhoc = rights["allow-adhoc-group-data-comn"]
+	policy.AdhocParticipation = rights["allow-adhoc-group-data-comn-participation"]
+	policy.RequestAffiliatedGroups = rights["allow-request-affiliated-groups"]
+	policy.AffiliateOthers = rights["allow-request-to-affiliate-other-users"]
+	policy.RecommendAffiliation = rights["allow-recommend-to-affiliate-other-users"]
+	policy.AdhocAlert = rights["allow-activate-adhoc-group-emergency-alert"]
+	policy.AdhocAlertCancel = rights["allow-cancel-adhoc-group-emergency-alert"]
+
+	policy.Organization = doc.Common.Organization
+	policy.MaxData1To1 = 0 // no limit
+	if limit := doc.Common.TxRx.MaxData1To1; limit < mcdataNoDataLimit {
+		policy.MaxData1To1 = int(limit)
+	}
+	policy.MaxTime1To1Ms = 0 // no limit
+	if limit := strings.TrimSpace(doc.Common.TxRx.MaxTime1To1); limit != mcdataMaxTime1To1 {
+		if ms, err := acknowledgementMs(limit); err == nil {
+			policy.MaxTime1To1Ms = int(ms)
+		}
+	}
+	if alert := doc.Common.GroupAlert.Entry; alert.EntryInfo != "DedicatedGroup" {
+		policy.AlertGroups = nil
+	} else if len(policy.AlertGroups) == 0 || policy.AlertGroups[0] != alert.URI {
+		policy.AlertGroups = []string{alert.URI}
+	}
+
+	policy.Targets, policy.TargetKMS, policy.IncomingFrom = nil, nil, nil
+	recipients, any := policy.EmergencyPrivateRecipients, policy.EmergencyPrivateAny
+	policy.EmergencyPrivateRecipients, policy.EmergencyPrivateAny = nil, false
+	if list := doc.Common.OneToOne; list != nil {
+		for _, entry := range list.Entries {
+			policy.Targets = append(policy.Targets, entry.ID.URI)
+			if entry.KMS.URI != kms {
+				if policy.TargetKMS == nil {
+					policy.TargetKMS = map[string]string{}
+				}
+				policy.TargetKMS[entry.ID.URI] = entry.KMS.URI
+			}
+		}
+		if list.AnyExt != nil {
+			switch info, uri := mcdataPrivateRecipient(list.AnyExt.EmergencyCall); {
+			case info == "LocallyDetermined" && !any && len(recipients) > 1:
+				policy.EmergencyPrivateRecipients = recipients
+			case info == "LocallyDetermined":
+				policy.EmergencyPrivateAny = true
+			case info == "UsePreConfigured" && uri != "":
+				policy.EmergencyPrivateRecipients = []string{uri}
+			}
+		}
+	}
+	if list := doc.OnNetwork.AnyExt.IncomingList; list != nil {
+		for _, entry := range list.Entries {
+			policy.IncomingFrom = append(policy.IncomingFrom, entry.ID.URI)
+		}
+	}
+	policy.ImplicitAffiliations, policy.StoreGroupComms = nil, nil
+	if list := doc.OnNetwork.ImplicitAffiliations; list != nil {
+		for _, entry := range list.Entries {
+			policy.ImplicitAffiliations = append(policy.ImplicitAffiliations, entry.URI)
+		}
+	}
+	for _, group := range doc.OnNetwork.GroupInfo {
+		if group.AnyExt != nil && group.AnyExt.Store {
+			policy.StoreGroupComms = append(policy.StoreGroupComms, group.GroupID.URI)
+		}
+	}
+	return &policy
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.4.3: storedMCVideoProfile is the MCVideo user profile document an administrator stored for the
+// user, while it is the latest change of the profile.
+func (svc *service) storedMCVideoProfile(user User) (doc mcvideoProfileXML, ok bool) {
+	svc.mu.Lock()
+	_, stored := svc.mcvideoProfileDocs[user.MCVideoID]
+	svc.mu.Unlock()
+	if !stored || user.MCVideoID == "" {
+		return doc, false
+	}
+	generated, _, err := svc.generatedMCVideoProfile(user)
+	if err != nil {
+		return doc, false // the configured profile's error, reported at the start
+	}
+	raw, ok := svc.uploadedMCVideoProfile(user, generated)
+	if !ok {
+		return doc, false
+	}
+	if err := xml.Unmarshal(raw, &doc); err != nil { // checked when it was stored
+		svc.logEvent("mcvideo_user_profile_unreadable", map[string]any{"user_id": user.MCVideoID, "error": err.Error()})
+		return mcvideoProfileXML{}, true
+	}
+	return doc, true
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clause 9.3.2.1: applyMCVideoProfile returns the "mcvideo" record with what the MCVideo user profile
+// document says; kms is the system's. An element absent from the document grants nothing. The parts of the record the
+// document of this system has no element for stay as configured: the affiliation rules (applied by the client), the
+// call types MCVideo does not have, the location rights (effectiveUser) and any other setting.
+func applyMCVideoProfile(configured map[string]any, doc mcvideoProfileXML, kms string) (map[string]any, error) {
+	before, err := mcvideoRightsOf(User{MCVideo: configured})
+	if err != nil {
+		return nil, err
+	}
+	rights := doc.rights()
+	rights.AffiliationRules = before.AffiliationRules
+	if old := before.PrivateCall; old != nil {
+		if rights.PrivateCall == nil {
+			rights.PrivateCall = &PrivateCallPolicy{}
+		}
+		call := rights.PrivateCall
+		call.FirstToAnswer, call.Callback, call.CallbackCancel = old.FirstToAnswer, old.Callback, old.CallbackCancel
+		call.RemoteInit, call.Transfer, call.ForwardManual = old.RemoteInit, old.Transfer, old.ForwardManual
+		call.AllowForwarding, call.ForwardingOn, call.ForwardingCondition = old.AllowForwarding, old.ForwardingOn, old.ForwardingCondition
+		call.ForwardingTarget, call.ForwardToFunctionalAlias = old.ForwardingTarget, old.ForwardToFunctionalAlias
+		call.NoAnswerTimeout = old.NoAnswerTimeout
+	}
+	if old := before.GroupCall; old != nil && (old.RemoteInit || old.NonAcknowledgedUsers) {
+		if rights.GroupCall == nil {
+			rights.GroupCall = &GroupCallPolicy{}
+		}
+		rights.GroupCall.RemoteInit, rights.GroupCall.NonAcknowledgedUsers = old.RemoteInit, old.NonAcknowledgedUsers
+	}
+	if list := doc.Common.PrivateCall; list != nil {
+		for _, entry := range list.List.OnNetwork {
+			if target := entry.KMS.Entry.URI; target != "" && target != kms {
+				if rights.PrivateCall.TargetKMS == nil {
+					rights.PrivateCall.TargetKMS = map[string]string{}
+				}
+				rights.PrivateCall.TargetKMS[entry.URI.URI] = target
+			}
+		}
+	}
+	record := maps.Clone(configured)
+	if record == nil {
+		record = map[string]any{}
+	}
+	governed := reflect.TypeFor[mcvideoRights]()
+	for i := range governed.NumField() {
+		key, _, _ := strings.Cut(governed.Field(i).Tag.Get("json"), ",")
+		delete(record, key)
+	}
+	raw, err := json.Marshal(rights)
+	if err == nil {
+		err = json.Unmarshal(raw, &record)
+	}
+	return record, err
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the "entry-info" and the <uri-entry> of the <MCDataPrivateRecipient> of an <EmergencyCall>.
+func mcdataPrivateRecipient(call profileElement) (info, uri string) {
+	for _, recipient := range call.Children {
+		if recipient.XMLName.Local != "MCDataPrivateRecipient" {
+			continue
+		}
+		for _, entry := range recipient.Children {
+			if entry.XMLName.Local != "entry" {
+				continue
+			}
+			for _, attr := range entry.Attrs {
+				if attr.Name.Local == "entry-info" {
+					info = attr.Value
+				}
+			}
+			for _, item := range entry.Children {
+				if item.XMLName.Local == "uri-entry" {
+					uri = strings.TrimSpace(item.Text)
+				}
+			}
+		}
+	}
+	return info, uri
 }

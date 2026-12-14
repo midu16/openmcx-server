@@ -86,6 +86,11 @@ type Config struct {
 	// The master MCPTT UE configuration document of the organisation (TS 24.484 clause 8.2.1); its defaults when
 	// absent (ue_config.go).
 	UEConfig *MCPTTUEConfig `json:"ue_config,omitempty"`
+	// The master MCVideo and MCData UE configuration documents (TS 24.484 clauses 9.2.1 and 10.2.1; ue_config_services.go).
+	MCVideoUEConfig *MCVideoUEConfig `json:"mcvideo_ue_config,omitempty"`
+	MCDataUEConfig  *MCDataUEConfig  `json:"mcdata_ue_config,omitempty"`
+	// The master MCS UE initial configuration document (TS 24.484 clause 7.2.1.0; ue_init_config.go).
+	UEInitConfig *UEInitConfig `json:"ue_init_config,omitempty"`
 	// The public service identity of the MCVideo server, which the KMS provisions for
 	// the CSKs of MCVideo transmission control (TS 33.180 clause 9.4, TS 24.281 clause 4.7).
 	MCVideoService MCVideoServiceConfig `json:"mcvideo_service,omitempty"`
@@ -171,6 +176,9 @@ type User struct {
 	// <allow-request-to-affiliate-other-users> (TS 24.484 table 8.3.2.7-25): the user may ask other users to affiliate
 	// or de-affiliate (TS 24.379 clause 9.2.2.2.8 step 3, negotiated mode).
 	AffiliateOthers bool `json:"affiliate_others,omitempty"`
+	// <allow-recommend-to-affiliate-other-users> (TS 24.484 table 8.3.2.7-26): the user may ask in negotiated mode only,
+	// which the other user may refuse.
+	RecommendAffiliation bool `json:"recommend_affiliation,omitempty"`
 	// The affiliation rules of the user's groups, by group ID (affiliation_rules.go; TS 24.379 clause 9.2.1.7.2).
 	AffiliationRules map[string]*GroupAffiliationRules `json:"affiliation_rules,omitempty"`
 	// MCData ID (TS 23.280 clause 8.1.2): a distinct identity; empty when the user has no
@@ -200,6 +208,10 @@ type User struct {
 	// An MC service administrator's right to update other users' configuration
 	// management documents (TS 24.484 clause 6.3.4, "authorized" by local policy).
 	ConfigManagement bool `json:"config_management,omitempty"`
+	// The user may change the <alias-entry> elements of its own user profile documents (TS 24.484 clauses 8.3.2.11,
+	// 9.3.2.11 and 10.3.2.11: the <allow-any-operation-own-data> rule); <allow-create-delete-user-alias> of its MCPTT
+	// user profile (table 8.3.2.7-6).
+	AliasManagement bool `json:"alias_management,omitempty"`
 	// "user-profile-index" of the user's profile (TS 24.484 clause 8.3.2.1); 1 when absent.
 	ProfileIndex int `json:"profile_index,omitempty"`
 	// The instance IDs (TS 23.003 clause 13.8) of the user's MCPTT UEs, each with its MCPTT UE configuration
@@ -227,12 +239,14 @@ type GroupManagementPolicy struct {
 // clause 13.2.3.2 step 5) or change their reporting (clause 13.2.2A step 5), may report its
 // own (clause 13.2.4.1, true when absent), whom it shares its location with ("*" for
 // any authorised requester; any when absent), and its reporting configuration
-// (the servers' JSON form of the annex F.3 <Configuration>).
+// (the servers' JSON form of the annex F.3 <Configuration>). To the servers an empty list of
+// users to share with is nobody, which only a stored or deleted location document gives
+// (locationPolicyOf); an empty one in the configuration is as if absent (effectiveUser).
 type LocationPolicy struct {
 	Request       bool            `json:"request,omitempty"`
 	Configure     bool            `json:"configure,omitempty"`
 	Report        *bool           `json:"report,omitempty"`
-	ShareWith     []string        `json:"share_with,omitempty"`
+	ShareWith     []string        `json:"share_with,omitzero"`
 	Configuration json.RawMessage `json:"configuration,omitempty"`
 }
 
@@ -249,6 +263,8 @@ type MCDataPolicy struct {
 	IncomingFrom []string          `json:"incoming_from,omitempty"`
 	IncomingAny  bool              `json:"incoming_any,omitempty"`
 	MaxData1To1  int               `json:"max_data_1to1,omitempty"`
+	// <MaxTime1To1>, in milliseconds: the longest one-to-one SDS session or file distribution; 0: no limit.
+	MaxTime1To1Ms int `json:"max_time_1to1_ms,omitempty"`
 	// <allow-takeover-functional-alias-other-user> in the MCData user profile.
 	FunctionalAliasTakeover bool `json:"functional_alias_takeover,omitempty"`
 	// <allow-functional-alias-binding-with-group> in the MCData user profile (TS 24.282 clauses 22.4.2.1.2,
@@ -274,6 +290,8 @@ type MCDataPolicy struct {
 	// or de-affiliate (TS 24.282 clause 8.3.2.8 step 3, negotiated mode) and change their affiliations (clause 8.3.2.3
 	// step 4, mandatory mode).
 	AffiliateOthers bool `json:"affiliate_others,omitempty"`
+	// <allow-recommend-to-affiliate-other-users>: negotiated mode only.
+	RecommendAffiliation bool `json:"recommend_affiliation,omitempty"`
 	// <ImplicitAffiliations> in <OnNetwork> (TS 24.282 clause 8.3.2.15): groups the user is
 	// affiliated to after service authorisation.
 	ImplicitAffiliations []string `json:"implicit_affiliations,omitempty"`
@@ -366,6 +384,9 @@ type EnhancedStatusValue struct {
 // and <EmergencyAlert>: a group names a dedicated group ("DedicatedGroup"), empty the group the user has selected
 // ("UseCurrentlySelectedGroup").
 type GroupCallPolicy struct {
+	// <MaxSimultaneousCallsN6>: the most group calls the user takes part in at a time (TS 24.379 clause 10.1.1.3.1.1 step
+	// 5); no limit is enforced when it is not set (0).
+	MaxCalls        int    `json:"max_calls,omitempty"`
 	RemoteInit      bool   `json:"remote_init,omitempty"`      // <allow-request-remote-init-group-call>
 	Emergency       bool   `json:"emergency,omitempty"`        // <allow-emergency-group-call>
 	EmergencyGroup  string `json:"emergency_group,omitempty"`  // <EmergencyCall>/<MCPTTGroupInitiation>
@@ -412,11 +433,17 @@ type AdhocCallPolicy struct {
 // <IncomingPrivateCallList> fields govern the terminating side
 // (TS 24.379 clause 11.1.1.3.2 steps 8 and 9); a nil Callable leaves the user callable.
 type PrivateCallPolicy struct {
-	Allow                 bool     `json:"allow"`
-	AutomaticCommencement bool     `json:"automatic_commencement"`
-	ManualCommencement    bool     `json:"manual_commencement"`
-	ForceAutoAnswer       bool     `json:"force_auto_answer"`
-	Targets               []string `json:"targets,omitempty"`
+	Allow                 bool `json:"allow"`
+	AutomaticCommencement bool `json:"automatic_commencement"`
+	ManualCommencement    bool `json:"manual_commencement"`
+	ForceAutoAnswer       bool `json:"force_auto_answer"`
+	// <allow-private-call-media-protection> and <allow-private-call-floor-control-protection> "false" (TS 24.484 tables
+	// 8.3.2.7-22 and 8.3.2.7-23): the user may not protect its private calls; absent, it may.
+	DenyMediaProtection bool `json:"deny_media_protection,omitempty"`
+	DenyFloorProtection bool `json:"deny_floor_protection,omitempty"`
+	// <allow-override-of-transmission> (table 8.3.2.7-30): the user may override the other's transmission.
+	OverrideTransmission bool     `json:"override_transmission,omitempty"`
+	Targets              []string `json:"targets,omitempty"`
 	// TS 24.484 clause 9.3.2.1 item 8 d) (the <PrivateCallKMSURI> of a <PrivateCallOnNetwork> entry; TS 24.281
 	// clause 6.2.8.3.9): the KMS URI of a target; a target not listed gets the KMS of the endpoints, one listed with ""
 	// an empty entry. In the MCPTT user profile (TS 24.484 clause 8.3.2.1 item 8 d) i); TS 24.379 clause 6.2.8.3.9) a
@@ -516,6 +543,9 @@ type Group struct {
 	AudioCutIn bool `json:"audio_cut_in,omitempty"`
 	// <multi-talker-control> "true" with its settings (TS 24.481 clause 7.2.4.2); nil: not a multi-talker group.
 	MultiTalker *GroupMultiTalker `json:"multi_talker,omitempty"`
+	// <on-network-group-priority> (TS 24.481 clause 7.2.8): 0 to 255, a higher value a higher priority; nil: none given,
+	// the lowest. It is kept, and passed on from a temporary group to its constituent groups; no server applies it.
+	GroupPriority *uint8 `json:"group_priority,omitempty"`
 	// <on-network-disabled> (TS 24.481 clause 7.2.4.2): the group takes no calls (TS 24.379 clause 6.3.5.2 step 5a,
 	// warning 115).
 	Disabled       bool           `json:"disabled,omitempty"`
@@ -588,8 +618,10 @@ type TemporaryRegroup struct {
 	TGI          string   `json:"temporary_group_id"`
 	Requestor    string   `json:"requestor"`
 	Constituents []string `json:"constituents"`
-	ProtectMedia *bool    `json:"protect_media,omitempty"`
-	ProtectFloor *bool    `json:"protect_floor,omitempty"`
+	// <on-network-group-priority> of the temporary group, if it has one (TS 24.481 clause 7.2.11.1).
+	GroupPriority *uint8 `json:"group_priority,omitempty"`
+	ProtectMedia  *bool  `json:"protect_media,omitempty"`
+	ProtectFloor  *bool  `json:"protect_floor,omitempty"`
 }
 
 type Endpoints struct {
@@ -696,6 +728,15 @@ func (cfg Config) Validate() error {
 		return err
 	}
 	if err := cfg.UEConfig.validate(); err != nil {
+		return err
+	}
+	if err := cfg.MCVideoUEConfig.validate(); err != nil {
+		return err
+	}
+	if err := cfg.UEInitConfig.validate(); err != nil {
+		return err
+	}
+	if err := cfg.MCDataUEConfig.validate(); err != nil {
 		return err
 	}
 	if len(cfg.OAuthRedirectURIs) == 0 {

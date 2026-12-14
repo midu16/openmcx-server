@@ -50,7 +50,7 @@ func TestServiceConfigurationDocuments(test *testing.T) {
 				"</normal-resource-priority><max-simultaneous-authorizations>1</max-simultaneous-authorizations></anyExt>"}},
 	} {
 		rr := httptest.NewRecorder()
-		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+tc.auid+"/global/service-config.xml", alice, nil))
+		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+tc.auid+"/global/"+serviceConfigName(tc.auid), alice, nil))
 		if rr.Code != http.StatusOK || rr.Header().Get("Content-Type") != tc.mime+"; charset=utf-8" {
 			test.Fatalf("%s: status=%d type=%q body=%s", tc.auid, rr.Code, rr.Header().Get("Content-Type"), rr.Body.String())
 		}
@@ -64,7 +64,7 @@ func TestServiceConfigurationDocuments(test *testing.T) {
 		}
 		// Without an access token: refused.
 		rr = httptest.NewRecorder()
-		cms.ServeHTTP(rr, httptest.NewRequest("GET", "/xcap-root/"+tc.auid+"/global/service-config.xml", nil))
+		cms.ServeHTTP(rr, httptest.NewRequest("GET", "/xcap-root/"+tc.auid+"/global/"+serviceConfigName(tc.auid), nil))
 		if rr.Code != http.StatusForbidden {
 			test.Fatalf("%s without a token: %d", tc.auid, rr.Code)
 		}
@@ -73,17 +73,17 @@ func TestServiceConfigurationDocuments(test *testing.T) {
 	// gets the organisation of its alerts from the user profile (TS 24.484 clause 8.3.2.1 item 8g).
 	for _, auid := range []string{"org.3gpp.mcptt.service-config", "org.3gpp.mcvideo.service-config", "org.3gpp.mcdata.service-config"} {
 		rr := httptest.NewRecorder()
-		request := httptest.NewRequest("GET", "/xcap-root/"+auid+"/global/service-config.xml", nil)
+		request := httptest.NewRequest("GET", "/xcap-root/"+auid+"/global/"+serviceConfigName(auid), nil)
 		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
 		cms.ServeHTTP(rr, request)
 		user := httptest.NewRecorder()
-		cms.ServeHTTP(user, bearerRequest("GET", "/xcap-root/"+auid+"/global/service-config.xml", alice, nil))
+		cms.ServeHTTP(user, bearerRequest("GET", "/xcap-root/"+auid+"/global/"+serviceConfigName(auid), alice, nil))
 		if rr.Code != http.StatusOK || rr.Body.String() != user.Body.String() || rr.Header().Get("ETag") == "" {
 			test.Fatalf("%s for a server: %d %s", auid, rr.Code, rr.Body.String())
 		}
 		// Other credentials are not the servers'.
 		rr = httptest.NewRecorder()
-		request = httptest.NewRequest("GET", "/xcap-root/"+auid+"/global/service-config.xml", nil)
+		request = httptest.NewRequest("GET", "/xcap-root/"+auid+"/global/"+serviceConfigName(auid), nil)
 		request.SetBasicAuth(cfg.ServerClientID, "wrong")
 		if cms.ServeHTTP(rr, request); rr.Code == http.StatusOK {
 			test.Fatalf("%s with wrong credentials: %d", auid, rr.Code)
@@ -116,7 +116,7 @@ func TestServiceConfigurationReplaced(test *testing.T) {
 	alice := tokenFor(test, cfg, key, "alice", testNow, cfg.ServerClientID)
 	bob := tokenFor(test, cfg, key, "bob", testNow, cfg.ServerClientID)
 	const auid, mime = "org.3gpp.mcvideo.service-config", "application/vnd.3gpp.mcvideo-service-config+xml"
-	path := "/xcap-root/" + auid + "/global/service-config.xml"
+	path := "/xcap-root/" + auid + "/global/" + serviceConfigName(auid)
 	send := func(h http.Handler, method, path, token, body, mime string, headers ...string) *httptest.ResponseRecorder {
 		rr := httptest.NewRecorder()
 		request := bearerRequest(method, path, token, strings.NewReader(body))
@@ -268,7 +268,7 @@ func TestServiceConfigurationProtection(test *testing.T) {
 		cms := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 		alice := tokenFor(test, cfg, key, "alice", testNow, cfg.ServerClientID)
 		rr := httptest.NewRecorder()
-		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+tc.auid+"/global/service-config.xml", alice, nil))
+		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+tc.auid+"/global/"+serviceConfigName(tc.auid), alice, nil))
 		body := rr.Body.String()
 		if rr.Code != http.StatusOK {
 			test.Fatalf("%s: status %d", tc.name, rr.Code)
@@ -319,7 +319,7 @@ func TestServiceConfigurationAdhocGroupCall(test *testing.T) {
 			alice := tokenFor(test, cfg, key, "alice", testNow, cfg.ServerClientID)
 			read := func(doc document) string {
 				rr := httptest.NewRecorder()
-				cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+doc.auid+"/global/service-config.xml", alice, nil))
+				cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/"+doc.auid+"/global/"+serviceConfigName(doc.auid), alice, nil))
 				if rr.Code != http.StatusOK {
 					test.Fatalf("%s: status %d", doc.auid, rr.Code)
 				}
@@ -388,7 +388,7 @@ func TestServiceConfigurationAdhocGroupDataComn(test *testing.T) {
 		cms := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 		alice := tokenFor(test, cfg, key, "alice", testNow, cfg.ServerClientID)
 		rr := httptest.NewRecorder()
-		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/org.3gpp.mcdata.service-config/global/service-config.xml",
+		cms.ServeHTTP(rr, bearerRequest("GET", "/xcap-root/org.3gpp.mcdata.service-config/global/mcdata-service-config.xml",
 			alice, nil))
 		if rr.Code != http.StatusOK {
 			test.Fatalf("status %d", rr.Code)

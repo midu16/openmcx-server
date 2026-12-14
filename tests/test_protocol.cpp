@@ -1219,6 +1219,27 @@ int main() {
     check(parse_initial_kms(initial("<App-Server-Info><kms/></App-Server-Info>")).empty(), "no KMS named");
     rejects([&] { (void)parse_initial_kms(initial("<App-Server-Info><gms>https://gms</gms></App-Server-Info>")); });
     rejects([&] { (void)parse_initial_kms(initial("<GMS-URI>sip:gms-proxy@x</GMS-URI>")); });
+    // TS 24.484 clause 7.2.2.7: the settings of the whole document.
+    const std::string timers = "<Timers><T100>1</T100><T101>2</T101><T103>0</T103><T104>3</T104><T132>255</T132></Timers>";
+    const std::string rest =
+        "<App-Server-Info><idms-auth-endpoint>https://idms/a</idms-auth-endpoint><idms-token-endpoint>https://idms/t"
+        "</idms-token-endpoint><http-proxy/><gms>https://gms</gms><cms>https://cms</cms><kms>https://kms</kms>"
+        "</App-Server-Info><GMS-URI>sip:gms@x</GMS-URI><group-creation-XUI>https://gms/r</group-creation-XUI>"
+        "<GMS-XCAP-root-URI>https://gms/r</GMS-XCAP-root-URI><CMS-XCAP-root-URI>https://cms/r</CMS-XCAP-root-URI>"
+        "<anyExt><MCPTT-Service-Details><IPv6-Required>true</IPv6-Required><Server-URI>sip:mcptt@x</Server-URI>"
+        "</MCPTT-Service-Details></anyExt>";
+    const auto whole = parse_initial_configuration(initial(timers + rest));
+    check(whole.domain == "x" && whole.timers.at("T103") == 0 && whole.timers.at("T132") == 255 &&
+              whole.addresses.at("GMS-URI") == "sip:gms@x" && whole.addresses.at("http-proxy").empty() &&
+              whole.servers.at("mcptt") == "sip:mcptt@x" && whole.ipv6_required.at("mcptt") &&
+              !whole.servers.contains("mcdata") && !whole.default_profile,
+          "settings of the UE initial configuration");
+    const auto off = parse_initial_configuration(
+        "<mcptt-UE-initial-configuration xmlns=\"urn:3gpp:mcptt:mcpttUEinitConfig:1.0\" domain=\"x\">"
+        "<Default-user-profile User-ID=\"sip:a@x\" user-profile-index=\"2\"/></mcptt-UE-initial-configuration>");
+    check(off.default_user == "sip:a@x" && off.default_profile == 2u && off.timers.empty(), "no on-network part");
+    rejects([&] { (void)parse_initial_configuration(initial(rest)); });
+    rejects([&] { (void)parse_initial_configuration("<mcptt-UE-configuration/>"); });
   }
   // TS 24.379 clauses 6.6.2.3 and 6.6.3.3, TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: the signalling protection
   // of a service configuration document; an absent element (or parent) means enabled, only "false" disables.
@@ -1347,12 +1368,17 @@ int main() {
   // TS 24.282 clause 11.1 5), 10): the SDS elements of an MCData group document.
   {
     const auto none = parse_mcdata_group_sds(group_doc + group_end);
-    check(!none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only, "no SDS elements");
+    check(none.allow_sds && !none.max_sds_bytes && !none.preconfigured_use_only,
+          "SDS allowed when <mcdata-allow-short-data-service> is absent (TS 24.481 clause 7.2.8)");
+    check(!none.allow_sds_session, "no SDS session when it is absent (TS 24.282 clause 11.1 10))");
+    const auto no_sds = parse_mcdata_group_sds(
+        group_doc + "<gi:mcdata-allow-short-data-service>false</gi:mcdata-allow-short-data-service>" + group_end);
+    check(!no_sds.allow_sds && !no_sds.allow_sds_session, "SDS and SDS session not allowed when it is false");
     const auto set = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-short-data-service>true</gi:mcdata-allow-short-data-service>"
                     "<gi:mcdata-on-network-max-data-size-for-SDS>20</gi:mcdata-on-network-max-data-size-for-SDS>" +
         group_end);
-    check(set.allow_sds && set.max_sds_bytes == 20u, "MCData group SDS elements");
+    check(set.allow_sds && set.allow_sds_session && set.max_sds_bytes == 20u, "MCData group SDS elements");
     check(none.allow_fd && !none.max_fd_bytes, "FD allowed when <mcdata-allow-file-distribution> is absent");
     const auto fd = parse_mcdata_group_sds(
         group_doc + "<gi:mcdata-allow-file-distribution>false</gi:mcdata-allow-file-distribution>"

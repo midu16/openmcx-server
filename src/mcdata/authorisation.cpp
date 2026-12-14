@@ -104,8 +104,8 @@ SipResponse DataServer::authorise(const SipMessage &request, bool from_register)
 // protected had no key (403, warning 140). Steps 4 and 6: the binding of the identity, the MCData ID of
 // <mcdata-request-uri> and the client ID of <mcdata-client-id> exists and is valid, else 404 (no warning text in
 // TS 24.282). Step 7: RFC 3903 (settings_publication) against the entity tag of the user's service authorisation,
-// replaced by a new one. Steps 8 to 11: the settings are cached (the <selected-user-profile-index>; this server holds
-// one user profile per user, the active one) and the answer is 200. Not implemented: step 12, implicit affiliation
+// replaced by a new one. Steps 8 to 11: the settings are cached (the <selected-user-profile-index> names the
+// active user profile at the CMS, active_profile_query) and the answer is 200. Not implemented: step 12, implicit affiliation
 // again (done at the service authorisation, clause 7.3.3 step 13).
 SipResponse DataServer::settings_publish(const SipMessage &request, const std::string &asserted) {
   const auto parts = parts_of(request);

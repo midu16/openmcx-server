@@ -1,0 +1,19 @@
+{
+  "id": "sip:a@mcx.test",
+  "type": "chat",
+  "members": [
+    "sip:bob@mcx.test"
+  ],
+  "protect_media": false,
+  "protect_floor": false,
+  "regrouped_by": {
+    "temporary_group_id": "sip:temp@mcx.test",
+    "requestor": "sip:alice@mcx.test",
+    "constituents": [
+      "sip:a@mcx.test",
+      "sip:b@mcx.test"
+    ],
+    "group_priority": 5,
+    "protect_media": true
+  }
+}

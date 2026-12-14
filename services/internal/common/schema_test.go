@@ -41,7 +41,7 @@ func TestGeneratedGroupDocumentsConform(test *testing.T) {
 		MCData: &GroupMCData{Members: []string{"sip:a.data@x"}, AllowEnhancedStatus: true,
 			EnhancedStatusValues: []EnhancedStatusValue{{ID: "1", Value: "busy"}}}}
 	for _, withList := range []bool{true, false} {
-		raw, err := groupDocument(group, withList)
+		raw, err := (Config{}).groupDocument(group, withList)
 		if err == nil {
 			err = validateGroupDocument(raw, "")
 		}

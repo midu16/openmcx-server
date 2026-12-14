@@ -29,6 +29,7 @@ int main() {
   const std::set<std::string> before{
       "101 service authorisation failed",
       "102 too many simultaneous affiliations",
+      "103 maximum simultaneous MCPTT group calls reached",
       "105 subscription not allowed in a broadcast group call",
       "107 user not authorised to make private calls",
       "110 user declined the call invitation",

@@ -12,7 +12,6 @@ package common
 import (
 	"encoding/xml"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 )
@@ -171,11 +170,11 @@ func validInstanceID(id string) bool {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 8.2.1A: the document a user's request names: the user's provisioned UE (User.UEs) or, the CMS
+// TS 24.484 clauses 8.2.1A, 9.2.1A and 10.2.1A: the document a user's request names: the user's provisioned UE (User.UEs) or, the CMS
 // generating it from the master document, any UE named by a valid instance ID; or the TS 37.579-1 document name.
 // The instance ID set in the document, and false for a name that is neither.
-func (user User) ueDocument(name string) (string, bool) {
-	if name == mcpttUEConfigTestName {
+func (user User) ueDocument(auid, name string) (string, bool) {
+	if auid == mcpttUEConfigAUID && name == mcpttUEConfigTestName {
 		return "", true
 	}
 	for _, id := range user.UEs {
@@ -187,72 +186,11 @@ func (user User) ueDocument(name string) (string, bool) {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 8.2.1A and clause 6.3.3.3: getMCPTTUEConfig: an MCPTT client reads the MCPTT UE configuration
-// document of its UE at CMSXCAPROOTURI/org.3gpp.mcptt.ue-config/users/sip:MCPTTID/MCSUEID, under the MCPTT
-// configuration management scope (TS 33.180 clause 5.1.3.1); a configuration manager reads any user's.
-func (svc *service) getMCPTTUEConfig(writer http.ResponseWriter, request *http.Request) {
-	claims, ok := svc.authenticateBearer(writer, request)
-	if !ok || !requireScope(writer, claims, scopePTTConfig) {
-		return
-	}
-	id := request.PathValue("mcpttID")
-	if id != claims.MCPTTID && !svc.configManager(claims.MCPTTID) {
-		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "forbidden"})
-		return
-	}
-	raw, status := svc.mcpttUEConfigFor(id, request.PathValue("document"))
-	if status != http.StatusOK {
-		writeJSON(writer, status, map[string]string{"error": http.StatusText(status)})
-		return
-	}
-	writeDocument(writer, request, raw, mcpttUEConfigMIME)
-}
-
-// ------------------------------------------------------------------------------
-// Helper: the MCPTT UE configuration document of a user's UE by the document name, with the HTTP status.
-func (svc *service) mcpttUEConfigFor(mcpttID, name string) ([]byte, int) {
-	user, found := svc.siteUser("mcptt_id", mcpttID)
-	if !found {
-		return nil, http.StatusNotFound
-	}
-	instanceID, ok := user.ueDocument(name)
-	if !ok {
-		return nil, http.StatusNotFound
-	}
-	raw, ok, err := svc.mcpttUEConfigDocument(user, instanceID)
-	if err != nil {
-		return nil, http.StatusInternalServerError
-	}
-	if !ok {
-		return nil, http.StatusNotFound
-	}
-	return raw, http.StatusOK
-}
-
-// ------------------------------------------------------------------------------
-// TS 24.484 clause 8.2.2.3: checkMCPTTUEConfigDocuments validates the MCPTT UE configuration documents the CMS
-// generates from its configuration, one per provisioned UE (and the document without a UE ID).
-func (svc *service) checkMCPTTUEConfigDocuments() error {
-	for _, user := range svc.cfg.Users {
-		for _, id := range append([]string{""}, user.UEs...) {
-			raw, ok, err := svc.mcpttUEConfigDocument(user, id)
-			if err == nil && ok {
-				err = schemaError(mcpttUEConfigSchema.validate(raw))
-			}
-			if err != nil {
-				return fmt.Errorf("MCPTT UE configuration document of %s: %w", user.MCPTTID, err)
-			}
-		}
-	}
-	return nil
-}
-
-// ------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.3.2.2 step e and RFC 5875: getInternalConfigurationDocument tells the subscription
 // function of the CMS (the MCPTT server's xcap-diff notifier, server credentials) the current entity tag of a
-// configuration management document named by its AUID, its XUI (none for a global document) and its name: the MCPTT
-// UE configuration and user profile documents of a user and the service configuration documents. A user profile is
-// reported under its current name (the profile index in use).
+// configuration management document named by its AUID, its XUI (none for a global document) and its name: the UE
+// configuration documents and the MCPTT user profile document of a user and the service configuration documents. A further
+// profile of the user is reported under its own name, any other one as the configured profile, under its current name.
 func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter, request *http.Request) {
 	if !svc.requireInternal(writer, request) {
 		return
@@ -262,14 +200,26 @@ func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter,
 	var raw []byte
 	status := http.StatusNotFound
 	switch {
-	case auid == mcpttUEConfigAUID && xui != "":
-		raw, status = svc.mcpttUEConfigFor(xui, name)
+	case auid == ueInitConfigAUID:
+		// The reader is the subscriber: the document is of a UE, not of a user (TS 24.484 clause 7.2.2.12).
+		if xui != ueInitConfigXUI(name) || !svc.mayReadUEInitConfig(query.Get("reader"), name) {
+			status = http.StatusForbidden
+			break
+		}
+		raw, status = svc.ueInitConfigFor(name)
+	case ueConfigUsages[auid].mime != "" && xui != "":
+		raw, status = svc.ueConfigFor(auid, xui, name)
 	case auid == "org.3gpp.mcptt.user-profile" && xui != "":
+		user, ok := svc.siteUser("mcptt_id", xui)
+		if further, found := svc.furtherProfileNamed(mcpttProfileAUID, user, name); ok && found {
+			raw, status = further, http.StatusOK
+			break
+		}
 		raw, status = svc.userProfileDocument(xui)
-		if user, ok := svc.siteUser("mcptt_id", xui); ok && status == http.StatusOK {
+		if ok && status == http.StatusOK {
 			name = profileDocumentName(user.profileIndex())
 		}
-	case xui == "" && name == serviceConfigDocument:
+	case xui == "" && serviceConfigReadName(auid, name):
 		if document, _, _, ok := svc.serviceConfigDocument(auid); ok {
 			raw, status = document, http.StatusOK
 		}

@@ -115,9 +115,10 @@ flowchart LR
   directly between client and server over UDP; the server relays them between the legs of a call. MCData uses MSRP
   (`src/media/msrp.cpp`) and, for IP connectivity, a GRE-in-UDP tunnel (`src/media/ipconn.cpp`).
 - **HTTP.** Clients authenticate at the IdMS (OIDC authorisation code with PKCE) and reach the other common services
-  through `mcx-http-proxy`. The servers read group documents, user profiles and the service configuration from the
-  common services' internal interface (`/internal/...`, HTTP Basic with the server's client ID and secret,
-  `src/server/parts/common_services.cpp`) and check access tokens themselves against the IdMS's keys, the JWKS its
+  through `mcx-http-proxy`. The servers read the group documents (TS 24.481 clause 6.3.3.2.3) and the service
+  configuration documents (TS 24.484 clause 6.3.3.2.3) over XCAP, and the users' rights and the group keys from the
+  common services' internal interface (`/internal/...`), all with HTTP Basic and the server's client ID and secret
+  (`src/server/parts/common_services.cpp`). They check access tokens themselves against the IdMS's keys, the JWKS its
   discovery document names (TS 33.180 annex B.11.2, `AccessTokens` in the same file), so any IdMS that follows annex
   B can issue them.
 - **Diameter.** The MCPTT server pulls the user profile from `mcx-user-db` at service authorisation (MCPTT-2,
@@ -541,7 +542,7 @@ stateDiagram-v2
 | Floor Request from the owner | `McpttServer::floor_request` resends Floor Granted with the T2 still running (`talk_time_remaining`), or Floor Revoke in 'G: pending Floor Revoke' | clause 6.3.4.4.8 |
 | Floor Release | `release`, then `finish_owner` | clauses 6.3.4.4.6, 6.3.4.5.4 |
 | RTP from the owner | `media_received`: T2 starts at the first packet, T1 restarts, T20 stops | clause 6.3.4.4.5 |
-| RTP from a participant without permission | `McServer::unpermitted_media`: not forwarded; Floor Revoke cause #3 and 'U: not permitted but sends media' while another participant has the floor, or after its own Floor Release; T8 repeats the revoke while the media goes on; Floor Release or a grant ends it | clauses 6.3.5.3.8, 6.3.5.4.6, 6.3.5.7 |
+| RTP from a participant without permission | `McServer::unpermitted_media`: not forwarded; Floor Revoke cause #3 and 'U: not permitted but sends media' while another participant has the floor, or after its own Floor Release; T8 repeats the revoke while the media goes on; Floor Release or a grant ends it. From a non-controlling function it is only dropped | clauses 6.3.5.3.8, 6.3.5.4.6, 6.3.5.7 |
 | Timers | `tick`: T7 (Floor Idle, counter C7), T20 (Floor Granted, counter C20), T1 (End of RTP media), T2 (Stop talking), T3 (Stop talking grace), Floor Revoke resent as for T8 | clauses 6.3.4.3.4, 6.3.4.4.3, 6.3.4.4.4, 6.3.4.4.9, 6.3.4.5.5, 6.3.4.5.6, 6.3.5.6.3 |
 | Participant joins or leaves | `add` (Taken or Idle to the new participant), `remove` | clause 6.3.5 on entering |
 | Priority change | `set_priority_class`, called by `apply_priority` (`src/server/priority.cpp`): 3 emergency, 2 imminent peril, 1 pre-emptive user, 0 normal; reorders the queue | TS 24.379 clause 4.6 |
@@ -552,6 +553,12 @@ Timer values (`FloorArbitratorOptions`): for MCPTT from the CMS service configur
 the server's `mcvideo` configuration block. Floor Ack retransmission of the server's own messages (TS 24.380 clause
 8.2.13) is per leg in `FloorAckRetry`, run by `retry_floor_messages`; `floor_ack: false` in the `mcptt` block turns
 the acknowledgement request off.
+
+The call values of the service configuration document (hang times, maximum durations, emergency limits, priority levels,
+MCVideo T2, T3, T4, C2 and C4) are `call_settings` of the polled values (`parse_service_call_settings`,
+`McServer::call_settings`); a value of the document stands before the server's own configuration, and a group document's
+before both. The elements nothing applies are listed in `settings_effect.go`: add an element there, or remove it when a
+function starts to apply it. `stored_settings_scenario.py` (lab `stored-settings`) measures the effect of each setting.
 
 Call-level timers are not in the arbitrator: T4 (Inactivity) and the maximum call duration (TNG3, or the private call
 timer) are in `McServer::supervise_call_timers` (`src/server/server.cpp`), with `inactivity_timeout_ms` and
@@ -805,9 +812,9 @@ a notification arriving later is refused 403 with warning 216, TS 24.282 clause 
 
 | Document | Source | When |
 |---|---|---|
-| Group document | GMS `GET /internal/group?id=` (`McServer::group_profile`, with regroups merged) | on each request that needs it, and polled for document subscriptions |
+| Group document (TS 24.481 clause 7.2) | the document over XCAP, `GET <common.gms>/xcap-root/org.openmobilealliance.groups/global/byGroupID/<group ID>` with the server's service URI in `X-3GPP-Asserted-Identity` (`group_document_response`), read by `parse_group_document` (`McServer::group_profile`, with regroups merged). The control command `group-document <group ID>` logs what the server takes from it (event `group_document_read`) | on each request that needs it, and polled for document subscriptions |
 | User profile | MCPTT: Diameter pull from `mcx-user-db` at service authorisation; all services: CMS `GET /internal/user?<id>=` (`McServer::user_profile`) for rulesets | on each request that needs it |
-| Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/service-config.xml` with the server's credentials (TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
+| Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/<name>` with the server's credentials (`service-config.xml`, `mcvideo-service-config.xml` or `mcdata-service-config.xml`; TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
 | IdMS's keys, for the access tokens | the JWKS of the issuer's discovery document (`AccessTokens`, over HTTPS trusting `tls.ca_file` and the system's CAs, `HttpTrust::configured_and_system`) | at the first access token, then for a token of a new key |
 | Keys | KMS (`provision_server_keys`: the annex D.2 requests with the access token of the server's key management client, `security.key_client`, from the IdMS's client credentials grant) and GMS (GKTP documents) | at start, at a new key period and per key subscription |
 

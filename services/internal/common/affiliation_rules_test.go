@@ -74,7 +74,7 @@ func TestGroupGeographicAreas(test *testing.T) {
 	group := Group{ID: "sip:operations@mcx.test", Members: []string{"sip:alice@mcx.test"},
 		PermittedArea: []GeoArea{{Center: &center, Radius: 500, OffsetAngle: 0, IncludedAngle: 179}},
 		MandatoryArea: []GeoArea{{Polygon: [][2]float64{{44.99, 9.99}, {44.99, 10.01}, {45.01, 10.01}, {45.01, 9.99}}}}}
-	raw, err := groupDocument(group, true)
+	raw, err := (Config{}).groupDocument(group, true)
 	if err != nil {
 		test.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestGroupGeographicAreas(test *testing.T) {
 		back.PermittedArea[0].Radius != 500 {
 		test.Fatalf("areas read back as %+v / %+v", back.MandatoryArea, back.PermittedArea)
 	}
-	if bare, _ := groupDocument(Group{ID: group.ID, Members: group.Members}, true); strings.Contains(string(bare),
+	if bare, _ := (Config{}).groupDocument(Group{ID: group.ID, Members: group.Members}, true); strings.Contains(string(bare),
 		"geographic-area") {
 		test.Fatal("a group without areas has a geographic area element")
 	}

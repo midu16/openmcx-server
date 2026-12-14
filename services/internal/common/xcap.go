@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -118,10 +119,16 @@ func trimMixed(node *xmlNode) {
 	}
 }
 
+// The namespace of the prefix "xml" (xml:lang).
+const xmlNamespace = "http://www.w3.org/XML/1998/namespace"
+
 // ------------------------------------------------------------------------------
 // Helper: serialize writes the tree with one prefix per namespace, declared on the root.
 func (node *xmlNode) serialize() []byte {
-	prefixes := map[string]string{node.Name.Space: ""}
+	prefixes := map[string]string{xmlNamespace: "xml", node.Name.Space: ""}
+	// The default namespace is not for attributes: one in the root's namespace needs a prefix bound to it as well.
+	const ownPrefix = "own"
+	ownAttribute := false
 	var collect func(*xmlNode)
 	collect = func(element *xmlNode) {
 		for _, space := range append([]string{element.Name.Space}, attrSpaces(element)...) {
@@ -129,6 +136,7 @@ func (node *xmlNode) serialize() []byte {
 				prefixes[space] = "ns" + strconv.Itoa(len(prefixes))
 			}
 		}
+		ownAttribute = ownAttribute || slices.Contains(attrSpaces(element), node.Name.Space)
 		for _, childNode := range element.Children {
 			collect(childNode)
 		}
@@ -142,6 +150,9 @@ func (node *xmlNode) serialize() []byte {
 		buffer.WriteString("<" + name)
 		if root {
 			for _, binding := range sortedPrefixes(prefixes) {
+				if binding.space == xmlNamespace {
+					continue // bound by definition, never to another prefix (Namespaces in XML 1.0 section 3)
+				}
 				if binding.prefix == "" {
 					buffer.WriteString(` xmlns="` + escapeAttr(binding.space) + `"`)
 				} else {
@@ -149,9 +160,14 @@ func (node *xmlNode) serialize() []byte {
 				}
 			}
 		}
+		if root && ownAttribute {
+			buffer.WriteString(` xmlns:` + ownPrefix + `="` + escapeAttr(node.Name.Space) + `"`)
+		}
 		for _, attr := range element.Attr {
 			attrName := attr.Name.Local
-			if attr.Name.Space != "" {
+			if attr.Name.Space == node.Name.Space && attr.Name.Space != "" {
+				attrName = ownPrefix + ":" + attr.Name.Local
+			} else if attr.Name.Space != "" {
 				attrName = prefixes[attr.Name.Space] + ":" + attr.Name.Local
 			}
 			buffer.WriteString(" " + attrName + `="` + escapeAttr(attr.Value) + `"`)
@@ -227,9 +243,13 @@ func escapeAttr(text string) string {
 
 // ------------------------------------------------------------------------------
 // Helper: the value of an attribute without namespace, and whether it is present.
-func (node *xmlNode) attr(local string) (string, bool) {
+func (node *xmlNode) attr(local string) (string, bool) { return node.attrNamed(xml.Name{Local: local}) }
+
+// ------------------------------------------------------------------------------
+// Helper: the value of an attribute by its namespace and name, and whether it is present.
+func (node *xmlNode) attrNamed(name xml.Name) (string, bool) {
 	for _, attr := range node.Attr {
-		if attr.Name.Space == "" && attr.Name.Local == local {
+		if attr.Name == name {
 			return attr.Value, true
 		}
 	}
@@ -243,9 +263,9 @@ func (node *xmlNode) attr(local string) (string, bool) {
 // predicate.
 type selectorStep struct {
 	name     xml.Name
-	any      bool   // "*"
-	position int    // [n], 1-based; 0 when absent
-	attrName string // [@name="value"]
+	any      bool     // "*"
+	position int      // [n], 1-based; 0 when absent
+	attrName xml.Name // [@name="value"]
 	attrVal  string
 }
 
@@ -253,15 +273,36 @@ type selectorStep struct {
 // RFC 4825 section 6.3: a node selector: its element steps and a final attribute or namespace selector.
 type nodeSelector struct {
 	steps     []selectorStep
-	attribute string // a final "@name"
-	namespace bool   // a final "namespace::*"
+	attribute xml.Name // a final "@name"
+	namespace bool     // a final "namespace::*"
 }
 
 // ------------------------------------------------------------------------------
 // RFC 4825 section 6.3 and section 6.4: parseNodeSelector reads a node selector with the namespace bindings of the XCAP
-// URI query (xmlns(p=urn)); an unprefixed name is in the default namespace.
+// URI query (xmlns(p=urn)); an unprefixed element name is in the default namespace, an unprefixed attribute name in none
+// (Namespaces in XML 1.0 section 6.2).
 func parseNodeSelector(selector string, bindings map[string]string, defaultNS string) (nodeSelector, error) {
 	var out nodeSelector
+	resolve := func(name, unprefixed string) (xml.Name, error) {
+		prefix, local, prefixed := strings.Cut(name, ":")
+		if !prefixed {
+			local = name
+		}
+		if local == "" || strings.Contains(local, ":") {
+			return xml.Name{}, xcapFail(400, "", "malformed name "+name)
+		}
+		if !prefixed {
+			return xml.Name{Space: unprefixed, Local: local}, nil
+		}
+		space, ok := bindings[prefix]
+		if prefix == "xml" {
+			space, ok = xmlNamespace, true // bound by definition (Namespaces in XML 1.0 section 3)
+		}
+		if !ok {
+			return xml.Name{}, xcapFail(400, "", "unbound prefix "+prefix)
+		}
+		return xml.Name{Space: space, Local: local}, nil
+	}
 	parts := splitSteps(selector)
 	if len(parts) == 0 {
 		return out, xcapFail(400, "", "empty node selector")
@@ -269,7 +310,11 @@ func parseNodeSelector(selector string, bindings map[string]string, defaultNS st
 	for index, part := range parts {
 		last := index == len(parts)-1
 		if last && strings.HasPrefix(part, "@") {
-			out.attribute = part[1:]
+			attribute, err := resolve(part[1:], "")
+			if err != nil {
+				return out, err
+			}
+			out.attribute = attribute
 			continue
 		}
 		if last && part == "namespace::*" {
@@ -292,7 +337,11 @@ func parseNodeSelector(selector string, bindings map[string]string, defaultNS st
 					return out, xcapFail(400, "", "unsupported predicate "+predicate)
 				}
 				eq := strings.IndexByte(predicate, '=')
-				step.attrName = predicate[1:eq]
+				attribute, err := resolve(predicate[1:eq], "")
+				if err != nil {
+					return out, err
+				}
+				step.attrName = attribute
 				value := predicate[eq+1:]
 				if len(value) < 2 || (value[0] != '"' && value[0] != '\'') || value[len(value)-1] != value[0] {
 					return out, xcapFail(400, "", "unquoted predicate value "+value)
@@ -303,18 +352,11 @@ func parseNodeSelector(selector string, bindings map[string]string, defaultNS st
 		if name == "*" {
 			step.any = true
 		} else {
-			space := defaultNS
-			if colon := strings.IndexByte(name, ':'); colon >= 0 {
-				bound, ok := bindings[name[:colon]]
-				if !ok {
-					return out, xcapFail(400, "", "unbound prefix "+name[:colon])
-				}
-				space, name = bound, name[colon+1:]
+			element, err := resolve(name, defaultNS)
+			if err != nil {
+				return out, err
 			}
-			if name == "" {
-				return out, xcapFail(400, "", "empty step")
-			}
-			step.name = xml.Name{Space: space, Local: name}
+			step.name = element
 		}
 		out.steps = append(out.steps, step)
 	}
@@ -385,8 +427,8 @@ func (step selectorStep) matches(node *xmlNode) bool {
 	if !step.any && node.Name != step.name {
 		return false
 	}
-	if step.attrName != "" {
-		value, ok := node.attr(step.attrName)
+	if step.attrName.Local != "" {
+		value, ok := node.attrNamed(step.attrName)
 		return ok && value == step.attrVal
 	}
 	return true
@@ -440,8 +482,8 @@ func xcapFetch(root *xmlNode, sel nodeSelector) (string, []byte, error) {
 	}
 	node := found[0]
 	switch {
-	case sel.attribute != "":
-		value, ok := node.attr(sel.attribute)
+	case sel.attribute.Local != "":
+		value, ok := node.attrNamed(sel.attribute)
 		if !ok {
 			return "", nil, xcapFail(404, "", "no such attribute")
 		}
@@ -485,19 +527,19 @@ func xcapPut(root *xmlNode, sel nodeSelector, body []byte) (created bool, err er
 	if sel.namespace {
 		return false, xcapFail(405, "", "namespace bindings cannot be written")
 	}
-	if sel.attribute != "" {
+	if sel.attribute.Local != "" {
 		found := sel.locate(root)
 		if len(found) != 1 {
 			return false, xcapFail(409, "no-parent", "the element of the attribute does not exist")
 		}
 		value := string(body)
 		for index, attr := range found[0].Attr {
-			if attr.Name.Space == "" && attr.Name.Local == sel.attribute {
+			if attr.Name == sel.attribute {
 				found[0].Attr[index].Value = value
 				return false, nil
 			}
 		}
-		found[0].Attr = append(found[0].Attr, xml.Attr{Name: xml.Name{Local: sel.attribute}, Value: value})
+		found[0].Attr = append(found[0].Attr, xml.Attr{Name: sel.attribute, Value: value})
 		return true, nil
 	}
 	// The body is one element, in the namespace of the selector's last step (RFC 4825 section 7.4).
@@ -507,7 +549,7 @@ func xcapPut(root *xmlNode, sel nodeSelector, body []byte) (created bool, err er
 	}
 	last := sel.steps[len(sel.steps)-1]
 	if (!last.any && fragment.Name != last.name) ||
-		(last.attrName != "" && func() bool { value, ok := fragment.attr(last.attrName); return !ok || value != last.attrVal }()) {
+		(last.attrName.Local != "" && func() bool { value, ok := fragment.attrNamed(last.attrName); return !ok || value != last.attrVal }()) {
 		return false, xcapFail(409, "cannot-insert", "the element does not match the node selector")
 	}
 	if found := sel.locate(root); len(found) == 1 {
@@ -567,9 +609,9 @@ func xcapDelete(root *xmlNode, sel nodeSelector) error {
 		return xcapFail(404, "", "no single element selected")
 	}
 	node := found[0]
-	if sel.attribute != "" {
+	if sel.attribute.Local != "" {
 		for index, attr := range node.Attr {
-			if attr.Name.Space == "" && attr.Name.Local == sel.attribute {
+			if attr.Name == sel.attribute {
 				node.Attr = append(node.Attr[:index], node.Attr[index+1:]...)
 				return nil
 			}

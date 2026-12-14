@@ -223,6 +223,18 @@ def main():
         )
 
     # ------------------------------------------------------------------------------
+    def use_group(step, tgi, users):
+        """The users select the temporary group once its regroup notice reached them: a client refuses a group it does
+        not know, and the functions hold the group before they tell the clients."""
+        wait(
+            f'{step} the clients are told of the temporary group',
+            lambda: all(tgi in (status(role).get('regroups') or {}) for role in users),
+            30,
+        )
+        for role in users:
+            command(role, f'group {tgi}')
+
+    # ------------------------------------------------------------------------------
     def link(tgi):
         """The controlling function's view of south in the call on tgi."""
         return (call_on(controller, tgi).get('non_controlling_groups') or {}).get(south) or {}
@@ -241,8 +253,7 @@ def main():
         # The members of south stay affiliated to south: the function controlling south invites its affiliated
         # members (TS 24.379 clause 10.1.1.5.2.2 step 9); its members' affiliations to the temporary group would be
         # known only at the controlling function of the temporary group.
-        for role in ('client-a', 'client-b'):
-            command(role, f'group {new_tgi}')
+        use_group('TM-02', new_tgi, ('client-a', 'client-b'))
         wait(
             'TM-02 the members of north use the temporary group, those of south stay on south',
             lambda: all(
@@ -357,8 +368,7 @@ def main():
             and call_on('mcptt-south', south).get('session_uri') == south_session
             and not nc_call(),
         )
-        for role in ('client-a', 'client-b'):
-            command(role, f'group {merge_tgi}')
+        use_group('TM-03', merge_tgi, ('client-a', 'client-b'))
         wait(
             'TM-03 the members of north use the temporary group',
             lambda: all(
@@ -550,8 +560,7 @@ def main():
         answer = xcap('client-a', f'temporary-create temp-ack {ack_tgi} {north},{south}')
         check('TM-05 a temporary group of north and south is formed', answer.get('status') == 200)
         wait('TM-05 both functions hold it', lambda: formed(ack_tgi), 30)
-        for role in ('client-a', 'client-b'):
-            command(role, f'group {ack_tgi}')
+        use_group('TM-05', ack_tgi, ('client-a', 'client-b'))
         wait(
             'TM-05 the members of north use the temporary group',
             lambda: all(
@@ -673,8 +682,7 @@ def main():
         answer = xcap('client-a', f'temporary-create temp-south {south_tgi} {north},{south}')
         check('TM-06 a temporary group of north and south is formed', answer.get('status') == 200)
         wait('TM-06 both functions hold it', lambda: formed(south_tgi), 30)
-        for role in ('client-a', 'client-b', 'client-c'):
-            command(role, f'group {south_tgi}')
+        use_group('TM-06', south_tgi, ('client-a', 'client-b', 'client-c'))
         # Client-c uses the temporary group and stays affiliated to south, the group it places the call from.
         command('client-c', f'monitor {south}')
         wait(
@@ -797,8 +805,7 @@ def main():
         answer = xcap('client-a', f'temporary-create temp-peril {peril_tgi} {north},{south}')
         check('TM-07 a temporary group of north and south is formed meanwhile', answer.get('status') == 200)
         wait('TM-07 both functions hold it', lambda: formed(peril_tgi), 30)
-        for role in ('client-a', 'client-b'):
-            command(role, f'group {peril_tgi}')
+        use_group('TM-07', peril_tgi, ('client-a', 'client-b'))
         wait(
             'TM-07 the members of north use the temporary group',
             lambda: all(
@@ -823,14 +830,17 @@ def main():
             ),
             20,
         )
-        check(
+        wait(  # the status files follow the log entries of the refusal
             'TM-07 the emergency call of south goes on by itself, under its own floor control',
-            state('client-c') == 'active'
-            and state('client-d') == 'active'
-            and call_on('mcptt-south', south).get('session_uri') == south_session
-            and call_on('mcptt-south', south).get('priority') == 'emergency'
-            and not nc_call()
-            and not link(peril_tgi),
+            lambda: (
+                state('client-c') == 'active'
+                and state('client-d') == 'active'
+                and call_on('mcptt-south', south).get('session_uri') == south_session
+                and call_on('mcptt-south', south).get('priority') == 'emergency'
+                and not nc_call()
+                and not link(peril_tgi)
+            ),
+            20,
         )
         command('client-a', 'hangup')
         command('client-c', 'hangup')
@@ -906,6 +916,12 @@ def main():
             lambda: not (status('mcptt-south').get('regrouped_groups') or {})
             and not (status(controller).get('regrouped_groups') or {}),
             30,
+        )
+        # TS 24.380 clause 6.3.5.4.6 NOTE: the non-controlling function handles its clients' unauthorised media. A revoke
+        # to the group would reach the client that asked last, not the one that sent the media.
+        check(
+            'TM-08 mcptt-server never revoked the constituent group for a media packet (clause 6.3.5.4.6 NOTE)',
+            not any(entry.get('user_id') == south for entry in events(controller, ['unpermitted_media_revoked'])),
         )
         result['passed'] = True
     except (AssertionError, RuntimeError, subprocess.SubprocessError) as error:

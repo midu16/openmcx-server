@@ -36,6 +36,12 @@ bool may_request_affiliation(const Json &profile) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 table 8.3.2.7-26.
+bool may_recommend_affiliation(const Json &profile) {
+  return may_request_affiliation(profile) || (profile.is_object() && profile.value("recommend_affiliation", false));
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.2.2.4 steps 4 and 5.
 int affiliation_subscribe_status(std::string_view served, std::string_view originating, bool authorised) {
   if (served.empty() || originating.empty()) return 403;

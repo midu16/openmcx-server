@@ -79,7 +79,7 @@ SipResponse McServer::relay_remote_group_call(const User &user, McpttInfo &info,
   // TS 24.379 clause 10.1.5.4 step 2A: no remotely initiated call on a preconfigured-use-only group.
   bool preconfigured = false;
   try {
-    preconfigured = internal("gms", "/internal/group?id=" + url_encode(group)).value("preconfigured_use_only", false);
+    preconfigured = gms_group(group).value("preconfigured_use_only", false);
   } catch (const std::exception &) {} // an unknown group fails the affiliation check below
   if (preconfigured) return reject(403, warn(Warning::preconfigured_use_only));
 
