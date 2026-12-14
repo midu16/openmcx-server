@@ -650,6 +650,17 @@ def service_configuration(fixture, documents_only=False):
     earlier = site.get('service_config', {}).get('mcptt', {})
     if 'max_immediate_forwardings' in earlier:
         mcptt['max_immediate_forwardings'] = earlier['max_immediate_forwardings']
+    # The MCS UE initial configuration document (TS 24.484 clause 7.2.2.7 items 3, 7 and 8) gives the addresses the
+    # clients use, which are those of the HTTP proxy where the lab has one.
+    client = json.loads((generated / 'client-a.json').read_text())
+    addresses = {name: client['endpoints'][name].removesuffix('/xcap-root') for name in ('gms', 'cms')}
+    if client['endpoints'].get('lms'):
+        addresses['lms'] = client['endpoints']['lms']
+    if client.get('security', {}).get('kms_uri'):
+        addresses['kms'] = client['security']['kms_uri']
+    if 'proxy' in client.get('http', {}):
+        addresses['http_proxy'] = client['http']['proxy']
+    site['ue_init_config'] = {**addresses, **site.get('ue_init_config', {})}
     site['service_config'] = dict(mcptt=mcptt, mcvideo=mcvideo, mcdata=mcdata)
     site_file.write_text(json.dumps(site, indent=2) + '\n')
 
@@ -2840,6 +2851,12 @@ def main():
         'and floor protection (protect_media and protect_floor false), so the CSK serves the XML protection alone',
     )
     parser.add_argument(
+        '--floor-protection-only',
+        action='store_true',
+        help='With --protected: groups whose floor control is protected and whose media is not (protect_floor true, '
+        'protect_media false): floor control under each CSK, no GMK (TS 24.481 clause 7.2.8 NOTE 4)',
+    )
+    parser.add_argument(
         '--mcdata-adhoc-security',
         action='store_true',
         help='With --protected and --mcdata: a preconfigured group whose GMK protects the payloads of MCData ad hoc '
@@ -3383,6 +3400,9 @@ def main():
             # Test aid: no group asks for media or floor protection, which the clients then do not offer.
             for entry in site['groups']:
                 entry['protect_media'] = entry['protect_floor'] = False
+        if args.floor_protection_only:
+            for entry in site['groups']:
+                entry['protect_media'], entry['protect_floor'] = False, True
         site_path.write_text(json.dumps(site, indent=2) + '\n')
         for role in servers + ['client-a', 'client-b', 'client-c', 'client-d']:
             path = fixture / f'generated/{role}.json'
@@ -3399,7 +3419,7 @@ def main():
                     kms_uri=site['endpoints']['kms'],
                     gms_uri=site['endpoints']['gms'] + '/xcap-root/org.openmobilealliance.groups',
                     key_parameter_profile=wire_profile,
-                    protect_media=not args.xml_only,
+                    protect_media=not args.xml_only and not args.floor_protection_only,
                     protect_floor=not args.xml_only,
                     confidentiality_protection=args.xml_protection,
                     integrity_protection=args.integrity_protection,
@@ -3421,7 +3441,7 @@ def main():
                     kms_uri=site['endpoints']['kms'],
                     gms_uri=site['endpoints']['gms'] + '/xcap-root/org.openmobilealliance.groups',
                     key_parameter_profile=wire_profile,
-                    protect_media=not args.xml_only,
+                    protect_media=not args.xml_only and not args.floor_protection_only,
                     protect_floor=not args.xml_only,
                     confidentiality_protection=args.xml_protection,
                     integrity_protection=args.integrity_protection,

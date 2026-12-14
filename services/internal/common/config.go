@@ -89,6 +89,8 @@ type Config struct {
 	// The master MCVideo and MCData UE configuration documents (TS 24.484 clauses 9.2.1 and 10.2.1; ue_config_services.go).
 	MCVideoUEConfig *MCVideoUEConfig `json:"mcvideo_ue_config,omitempty"`
 	MCDataUEConfig  *MCDataUEConfig  `json:"mcdata_ue_config,omitempty"`
+	// The master MCS UE initial configuration document (TS 24.484 clause 7.2.1.0; ue_init_config.go).
+	UEInitConfig *UEInitConfig `json:"ue_init_config,omitempty"`
 	// The public service identity of the MCVideo server, which the KMS provisions for
 	// the CSKs of MCVideo transmission control (TS 33.180 clause 9.4, TS 24.281 clause 4.7).
 	MCVideoService MCVideoServiceConfig `json:"mcvideo_service,omitempty"`
@@ -729,6 +731,9 @@ func (cfg Config) Validate() error {
 		return err
 	}
 	if err := cfg.MCVideoUEConfig.validate(); err != nil {
+		return err
+	}
+	if err := cfg.UEInitConfig.validate(); err != nil {
 		return err
 	}
 	if err := cfg.MCDataUEConfig.validate(); err != nil {

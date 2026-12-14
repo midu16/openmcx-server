@@ -200,6 +200,13 @@ func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter,
 	var raw []byte
 	status := http.StatusNotFound
 	switch {
+	case auid == ueInitConfigAUID:
+		// The reader is the subscriber: the document is of a UE, not of a user (TS 24.484 clause 7.2.2.12).
+		if xui != ueInitConfigXUI(name) || !svc.mayReadUEInitConfig(query.Get("reader"), name) {
+			status = http.StatusForbidden
+			break
+		}
+		raw, status = svc.ueInitConfigFor(name)
 	case ueConfigUsages[auid].mime != "" && xui != "":
 		raw, status = svc.ueConfigFor(auid, xui, name)
 	case auid == "org.3gpp.mcptt.user-profile" && xui != "":

@@ -88,6 +88,8 @@ static void Clause_6_3_13_3_2_2_ConfigurationDocuments() {
   assert(profile && profile->auid == "org.3gpp.mcptt.user-profile" && profile->document == "mcptt-user-profile-1.xml");
   const auto service = config_document_reference("org.3gpp.mcptt.service-config/global/service-config.xml");
   assert(service && service->xui.empty() && service->document == "service-config.xml");
+  const auto initial = config_document_reference("org.3gpp.mcptt.ue-init-config/users/sip%3Aurn%3Auuid%3A1/urn%3Auuid%3A1");
+  assert(initial && initial->xui == "sip:urn:uuid:1" && initial->document == "urn:uuid:1");
   assert(!config_document_reference("org.openmobilealliance.groups/global/byGroupID/sip:g@example.org"));
   assert(!config_document_reference("org.3gpp.mcptt.user-profile/users/sip:a@example.org/p.xml/~~/x"));
   assert(!config_document_reference("org.3gpp.mcptt.ue-config/users/sip:a@example.org/"));

@@ -1219,6 +1219,27 @@ int main() {
     check(parse_initial_kms(initial("<App-Server-Info><kms/></App-Server-Info>")).empty(), "no KMS named");
     rejects([&] { (void)parse_initial_kms(initial("<App-Server-Info><gms>https://gms</gms></App-Server-Info>")); });
     rejects([&] { (void)parse_initial_kms(initial("<GMS-URI>sip:gms-proxy@x</GMS-URI>")); });
+    // TS 24.484 clause 7.2.2.7: the settings of the whole document.
+    const std::string timers = "<Timers><T100>1</T100><T101>2</T101><T103>0</T103><T104>3</T104><T132>255</T132></Timers>";
+    const std::string rest =
+        "<App-Server-Info><idms-auth-endpoint>https://idms/a</idms-auth-endpoint><idms-token-endpoint>https://idms/t"
+        "</idms-token-endpoint><http-proxy/><gms>https://gms</gms><cms>https://cms</cms><kms>https://kms</kms>"
+        "</App-Server-Info><GMS-URI>sip:gms@x</GMS-URI><group-creation-XUI>https://gms/r</group-creation-XUI>"
+        "<GMS-XCAP-root-URI>https://gms/r</GMS-XCAP-root-URI><CMS-XCAP-root-URI>https://cms/r</CMS-XCAP-root-URI>"
+        "<anyExt><MCPTT-Service-Details><IPv6-Required>true</IPv6-Required><Server-URI>sip:mcptt@x</Server-URI>"
+        "</MCPTT-Service-Details></anyExt>";
+    const auto whole = parse_initial_configuration(initial(timers + rest));
+    check(whole.domain == "x" && whole.timers.at("T103") == 0 && whole.timers.at("T132") == 255 &&
+              whole.addresses.at("GMS-URI") == "sip:gms@x" && whole.addresses.at("http-proxy").empty() &&
+              whole.servers.at("mcptt") == "sip:mcptt@x" && whole.ipv6_required.at("mcptt") &&
+              !whole.servers.contains("mcdata") && !whole.default_profile,
+          "settings of the UE initial configuration");
+    const auto off = parse_initial_configuration(
+        "<mcptt-UE-initial-configuration xmlns=\"urn:3gpp:mcptt:mcpttUEinitConfig:1.0\" domain=\"x\">"
+        "<Default-user-profile User-ID=\"sip:a@x\" user-profile-index=\"2\"/></mcptt-UE-initial-configuration>");
+    check(off.default_user == "sip:a@x" && off.default_profile == 2u && off.timers.empty(), "no on-network part");
+    rejects([&] { (void)parse_initial_configuration(initial(rest)); });
+    rejects([&] { (void)parse_initial_configuration("<mcptt-UE-configuration/>"); });
   }
   // TS 24.379 clauses 6.6.2.3 and 6.6.3.3, TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: the signalling protection
   // of a service configuration document; an absent element (or parent) means enabled, only "false" disables.

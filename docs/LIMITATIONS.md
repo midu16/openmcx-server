@@ -740,6 +740,14 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
     `urn:3gpp:mcdata:mcdataUEConfig:1.0`), not the different ones of §9.2.2.4 and §10.2.2.4, and have the schemas'
     element names, such as `<MCVIDEO-Group-Call>`.
   - No server enforces the limits: they are the UE's. The Linux client shows the MCData ones and does not apply them.
+- **MCS UE initial configuration document** (TS 24.484 §7.2). The CMS has one for each UE, at `users/sip:<UE ID>/<UE ID>`.
+  - Its master is `ue_init_config` of the site configuration, with defaults and the system's own addresses for what it
+    leaves out; `DEFAULT-MCPTT-INITIAL-UE.xml` (§7.2.1.0) is not served.
+    Where clients reach the servers at other addresses, as through the HTTP proxy, its `gms`, `cms`, `kms` and `lms`
+    give those.
+  - The UE needs the addresses before it can read the document, so it gets them with its activation. The document is for
+    the settings and for changes. A client reports changed addresses and takes them at its next activation.
+  - `<kms>` is empty in a system without a KMS.
 - **Settings that are stored and change nothing.** They are accepted, as other vendors' documents have them and some
   schemas require them, and the CMS or the GMS names those that a change adds in the event `settings_without_effect`:
   - Features that are not there: `<allow-presence-status>`, `<allow-request-presence>`,

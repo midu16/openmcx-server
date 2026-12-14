@@ -797,6 +797,14 @@ LABS = [
         ['csk_renewal_scenario'],
         ['mcptt', 'mcvideo', 'mcdata', 'protected'],
     ),
+    # TS 24.481 clause 7.2.8 NOTE 4, TS 33.180 clause 9.4.2: a group with protected floor control and clear media.
+    lab(
+        'floor-protection',
+        'single',
+        KEYS + ['--floor-protection-only'],
+        ['floor_protection_scenario'],
+        ['mcptt', 'protected'],
+    ),
     lab(
         'preempt-ssrc',
         'single',

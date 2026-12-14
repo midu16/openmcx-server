@@ -98,6 +98,14 @@ def profile_rows(name):
 
 # The rows of clauses 9.2.2.1 and 10.2.2.1 the MCVideo and MCData UE configurations share.
 UE_ROWS = [('p2 1)', '', '@domain'), ('p2 4)', '', 'common'), ('p2 5)', '', 'on-network'), ('p4 1)', 'on-network', 'IPv6Preferred')]
+# The documents of a UE, which the CMS generates when none is provisioned.
+UE_DOCUMENTS = ('ue-config', 'ue-init-config')
+# The elements of <on-network> of the MCS UE initial configuration document in the order of 7.2.2.1.
+INIT_TIMERS = ('T100', 'T101', 'T103', 'T104', 'T132')
+INIT_SERVERS = ('idms-auth-endpoint', 'idms-token-endpoint', 'http-proxy', 'gms', 'cms', 'kms', 'tls-tunnel-auth-method')
+INIT_VALUES = ('GMS-URI', 'group-creation-XUI', 'GMS-XCAP-root-URI', 'CMS-XCAP-root-URI', 'integrity-protection-enabled',
+               'confidentiality-protection-enabled')
+INIT_REFERENCES = ('MCPTT-to-con-ref', 'MC-common-core-to-con-ref', 'MC-ID-to-con-ref')
 STRUCTURE = {
     'mcptt.user-profile': profile_rows('MCPTT')
     + [
@@ -156,6 +164,20 @@ STRUCTURE = {
     + priorities(9, ONN),
     'mcvideo.service-config': [('p2 1)', 'service-configuration-params', '@domain')] + priorities(3, ONN),
     'mcdata.service-config': [('p2 1)', 'service-configuration-params', '@domain')],
+    'mcptt.ue-init-config': [
+        ('p2 1)', '', '@domain'),
+        ('p3 1)', 'Default-user-profile', '@User-ID'),
+        ('p3 2)', 'Default-user-profile', '@user-profile-index'),
+    ]
+    + [(f'p4 1){letter})', 'on-network/Timers', name) for letter, name in zip('abcde', INIT_TIMERS)]
+    + [('p4 2)a)', 'on-network/HPLMN', '@PLMN'), ('p4 2)b)', 'on-network/HPLMN', 'service')]
+    + [(f'p4 3){letter})', 'on-network/App-Server-Info', name) for letter, name in zip('abcdefg', INIT_SERVERS)]
+    + [
+        ('p4 3)g)i)', 'on-network/App-Server-Info/tls-tunnel-auth-method', 'mutual-authentication'),
+        ('p4 3)i)', 'on-network/App-Server-Info', 'anyExt/lms'),
+    ]
+    + [(f'p4 {number})', 'on-network', name) for number, name in enumerate(INIT_VALUES, 4)]
+    + [(f'p7 {number})', './/service', name) for number, name in enumerate(INIT_REFERENCES, 1)],
     'mcptt.ue-config': [
         ('p2 1)', '', '@domain'),
         ('p2 4)', '', 'common'),
@@ -307,8 +329,15 @@ class Run:
             out[f'{service}.service-config'] = dict(clause=f'{clause}.4.2', urls={'client-a': f'{base}.service-config/global/{service_config_name(service)}'})
         xui = quote(self.ids['client-a']['mcptt'], safe='')
         out['mcs.location-user-config'] = dict(clause='7.4.2', urls={'client-a': f'{self.cms}/org.3gpp.mcs.location-user-config/users/{xui}/location-user-config-1.xml'})
-        device = quote((self.site['users'][0].get('ues') or ['urn:uuid:277e3711-2baa-49d0-afc5-d941ad318056'])[0], safe='')
-        out['mcptt.ue-init-config'] = dict(clause='7.2.2', urls={'client-a': f'{self.cms}/org.3gpp.mcptt.ue-init-config/users/{device}/{device}'})
+        devices = {
+            role: next(user['ues'][0] for user in self.site['users'] if user['mcptt_id'] == self.ids[role]['mcptt'])
+            for role in ('client-a', 'client-b')
+        }
+        out['mcptt.ue-init-config'] = dict(
+            clause='7.2.2',
+            urls={role: f'{self.cms}/org.3gpp.mcptt.ue-init-config/users/{quote("sip:" + ue, safe="")}/{quote(ue, safe="")}'
+                  for role, ue in devices.items()},
+        )
         for key, doc in out.items():
             doc['mime'] = f'application/vnd.3gpp.{key.replace(".", "-", 1)}+xml'
         return out
@@ -322,7 +351,7 @@ class Run:
             check = lambda name, ref, *rest, step=key, **more: self.out.check('CMS.1', step, name, ref, *rest, **more)
             clause = TS + doc['clause']
             doc['reply'] = reply if reply['status'] == 200 else None
-            extra = f'; {TS}{key_owner(doc["clause"])}' if key.endswith('ue-config') else ''
+            extra = f'; {TS}{key_owner(doc["clause"])}' if key.endswith(UE_DOCUMENTS) else ''
             # A document that is not served says nothing about GET itself (6.3.3.3).
             general = f'{TS}6.3.3.3 p1; ' if doc['reply'] else ''
             check(f'{key}: GET of the document', f'{general}{clause}.2 p1{extra}', reply['status'] == 200, 200, show(reply))
@@ -348,9 +377,9 @@ class Run:
                 result = 'na' if lacking is None else lacking == 0
                 if result != 'na':
                     self.out.check('CMS.2', key, f'{key}: {what}', f'{clause}.1 {item}', result, 'present', 'present' if lacking == 0 else f'missing in {lacking}')
-            if key.endswith('ue-config'):
+            if key.endswith(UE_DOCUMENTS):
                 name = reply['body'].find(doc['urls']['client-a'].rsplit('/', 1)[-1].replace('%3A', ':')) >= 0
-                check(f'{key}: the UE ID of the document name is in <UE-id>', f'{TS}{key_owner(doc["clause"])}' + (' p1' if doc['clause'] != '7.2.2' else ''), name, 'the UE ID', name)
+                check(f'{key}: the UE ID of the document name is in <UE-id>', f'{TS}{key_owner(doc["clause"])} p1' if doc['clause'] != '7.2.2' else 'req 24.484:7.2.1.1/p2#2', name, 'the UE ID', name)
 
         # Names of the service configuration documents (8.4.2.8, 9.4.2.8, 10.4.2.8).
         for service, (clause, _) in SERVICES.items():
@@ -374,6 +403,7 @@ class Run:
             'mcdata.user-profile': 'urn:3gpp:ns:mcdata:user-profile:1.0',
             f'{service}.ue-config': f'urn:3gpp:ns:{service}UEConfig:1.0',
             'mcs.location-user-config': 'urn:3gpp:mcs:location-user-config:1.0',
+            'mcptt.ue-init-config': 'urn:3gpp:mcptt:mcpttUEinitConfig:1.0',
         }.get(key, f'urn:3gpp:ns:{service}ServiceConfig:1.0' if kind == 'service-config' else '')
 
     # ------------------------------------------------------------------------------
@@ -442,7 +472,7 @@ class Run:
             gone = self.send([('DELETE', url)])[0]
             check('DELETE of the document', '6.3.5.3 p1', (200,), gone)
             # The CMS generates a UE configuration (8.2.1A) and a service configuration again; the others are gone.
-            again = not key.endswith(('ue-config', 'service-config'))
+            again = not key.endswith((*UE_DOCUMENTS, 'service-config'))
             if gone['status'] == 200:
                 after = self.send([('GET', url)])[0]
                 check('GET after the DELETE: ' + ('no document' if again else 'the generated document'), '6.3.5.3 p1', (404,) if again else (200,), after)
@@ -737,7 +767,7 @@ class Run:
 
     # ------------------------------------------------------------------------------
     def ue_configs(self):
-        """CMS.7: the rules of the UE configuration documents; the UE initial configuration cannot be PUT."""
+        """CMS.7: the rules of the UE initial configuration and the UE configuration documents."""
         last = {'7.2.2.6': 40, '8.2.2.6': 19, '9.2.2.6': 19, '10.2.2.6': 17}
         for key, clause in (('mcptt.ue-init-config', '7.2.2'), ('mcptt.ue-config', '8.2.2'), ('mcvideo.ue-config', '9.2.2'), ('mcdata.ue-config', '10.2.2')):
             doc = self.docs[key]
@@ -748,6 +778,10 @@ class Run:
                 self.out.check('CMS.7', key, f'{key}: PUT of the document', f'{TS}6.3.4.3 p1', False, '200/201', show(reply))
                 for number in range(2, last[f'{clause}.6'] + 1):
                     self.out.check('CMS.7', key, f'{key}: rule of paragraph {number}', f'{TS}{clause}.6 p{number}', 'unchecked', '', '', 'the CMS takes no PUT of this document')
+            elif key == 'mcptt.ue-init-config':
+                self.put_back(key) if 'client-a' in doc.get('originals', {}) else self.send([('DELETE', doc['urls']['client-a'])])
+                self.initial_rules(key, doc['originals']['client-b'])
+                self.put_back(key, 'client-b')
             elif key == 'mcptt.ue-config':
                 self.mcptt_ue_rules(key, doc['originals']['client-b'])
                 self.put_back(key, 'client-b')
@@ -755,6 +789,107 @@ class Run:
                 self.put_back(key) if 'client-a' in doc.get('originals', {}) else self.send([('DELETE', doc['urls']['client-a'])])
                 self.service_ue_rules(key, doc['originals']['client-b'])
                 self.put_back(key, 'client-b')
+
+    # ------------------------------------------------------------------------------
+    def initial_rules(self, key, body):
+        """CMS.7: the paragraphs of clause 7.2.2.6 with one changed value each, and the optional parts of 7.2.2.1."""
+        ref, url, mime = '7.2.2.6', self.docs[key]['urls']['client-b'], self.docs[key]['mime']
+        value = lambda name, new: re.sub(rf'<{name}>[^<]*</{name}>', f'<{name}>{new}</{name}>', body, count=1)
+        swap = lambda old, new: re.sub(old, lambda _: new, body, count=1, flags=re.S)
+        ident = lambda inner: swap(r'<mcptt-UE-id>.*?</mcptt-UE-id>', f'<mcptt-UE-id>{inner}</mcptt-UE-id>')
+        imei = lambda inner: ident(f'<IMEI-range>{inner}</IMEI-range>')
+        profile = lambda user, index: swap(r'<Default-user-profile[^>]*>', f'<Default-user-profile User-ID="{user}" user-profile-index="{index}">')
+        mutual = lambda parts: swap('<mutual-authentication>false</mutual-authentication>', f'<mutual-authentication>true</mutual-authentication>{parts}')
+        details = lambda service, name, new: swap(
+            rf'(?<=<{service}-Service-Details>).*?(?=</{service}-Service-Details>)',
+            re.sub(rf'<{name}>[^<]*<', f'<{name}>{new}<', re.search(rf'<{service}-Service-Details>(.*?)</{service}-Service-Details>', body, re.S).group(1)))
+        service = re.search(r'<service>.*?</service>', body, re.S).group(0)
+        vplmn = lambda plmn: swap('</service>', f'</service><VPLMN PLMN="{plmn}">{service}</VPLMN>')
+        slice_ = lambda snssai: swap('</HPLMN>', f'<anyExt><SNSSAI SNSSAI="{snssai}"/></anyExt></HPLMN>')
+        network = lambda dnn: swap('<MCPTT-Service-Details>', f'<DN-Info DNN="{dnn}"/><MCPTT-Service-Details>')
+        on = re.search(r'<on-network>.*</on-network>', body, re.S).group(0)
+        tac = '<TAC>12345678</TAC>'
+        user = self.ids['client-b']['mcptt']
+        bad = 'not a uri'
+        cases = [
+            ('p2', 'an XUI that is not the one of the UE', body, url.replace('/users/sip%3A', '/users/sip%3Aother')),
+            ('p6; {}p5', 'neither <on-network> nor <off-network>', body.replace(on, ''), None),
+            ('p6', 'two <on-network>', body.replace(on, on + on), None),
+            ('p7', 'a domain that is not a domain name', body.replace(f'domain="{self.domain}"', 'domain="not..a-domain-"'), None),
+            ('p8', 'an unknown domain', body.replace(f'domain="{self.domain}"', 'domain="unknown.example"'), None),
+            ('p9', 'an <Instance-ID-URN> that is no instance ID', ident('<Instance-ID-URN>urn:gsma:imei:12</Instance-ID-URN>'), None),
+            ('p10', 'a <TAC> of 7 digits', imei('<TAC>1234567</TAC>'), None),
+            ('p11', 'an <SNR> of 5 digits', imei(f'{tac}<SNR>12345</SNR>'), None),
+            ('p12', 'a <Low-SNR> of 5 digits', imei(f'{tac}<SNR-range><Low-SNR>12345</Low-SNR><High-SNR>123456</High-SNR></SNR-range>'), None),
+            ('p12', 'a <High-SNR> of 5 digits', imei(f'{tac}<SNR-range><Low-SNR>123456</Low-SNR><High-SNR>12345</High-SNR></SNR-range>'), None),
+            ('p13', 'a "User-ID" that is no URI', profile(bad, 1), None),
+            ('p14', 'a "User-ID" of nobody', profile('sip:nobody@unknown.example', 1), None),
+            ('p15', 'a "user-profile-index" without a user profile', profile(user, 77), None),
+        ]
+        cases += [('p17', f'<{name}> 256', value(name, 256), None) for name in INIT_TIMERS]
+        cases += [
+            ('p18', 'an <idms-auth-endpoint> that is no URI', value('idms-auth-endpoint', bad), None),
+            ('p19', 'an <idms-token-endpoint> that is no URI', value('idms-token-endpoint', bad), None),
+            ('p20', 'a <gms> that is no URI', value('gms', bad), None),
+            ('p21', 'mutual authentication without <x509> and <key>', mutual(''), None),
+            ('p22', 'mutual authentication with <x509> and <key>', mutual('<x509>MII</x509><key>k</key>'), None),
+            ('p24', 'a <cms> that is no URI', value('cms', bad), None),
+            ('p25', 'a <kms> that is no URI', value('kms', bad), None),
+            ('p26', 'a <GMS-URI> that is no URI', value('GMS-URI', bad), None),
+            ('p27', 'a <group-creation-XUI> that is no URI', value('group-creation-XUI', bad), None),
+            ('p28', 'a <GMS-XCAP-root-URI> that is no URI', value('GMS-XCAP-root-URI', bad), None),
+            ('p29', 'a <CMS-XCAP-root-URI> that is no URI', value('CMS-XCAP-root-URI', bad), None),
+        ]
+        for number, name in ((30, 'MCPTT'), (32, 'MCVideo'), (34, 'MCData')):
+            cases.append((f'p{number}', f'<IPv6-Required> "maybe" of {name}', details(name, 'IPv6-Required', 'maybe'), None))
+            cases.append((f'p{number + 1}', f'a <Server-URI> of {name} that is no URI', details(name, 'Server-URI', bad), None))
+        cases += [
+            ('p36', 'a "PLMN" of <HPLMN> that is no PLMN code', swap('<HPLMN PLMN="[^"]*"', '<HPLMN PLMN="1-1"'), None),
+            ('p37', 'a "PLMN" of <VPLMN> that is no PLMN code', vplmn('1-1'), None),
+            ('p38', 'a "DNN" that is no DNN', network('a..b'), None),
+            ('p39', 'an <SNSSAI> that is no S-NSSAI', slice_('256-000001'), None),
+            ('p40', 'an <lms> that is no URI', value('lms', bad), None),
+        ]
+        for item, label, changed, other in cases:
+            if changed == body and not other:
+                self.out.check('CMS.7', key, f'{key}: {label}', f'{TS}{ref} {item.split(";")[0]}', 'unchecked', '', '', 'the document served has no such element to change')
+            else:
+                self.refused('CMS.7', key, label, f'{ref} {item.format(TS + ref + " ")}', changed, url=other, role='client-b')
+
+        # The optional parts: accepted whole, refused without a mandatory part of theirs.
+        parts = '<SNR>123456</SNR><SNR-range><Low-SNR>000001</Low-SNR><High-SNR>000009</High-SNR></SNR-range>'
+        full = imei(tac + parts).replace('</service></HPLMN>', f'</service><VPLMN PLMN="001-02">{service}</VPLMN><anyExt><SNSSAI SNSSAI="1-000001"/></anyExt></HPLMN>', 1)
+        full = full.replace('<MCPTT-Service-Details>', '<DN-Info DNN="mcptt.example"/><MCPTT-Service-Details>', 1)
+        reply = self.send([('PUT', url, mime, full)])[0]
+        good = reply['status'] in (200, 201) and full != body and all(part in full for part in ('<VPLMN', '<SNSSAI', '<DN-Info', '<TAC>'))
+        self.out.check('CMS.7', key, f'{key}: a range of IMEIs, a <VPLMN>, an <SNSSAI> and a <DN-Info> are accepted', f'{TS}{ref} p3; {TS}7.2.2.1 p4 2)c)', good, 200, show(reply))
+        for item, old, new in (
+            ('p6 1)', '<VPLMN PLMN="001-02">', '<VPLMN>'), ('p6 2)', f'<VPLMN PLMN="001-02">{service}', '<VPLMN PLMN="001-02">'),
+            ('p9 1)', tac, ''), ('p10 1)', '<Low-SNR>000001</Low-SNR>', ''), ('p10 2)', '<High-SNR>000009</High-SNR>', ''),
+            ('p11 1)', '<DN-Info DNN="mcptt.example"/>', '<DN-Info/>'), ('p12 1)', '<SNSSAI SNSSAI="1-000001"/>', '<SNSSAI/>'),
+        ):
+            changed = full.replace(old, new, 1)
+            reply = self.send([('PUT', url, mime, changed)])[0]
+            self.out.check('CMS.7', key, f'{key}: {old.split(">")[0]}> is mandatory', f'{TS}7.2.2.1 {item}', changed != full and reply['status'] == 409, 409, show(reply))
+
+    # ------------------------------------------------------------------------------
+    def client_initial_configuration(self):
+        """CMC.2: client-b's MCS UE initial configuration document: the URI, the values and a change notified."""
+        key, clause = 'mcptt.ue-init-config', f'{TS}7.2'
+        check = lambda name, ref, *rest: self.client_out.check('CMC.2', key, f'{key}: {name}', ref, *rest)
+        state = lambda: self.status('client-b').get('ue_initial_configuration') or {}
+        settings = lambda: state().get('settings') or {}
+        url, mime = self.docs[key]['urls']['client-b'], self.docs[key]['mime']
+        want = unquote(url.split('/xcap-root/', 1)[-1])
+        ok = unquote(state().get('document', '')) == want and state().get('status') == 200
+        check('the client reads the document at its URI', f'{clause}.1.1 p3; req 24.484:7.2.1.1/p2#3; {clause}.2.2 p1', ok, want, f'{state().get("document")} {state().get("status")}')
+        check('the addresses of the document are those the client uses', f'{clause}.2.4 p1', settings().get('other_addresses') == {} and bool(settings().get('addresses')), {}, settings().get('other_addresses'))
+        changed = re.sub(r'<T101>[^<]*<', '<T101>7<', self.docs[key]['originals']['client-b'])
+        put = self.send([('PUT', url, mime, changed)])[0]
+        timer = lambda: (settings().get('timers') or {}).get('T101')
+        took = self.until(lambda: timer() == 7, 30)
+        check('a change of the document is notified and the client takes the new values', f'{clause}.2.12 p1', put['status'] in (200, 201) and took is not None, 7, timer())
+        self.put_back(key, 'client-b')
 
     # ------------------------------------------------------------------------------
     def mcptt_ue_rules(self, key, body):
@@ -906,7 +1041,7 @@ def main():
     args.verdicts = args.verdicts or args.artifacts / 'cms-verdicts'
     run = Run(args)
     broken = None
-    for part in (run.retrieval, run.operations, run.client_nodes, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.client_ue_configurations, run.subscriptions):
+    for part in (run.retrieval, run.operations, run.client_nodes, run.own_aliases, run.profiles, run.service_configs, run.ue_configs, run.client_initial_configuration, run.client_ue_configurations, run.subscriptions):
         try:
             part()
         except Exception as error:  # the other parts still run

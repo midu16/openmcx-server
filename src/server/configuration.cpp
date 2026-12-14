@@ -32,9 +32,18 @@ std::vector<ConfigDocument> McServer::subscribed_configuration(const std::string
 }
 
 //------------------------------------------------------------------------------
+// Helper: the CMS's internal request for the entity tag of a document, on behalf of a subscriber (its reader).
+static std::string configuration_document_query(const std::string &auid, const std::string &xui,
+                                                const std::string &name, const std::string &reader) {
+  return "/internal/configuration-document?auid=" + url_encode(auid) + "&xui=" + url_encode(xui) +
+         "&document=" + url_encode(name) + "&reader=" + url_encode(reader);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.3.2.2 step d: of the listed documents, those the authenticated identity may follow: the
 // documents of its own directory in the users tree and the documents of the global tree (the service configuration
-// documents every MC service user reads, clause 8.4.2.9); a document of another user is left out. The entity tags
+// documents every MC service user reads, clause 8.4.2.9), and the MCS UE initial configuration document of a UE the CMS
+// lets it read (clause 7.2.2.12); a document of another user is left out. The entity tags
 // already notified in the current subscription are kept.
 std::map<std::tuple<std::string, std::string, std::string>, std::string>
 McServer::followed_configuration(const std::string &identity, const std::vector<ConfigDocument> &documents,
@@ -45,6 +54,14 @@ McServer::followed_configuration(const std::string &identity, const std::vector<
   std::optional<Json> user;
   const auto own = [&](const ConfigDocument &document) {
     if (document.xui.empty() || document.xui == identity) return true;
+    if (document.auid == "org.3gpp.mcptt.ue-init-config") {
+      try {
+        internal("cms", configuration_document_query(document.auid, document.xui, document.document, identity));
+        return true;
+      } catch (const std::exception &) {
+        return false;
+      }
+    }
     const auto *claim = document.auid.starts_with("org.3gpp.mcvideo.")  ? "mcvideo_id"
                         : document.auid.starts_with("org.3gpp.mcdata.") ? "mcdata_id"
                                                                         : nullptr;
@@ -147,8 +164,8 @@ void McServer::notify_configuration(const std::string &dialog) {
       HttpResponse reply;
       try {
         reply = http_.request("GET",
-                              common.at("cms").get<std::string>() + "/internal/configuration-document?auid=" +
-                                  url_encode(auid) + "&xui=" + url_encode(xui) + "&document=" + url_encode(name),
+                              common.at("cms").get<std::string>() +
+                                  configuration_document_query(auid, xui, name, sub.subscriber),
                               {}, {}, common.at("client_id"), common.at("secret"));
       } catch (const std::exception &) {
         // Status 0 stays: the CMS counts as failed below.

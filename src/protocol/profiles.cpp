@@ -930,6 +930,41 @@ std::string parse_initial_kms(std::string_view xml) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 7.2.2.1: the <on-network> part of the document, which an off-network document does not have.
+InitialConfiguration parse_initial_configuration(std::string_view xml) {
+  static constexpr const char *ns = "urn:3gpp:mcptt:mcpttUEinitConfig:1.0";
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  if (!is(root, "mcptt-UE-initial-configuration", ns)) invalid("wrong UE initial configuration root");
+  InitialConfiguration out;
+  out.domain = attr(root, "domain");
+  if (const auto profile = unique_child(root, "Default-user-profile", ns, false)) {
+    out.default_user = attr(profile, "User-ID");
+    out.default_profile = static_cast<unsigned>(number(attr(profile, "user-profile-index"), 255));
+  }
+  const auto on = unique_child(root, "on-network", ns, false);
+  if (!on) return out;
+  const auto timers = unique_child(on, "Timers", ns);
+  for (const auto *name : {"T100", "T101", "T103", "T104", "T132"})
+    out.timers[name] = static_cast<unsigned>(number(scalar(unique_child(timers, name, ns)), 255));
+  const auto servers = unique_child(on, "App-Server-Info", ns);
+  for (const auto *name : {"idms-auth-endpoint", "idms-token-endpoint", "http-proxy", "gms", "cms", "kms"})
+    out.addresses[name] = scalar(unique_child(servers, name, ns));
+  for (const auto *name : {"GMS-URI", "group-creation-XUI", "GMS-XCAP-root-URI", "CMS-XCAP-root-URI"})
+    out.addresses[name] = scalar(unique_child(on, name, ns));
+  const auto extension = unique_child(on, "anyExt", ns, false);
+  for (const auto &[service, name] : {std::pair{"mcptt", "MCPTT-Service-Details"},
+                                      std::pair{"mcvideo", "MCVideo-Service-Details"},
+                                      std::pair{"mcdata", "MCData-Service-Details"}})
+    if (const auto details = extension ? unique_child(extension, name, ns, false) : nullptr) {
+      out.servers[service] = scalar(unique_child(details, "Server-URI", ns));
+      const auto required = scalar(unique_child(details, "IPv6-Required", ns));
+      out.ipv6_required[service] = required == "true" || required == "1";
+    }
+  return out;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.4.2: the <list-service> of a group document.
 static xmlNode *group_list_service(xmlDoc *doc) {
   auto root = xmlDocGetRootElement(doc);

@@ -12,8 +12,9 @@
 //   - the configured user profile or a location user configuration data document: no document. A GET is answered 404 and the servers
 //     apply none of its rights (effectiveUser), until a PUT creates the document again or the user's configuration
 //     changes, as a later change supersedes an uploaded document;
-//   - an MCPTT UE configuration document: the one generated from the master document (TS 24.484 clause 8.2.1A: "if the
-//     MCPTT administrator did not provision a specific MCPTT UE configuration document");
+//   - a UE configuration or UE initial configuration document: the one generated from the master document (TS 24.484
+//     clause 8.2.1A: "if the MCPTT administrator did not provision a specific MCPTT UE configuration document"; clause
+//     7.2.1.1);
 //   - a service configuration document: the one of the configuration. An MC service without a service configuration
 //     serves nobody, so one request cannot take it away.
 //
@@ -293,6 +294,17 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 		doc.mime, doc.schema = cmsDocumentType(auid)
 		doc.constraintsFirst = true
 		doc.constraints = func(raw []byte) error { return ueConfigConstraints(usage, raw, id, svc.cfg.Domain) }
+	case ueInitConfigAUID:
+		if id != ueInitConfigXUI(name) {
+			return doc, false
+		}
+		doc.key, doc.generated = cmsDocumentKey(auid, id, name), true
+		if doc.current, _ = svc.ueInitConfigFor(name); doc.current == nil {
+			return doc, false
+		}
+		doc.mime, doc.schema = cmsDocumentType(auid)
+		doc.constraintsFirst = true
+		doc.constraints = func(raw []byte) error { return svc.ueInitConfigConstraints(raw, id) }
 	default:
 		return doc, false
 	}
@@ -302,8 +314,8 @@ func (svc *service) userCMSDocument(auid, id, name string) (cmsDocument, bool) {
 
 // ------------------------------------------------------------------------------
 // Helper: authenticates the sender of a PUT or a DELETE: a configuration manager (project policy), with the
-// configuration management scope of the document's MC service (TS 33.180 clause 5.1.3.1); the location document is
-// common to the MC services and needs none in particular. Answers the request when it is refused.
+// configuration management scope of the document's MC service (TS 33.180 clause 5.1.3.1); the location document and the
+// MCS UE initial configuration document are common to the MC services and need none in particular. Answers the request when it is refused.
 func (svc *service) cmsAdministrator(writer http.ResponseWriter, request *http.Request, auid string) (TokenClaims, bool) {
 	claims, ok := svc.authenticateBearer(writer, request)
 	if !ok {

@@ -100,11 +100,12 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 	documents.HandleFunc("GET /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.getUserProfile)
 	documents.HandleFunc("PUT /xcap-root/org.3gpp.mcptt.user-profile/users/{mcpttID}/{document}", svc.putUserProfile)
 	// TS 24.484 clauses 6.3.2.3, 6.3.4.3 and 6.3.5.3: documents stored and deleted by an administrator.
-	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID, mcvideoUEConfigAUID, mcdataUEConfigAUID} {
+	for _, auid := range []string{mcdataProfileAUID, locationConfigAUID, ueInitConfigAUID, mcpttUEConfigAUID, mcvideoUEConfigAUID,
+		mcdataUEConfigAUID} {
 		documents.HandleFunc("PUT /xcap-root/"+auid+"/users/{xui}/{document}", svc.putCMSDocument(auid))
 	}
-	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, mcpttUEConfigAUID,
-		mcvideoUEConfigAUID, mcdataUEConfigAUID} {
+	for _, auid := range []string{mcpttProfileAUID, mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID, ueInitConfigAUID,
+		mcpttUEConfigAUID, mcvideoUEConfigAUID, mcdataUEConfigAUID} {
 		documents.HandleFunc("DELETE /xcap-root/"+auid+"/users/{xui}/{document}", svc.deleteCMSDocument(auid))
 	}
 	documents.HandleFunc("DELETE /xcap-root/{auid}/global/{document}", svc.deleteServiceConfig)
@@ -119,6 +120,7 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 	documents.HandleFunc("GET /xcap-root/{auid}/global/{document}", svc.getServiceConfig)
 	documents.HandleFunc("PUT /xcap-root/{auid}/global/{document}", svc.putServiceConfig)
 	documents.HandleFunc("GET /xcap-root/"+locationConfigAUID+"/users/{serviceID}/{document}", svc.getLocationConfig)
+	documents.HandleFunc("GET /xcap-root/"+ueInitConfigAUID+"/users/{xui}/{document}", svc.getUEInitConfig)
 	// TS 24.484 clauses 8.2.1A, 9.2.1A and 10.2.1A: the UE configuration documents of a user's UE.
 	for auid := range ueConfigUsages {
 		documents.HandleFunc("GET /xcap-root/"+auid+"/users/{xui}/{document}", svc.getUEConfig(auid))

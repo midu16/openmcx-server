@@ -207,6 +207,9 @@ func (svc *service) routes(mux *http.ServeMux) error {
 		if err := svc.checkUEConfigDocuments(); err != nil {
 			return err
 		}
+		if err := svc.checkUEInitConfigDocuments(); err != nil {
+			return err
+		}
 		svc.routesCMS(mux)
 	case RoleLMS:
 		if err := svc.loadLocations(); err != nil {

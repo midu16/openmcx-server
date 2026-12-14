@@ -569,6 +569,26 @@ InitialHttpProxy parse_initial_http_proxy(std::string_view xml);
 // TS 24.484 clause 7.2.2.1 item 3 f) (TS 24.483 clause 8.2.44 KMS): the <kms> of <App-Server-Info>, "the URI used to
 // contact the key management server"; the element is mandatory, its value empty when the document names none.
 std::string parse_initial_kms(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 7.2.2.7: the settings of an MCS UE initial configuration document for on-network operation.
+struct InitialConfiguration {
+  std::string domain;
+  // <Default-user-profile>: its "User-ID" and "user-profile-index"; empty and absent without one.
+  std::string default_user;
+  std::optional<unsigned> default_profile;
+  // The floor participant's timers of <Timers> by name ("T100", "T101", "T103", "T104", "T132"), in seconds.
+  std::map<std::string, unsigned> timers;
+  // The addresses by element name: "idms-auth-endpoint", "idms-token-endpoint", "http-proxy", "gms", "cms", "kms",
+  // "GMS-URI", "group-creation-XUI", "GMS-XCAP-root-URI", "CMS-XCAP-root-URI".
+  std::map<std::string, std::string> addresses;
+  // The <Server-URI> and the <IPv6-Required> of each MC service ("mcptt", "mcvideo", "mcdata").
+  std::map<std::string, std::string> servers;
+  std::map<std::string, bool> ipv6_required;
+};
+
+InitialConfiguration parse_initial_configuration(std::string_view xml);
+
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.4.2: <preconfigured-group-use-only> of a group document (<list-service>): calls on
 // the group are not allowed (TS 24.379 clause 10.1.5.2.1 step 1A, warning 167 of TS 24.379 table 4.4.2-2).

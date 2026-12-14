@@ -39,6 +39,8 @@ func cmsDocumentType(auid string) (string, *documentSchema) {
 		return mcdataProfileMIME, mcdataProfileSchema
 	case locationConfigAUID:
 		return locationConfigMIME, locationConfigSchema
+	case ueInitConfigAUID:
+		return ueInitConfigMIME, ueInitConfigSchema
 	case mcpttUEConfigAUID:
 		return mcpttUEConfigMIME, mcpttUEConfigSchema
 	case mcvideoUEConfigAUID:

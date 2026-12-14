@@ -18,7 +18,7 @@ import (
 // x.4.2.2 of 8 to 10), and "xcap-caps", which RFC 4825 section 12 gives every XCAP server. One this CMS has no document
 // of is answered 404: the AUID is right, the document does not exist.
 var cmsAUIDs = map[string]bool{
-	"org.3gpp.mcptt.ue-init-config": true, locationConfigAUID: true, "xcap-caps": true,
+	ueInitConfigAUID: true, locationConfigAUID: true, "xcap-caps": true,
 	mcpttUEConfigAUID: true, "org.3gpp.mcptt.user-profile": true, "org.3gpp.mcptt.service-config": true,
 	mcvideoUEConfigAUID: true, "org.3gpp.mcvideo.user-profile": true, "org.3gpp.mcvideo.service-config": true,
 	mcdataUEConfigAUID: true, "org.3gpp.mcdata.user-profile": true, "org.3gpp.mcdata.service-config": true,
@@ -30,7 +30,9 @@ var cmsAUIDs = map[string]bool{
 //   - an AUID none of the application usages has (TS 24.484 clauses 7.4.2.6, 8.2.2.6, 8.4.2.6, 9.4.2.6 and 10.4.2.6,
 //     first rule);
 //   - an XUI for an MCVideo or MCData service configuration document, which is a global document (clauses 9.4.2.6 and
-//     10.4.2.6, second rule; clause 8.4.2.6 has no such rule, so MCPTT stays 404).
+//     10.4.2.6, second rule; clause 8.4.2.6 has no such rule, so MCPTT stays 404);
+//   - an XUI other than that of the UE the MCS UE initial configuration document is named by (clause 7.2.2.6, second
+//     rule).
 func (svc *service) checkCMSDocumentURI(next http.Handler) http.HandlerFunc {
 	return func(writer http.ResponseWriter, request *http.Request) {
 		auid, rest, _ := strings.Cut(strings.TrimPrefix(request.URL.Path, "/xcap-root/"), "/")
@@ -40,6 +42,10 @@ func (svc *service) checkCMSDocumentURI(next http.Handler) http.HandlerFunc {
 		} else if (auid == "org.3gpp.mcvideo.service-config" || auid == "org.3gpp.mcdata.service-config") &&
 			strings.HasPrefix(rest, "users/") {
 			refused = constraintFailure("invalid XUI")
+		} else if document, _ := splitXCAP(rest); auid == ueInitConfigAUID {
+			if parts := strings.Split(document, "/"); len(parts) == 3 && parts[0] == "users" && parts[1] != ueInitConfigXUI(parts[2]) {
+				refused = constraintFailure("invalid XUI")
+			}
 		}
 		if refused == nil {
 			next.ServeHTTP(writer, request)
