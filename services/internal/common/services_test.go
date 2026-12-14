@@ -71,7 +71,7 @@ func bearerRequest(method, target, token string, body io.Reader) *http.Request {
 }
 
 // ------------------------------------------------------------------------------
-// An expired access token and one of another audience are refused.
+// TS 33.180 annex B.12 p2: an expired access token is refused; so is one of another audience.
 func TestVerifyTokenRejectsExpiredAndWrongAudience(test *testing.T) {
 	cfg, key := testConfig(), testKey(test)
 	expired := tokenFor(test, cfg, key, "alice", testNow.Add(-10*time.Minute), cfg.ServerClientID)
@@ -85,7 +85,7 @@ func TestVerifyTokenRejectsExpiredAndWrongAudience(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
-// TS 33.180 annex B.2.2 and B.11.2: an access token of another IdMS (a subject of its own, several audiences, the
+// TS 33.180 annex B.2.2 and annex B.11.2 p1 (RFC 7519): an access token of another IdMS (a subject of its own, several audiences, the
 // OAuth client as client_id, no OpenMCS claims) is accepted; one without scope, client_id or MCPTT ID is not, nor an
 // OpenMCS token without its binding claims, nor an ID token.
 func TestVerifyAccessTokenClaims(test *testing.T) {

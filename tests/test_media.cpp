@@ -363,6 +363,40 @@ void test_wav_round_trip_and_malformed_chunks() {
   }
 }
 
+//------------------------------------------------------------------------------
+// RFC 3550 section 5.1: a recording of two streams, one past the wrap of its sequence number, put in sequence order.
+void test_recording_order() {
+  std::vector<std::pair<std::uint64_t, mcx::RtpPacket>> recording;
+  const auto add = [&](std::uint64_t at, std::uint32_t ssrc, std::uint16_t sequence) {
+    mcx::RtpPacket packet;
+    packet.ssrc = ssrc;
+    packet.sequence = sequence;
+    packet.payload = {std::uint8_t(sequence)};
+    recording.emplace_back(at, packet);
+  };
+  add(0, 1, 65534);
+  add(10, 2, 7);
+  add(20, 1, 0); // before 65535
+  add(30, 1, 65535);
+  add(40, 1, 0); // a duplicate
+  add(50, 2, 6);
+  add(60, 1, 1);
+  mcx::order_by_sequence(recording);
+  std::vector<std::uint16_t> first, second;
+  std::vector<std::uint64_t> offsets;
+  for (const auto &[at, packet] : recording) {
+    (packet.ssrc == 1 ? first : second).push_back(packet.sequence);
+    offsets.push_back(at);
+    check(packet.payload == std::vector<std::uint8_t>{std::uint8_t(packet.sequence)}, "payload stays with its packet");
+  }
+  check(first == std::vector<std::uint16_t>{65534, 65535, 0, 1}, "recording in sequence order past the wrap");
+  check(second == std::vector<std::uint16_t>{6, 7}, "the other stream of a recording in its own order");
+  check(std::is_sorted(offsets.begin(), offsets.end()), "offsets of a recording keep rising");
+  recording.clear();
+  mcx::order_by_sequence(recording);
+  check(recording.empty(), "an empty recording stays empty");
+}
+
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -373,6 +407,7 @@ int main() {
   test_rtp_literals_and_bounds();
   test_srtp_round_trip_authentication_and_replay();
   test_real_codec_all_modes_and_loss();
+  test_recording_order();
   test_wav_round_trip_and_malformed_chunks();
 
   if (failures != 0) {

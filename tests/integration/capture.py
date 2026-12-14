@@ -19,7 +19,7 @@ import re
 
 
 # ------------------------------------------------------------------------------
-def read(path: Path):
+def read(path: Path, errors: str = 'replace'):
     """The UDP payloads, as (source, destination, payload), and the SIP text of the capture."""
     data = Path(path).read_bytes()
     if len(data) < 24 or data[:4] not in (b'\xd4\xc3\xb2\xa1', b'\x4d\x3c\xb2\xa1'):
@@ -42,7 +42,7 @@ def read(path: Path):
             payload = body[(body[12] >> 4) * 4 :]
             if payload:
                 tcp.setdefault((src, body[0:2], dst, body[2:4]), []).append((int.from_bytes(body[4:8], 'big'), payload))
-    return packets, ''.join(stream(segments).decode('utf-8', 'replace') for segments in tcp.values())
+    return packets, ''.join(stream(segments).decode('utf-8', errors) for segments in tcp.values())
 
 
 # ------------------------------------------------------------------------------
@@ -59,9 +59,10 @@ def stream(segments) -> bytes:
 
 
 # ------------------------------------------------------------------------------
-def sip_text(path: Path) -> str:
-    """The SIP text of the capture, each connection's segments joined in order."""
-    return read(path)[1]
+def sip_text(path: Path, errors: str = 'replace') -> str:
+    """The SIP text of the capture, each connection's segments joined in order. With errors='surrogateescape' split()
+    counts the octets of a binary body (MCData) exactly; 'replace' makes one octet three and cuts the message short."""
+    return read(path, errors)[1]
 
 
 START_LINE = r'(?:[A-Z]+ sips?:\S+ SIP/2\.0|SIP/2\.0 \d{3} )'
@@ -97,7 +98,7 @@ def split(sip: str) -> list:
             # Content-Length counts octets; the text may hold characters of several.
             end, remaining = body, int(length.group(1))
             while remaining > 0 and end < len(sip):
-                remaining -= len(sip[end].encode('utf-8', 'replace'))
+                remaining -= len(sip[end].encode('utf-8', 'surrogateescape'))
                 end += 1
         messages.append(sip[start.start() : end])
         position = max(end, start.end())

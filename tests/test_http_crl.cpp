@@ -280,9 +280,7 @@ int main() {
       " && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj '/O=OpenMCS test/CN=crl.test'"
       " -keyout key.pem -out server.csr >/dev/null 2>&1 && printf '%s\\n' 'subjectAltName=DNS:crl.test'"
       " 'keyUsage=critical,digitalSignature' 'extendedKeyUsage=serverAuth'"
-      " 'crlDistributionPoints=URI:http://127.0.0.1:" +
-      std::to_string(crl_port) +
-      "/ca.crl' > server.ext && openssl x509 -req -in server.csr -CA ca.crt"
+      " 'crlDistributionPoints=URI:http://crl-point.test:8080/ca.crl' > server.ext && openssl x509 -req -in server.csr -CA ca.crt"
       " -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext -out cert.pem >/dev/null 2>&1";
   if (std::system(make.c_str()) != 0) throw std::runtime_error("test certificates");
   const int port = free_port();
@@ -312,6 +310,8 @@ int main() {
     const auto valid = make_crl(ca_cert.get(), ca_key.get(), {});
     const auto revoked = make_crl(ca_cert.get(), ca_key.get(), {.revoked = serial});
     CrlServer point(crl_port);
+    // The distribution point's name reaches the test's server through the address map of the CRL retrieval.
+    mcx::set_crl_address_map({{"crl-point.test:8080", "127.0.0.1:" + std::to_string(crl_port)}});
     mcx::CrlRetrievalLimits limits;
     limits.retry_after = std::chrono::seconds(0);
     mcx::set_crl_retrieval_limits(limits);

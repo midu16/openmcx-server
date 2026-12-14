@@ -46,6 +46,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('capture', help='not read')
     parser.add_argument('proxy_log', type=Path)
+    parser.add_argument('--kms', action='store_true', help='the KMS is behind the proxy too (--kms-via-proxy)')
     parser.add_argument('--require', default='gms,cms', help='comma-separated roles reached through the proxy')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
@@ -61,9 +62,9 @@ def main():
         for role, authority in AUTHORITIES.items()
     }
     direct_only = [
-        (method, target, status) for method, target, status in requests if re.search(r'(^|//)(idms|kms)[:/]', target)
+        (method, target, status) for method, target, status in requests if re.search(r'(^|//)(idms)[:/]' if args.kms else r'(^|//)(idms|kms)[:/]', target)
     ]
-    served = set(AUTHORITIES.values())
+    served = set(AUTHORITIES.values()) | ({'kms:8443'} if args.kms else set())
     forbidden = [
         (method, target, status)
         for method, target, status in absolute

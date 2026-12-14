@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -50,7 +51,9 @@ std::vector<std::shared_ptr<X509_CRL>> load_crl_file(const std::string &path);
 // configured CRL file) while that is current, else the one retrieved from its distribution point (cached; fetched
 // over plain HTTP, clause 7.1). No valid CRL, or the certificate listed, fails the handshake (clause 7.6). A
 // certificate without a distribution point needs a CRL in the store when every_certificate is set (a configured CRL
-// file), and is otherwise not checked. The context's verify callback is kept and called after this check.
+// file), and is otherwise not checked. The context's verify callback is kept and called after this check. Where this
+// side is the TLS client, the server's certificate and its CAs must also be in the profile of TS 33.310 clause 6.1
+// (mcx/certificate_profile.hpp), which makes the distribution point mandatory for the server's.
 void enable_crl_checking(SSL_CTX *ctx, bool every_certificate);
 
 // TS 33.180 clause 6.1.1 with TS 33.310 clauses 6.1.1 and 6.1a: as above, every certificate needing a CRL, with the
@@ -64,9 +67,14 @@ void enable_crl_checking(SSL_CTX *ctx, const std::string &crl_file);
 void set_crl_retrieval_limits(const CrlRetrievalLimits &limits);
 void clear_crl_cache();
 
+// Where the distribution points are reached, process-wide ("host:port" -> "address:port"; HttpAddressMap, mcx/http.hpp):
+// a client whose configuration maps its servers' names to other addresses reaches the CRL server through the same map.
+void set_crl_address_map(std::map<std::string, std::string> map);
+
 // Where the retrievals are reported: kind "crl_fetched" (detail: the number of certificates the CRL lists) or
 // "crl_fetch_failed" (detail: why), with the distribution point's URI, or "crl_file_failed" (detail: why), with the
-// CRL file's path. None by default.
+// CRL file's path, or "certificate_refused" (detail: what is outside the certificate profile), with the subject. None
+// by default.
 using CrlEventSink = std::function<void(std::string_view kind, const std::string &uri, const std::string &detail)>;
 void set_crl_event_sink(CrlEventSink sink);
 

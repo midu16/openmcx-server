@@ -451,7 +451,7 @@ int main() {
     check(!ambient_listened_to_release(reason), (std::string("listened-to BYE given ") + reason).c_str());
   // TS 24.581 clause 13.3.2 2. and TS 33.180 clause 9.4: the transmission control of a one-to-server video push or
   // one-from-server video pull call (server_video_floor_protection) is SRTCP under the user's CSK as the server's
-  // keying configuration says, though the call's media is not protected; the call is refused without the CSK.
+  // keying configuration says; the call is refused without the CSK.
   {
     const nlohmann::json on{{"protect_floor", true}, {"protect_media", true}}, off{{"protect_floor", false}};
     check(server_video_floor_protection(on, true, true) == std::optional<bool>(true),
@@ -466,6 +466,11 @@ int main() {
           "server video transmission control protected without the key management client");
     check(server_video_floor_protection(nlohmann::json(), true, true) == std::optional<bool>(false),
           "server video transmission control protected without a security block");
+    // TS 33.180 clauses 7.2.7.2 and 7.2.8.2: such a call must come with a PCK where media protection is configured.
+    check(server_video_media_protected(on, true), "clear server video taken though media protection is configured");
+    check(!server_video_media_protected(on, false), "server video protection asked for without the key client");
+    check(!server_video_media_protected(off, true) && !server_video_media_protected(nlohmann::json(), true),
+          "server video protection asked for though not configured");
   }
   std::cout << "private call authorization and resource-list tests passed\n";
 }

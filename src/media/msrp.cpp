@@ -8,6 +8,7 @@
 // Specifications: TS 24.582 V19.0.0 (Rel-19), RFC 4975, RFC 6135, RFC 2046.
 
 #include "mcx/msrp.hpp"
+#include "mcx/certificate_profile.hpp"
 
 #include "mcx/tls_profile.hpp"
 
@@ -443,6 +444,7 @@ struct Endpoint::State {
   SSL *session = nullptr;
   bool handshaken = false;
   std::string expected_name, expected_fingerprint;
+  bool server_peer = false;
 
   void configure(const TlsConfig &config) {
     tls = SSL_CTX_new(TLS_method());
@@ -455,6 +457,7 @@ struct Endpoint::State {
         SSL_CTX_check_private_key(tls) != 1 || SSL_CTX_load_verify_locations(tls, config.ca_file.c_str(), nullptr) != 1)
       throw std::runtime_error("MSRP TLS configuration failed");
     SSL_CTX_set_verify(tls, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    server_peer = config.server_peer;
     expected_name = config.expected_name;
     expected_fingerprint = config.expected_fingerprint;
   }
@@ -496,6 +499,16 @@ struct Endpoint::State {
     return same_fingerprint(expected_fingerprint, fingerprint_of(peer_cert, expected_fingerprint.substr(0, space)));
   }
 
+  // TS 33.310 clause 6.1 ("shall only accept compliant certificates"): what of the server's verified chain, without its
+  // trust anchor, is outside the profile; empty when nothing is, or when the peer is no server or the TLS client.
+  std::string server_certificate_fault() const {
+    if (!server_peer || SSL_is_server(session)) return {};
+    const auto *chain = SSL_get0_verified_chain(session);
+    for (int depth = 0; depth < std::max(1, sk_X509_num(chain) - 1); ++depth)
+      if (auto fault = certificate_profile_fault(sk_X509_value(chain, depth), depth > 0); !fault.empty()) return fault;
+    return {};
+  }
+
   // Drives the handshake; true once it has completed.
   bool handshake() {
     if (!session || handshaken) return true;
@@ -504,6 +517,10 @@ struct Endpoint::State {
       if (!fingerprint_matches()) {
         // RFC 4975 section 14.4: "the endpoint MUST tear down the media session immediately".
         fail("MSRP TLS peer certificate does not match the SDP fingerprint");
+        return false;
+      }
+      if (const auto fault = server_certificate_fault(); !fault.empty()) {
+        fail("MSRP TLS server certificate refused: " + fault);
         return false;
       }
       handshaken = true;
@@ -864,6 +881,7 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
     // An endpoint that listened with TLS (its own certificate) connects instead: this peer's identity.
     state_->expected_name = tls->expected_name;
     state_->expected_fingerprint = tls->expected_fingerprint;
+    state_->server_peer = tls->server_peer;
   }
   state_->peer = peer;
   state_->local = local;

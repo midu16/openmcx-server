@@ -413,6 +413,14 @@ LABS = [
         ['mcvideo_adhoc_scenario'],
         ['mcvideo', 'protected'],
     ),
+    # TS 33.180 clause 7.2.6: ambient viewing with encrypted identities.
+    lab(
+        'mcvideo-ambient-xml',
+        'single',
+        ['--mcvideo'] + KEYS + ['--xml-protection'],
+        ['mcvideo_ambient_scenario'],
+        ['mcvideo', 'protected'],
+    ),
     lab('mcvideo-regroup', 'single', ['--mcvideo'], ['mcvideo_regroup_scenario'], ['mcvideo']),
     # TS 24.281 clauses 9.2.1.4.1.2 and 9.2.1.5, TS 24.581 clause 6.5: south controlled by mcvideo-south, which is the
     # non-controlling MCVideo function of south in the calls on temporary groups of north and south; combined and split.
@@ -475,6 +483,36 @@ LABS = [
         ['mcvideo_xml_scenario'],
         ['mcvideo', 'protected'],
     ),
+    # TS 33.180 clauses 7.2.7, 7.2.8, 7.3.6 and 7.3.7: video pull and push under a PCK, emergency and imminent peril
+    # group calls under the GMK, their control under the CSK; with XML protection, no clear identities (clause 9.3).
+    lab(
+        'mcvideo-emergency-protected',
+        'single',
+        ['--mcvideo'] + KEYS,
+        ['mcvideo_emergency_scenario'],
+        ['mcvideo', 'protected'],
+    ),
+    lab(
+        'mcvideo-emergency-xml',
+        'single',
+        ['--mcvideo'] + KEYS + ['--xml-protection'],
+        ['mcvideo_emergency_scenario'],
+        ['mcvideo', 'protected'],
+    ),
+    lab(
+        'mcvideo-pull-push-protected',
+        'single',
+        ['--mcvideo'] + KEYS,
+        ['mcvideo_pull_push_scenario'],
+        ['mcvideo', 'protected'],
+    ),
+    lab(
+        'mcvideo-pull-push-xml',
+        'single',
+        ['--mcvideo'] + KEYS + ['--xml-protection'],
+        ['mcvideo_pull_push_scenario'],
+        ['mcvideo', 'protected'],
+    ),
     lab('call-types', 'single', ['--private-call', '--broadcast', '--chat', '--adhoc'], [], ['mcptt'], call_types=True),
     # TS 24.379 clause 17.3.2.1.2 step 7 ii: ad hoc group calls commenced automatically by local policy
     # (mcptt.adhoc_call.auto_commencement): every invitee's INVITE has Answer-Mode Auto (verify_adhoc_call.py).
@@ -506,6 +544,13 @@ LABS = [
         ['mcptt', 'protected'],
     ),
     lab(
+        'broadcast-xml',
+        'single',
+        ['--broadcast'] + KEYS + ['--xml-protection'],
+        ['protected_broadcast_scenario'],
+        ['mcptt', 'protected'],
+    ),
+    lab(
         'call-types-split',
         'single',
         ['--split', '--private-call', '--broadcast', '--chat', '--adhoc'],
@@ -525,6 +570,29 @@ LABS = [
     lab('rx', 'single', ['--rx', '--priority', '--floor-queue', '--private-call'], ['rx_scenario'], ['mcptt', 'epc']),
     lab('floor-queue', 'single', ['--floor-queue'], ['prearranged_floor_scenario'], ['mcptt']),
     lab('priority', 'single', ['--priority', '--floor-queue'], ['prearranged_priority_scenario'], ['mcptt']),
+    # TS 33.180 clauses 7.3.6 to 7.3.8: the same with the speech under the GMK and the floor control under the CSK.
+    lab(
+        'priority-protected',
+        'single',
+        ['--priority', '--floor-queue'] + KEYS,
+        ['prearranged_priority_scenario'],
+        ['mcptt', 'protected'],
+    ),
+    lab(
+        'priority-xml',
+        'single',
+        ['--priority', '--floor-queue'] + KEYS + ['--xml-protection'],
+        ['prearranged_priority_scenario'],
+        ['mcptt', 'protected'],
+    ),
+    # TS 33.180 clauses 7.3.6 to 7.3.8: emergency and imminent peril calls on a group designated for them.
+    lab(
+        'designated-group-protected',
+        'single',
+        ['--priority', '--floor-queue', '--designated-group'] + KEYS,
+        ['designated_group_scenario'],
+        ['mcptt', 'protected'],
+    ),
     lab('first-to-answer', 'single', ['--private-call'], ['first_to_answer_emergency_scenario'], ['mcptt']),
     lab('private-no-floor', 'single', ['--private-call'], ['private_no_floor_scenario'], ['mcptt']),
     lab(
@@ -595,6 +663,14 @@ LABS = [
         ['mcptt', 'split', 'location'],
     ),
     lab('regroup', 'single', ['--regroup'], ['regroup_scenario', 'temporary_group_scenario'], ['mcptt']),
+    # TS 33.180 clauses 7.3.11 and 7.3.12: calls on a group and a user regroup under the preconfigured group's GMK.
+    lab(
+        'regroup-protected',
+        'single',
+        ['--regroup'] + KEYS,
+        ['protected_regroup_scenario'],
+        ['mcptt', 'regroup', 'protected'],
+    ),
     # TS 24.379 clauses 10.1.1.4.1.2 and 10.1.1.5, TS 24.380 clause 6.5: south controlled by mcptt-south, which is the
     # non-controlling function of south in the calls on temporary groups of north and south; combined and split. With
     # floor request queues: the active queue of a joined call moves to the controlling function (clause 6.5.2.3.3).
@@ -797,6 +873,26 @@ LABS = [
         ['csk_renewal_scenario'],
         ['mcptt', 'mcvideo', 'mcdata', 'protected'],
     ),
+    # TS 33.180 annexes B.12, D.2.2 and F.2.1.1: the KMS key period ends after the first access tokens have expired: the
+    # clients fetch the new identity keys with their renewed tokens and stay authorised; with transport keys, no signed
+    # KMS request is refused.
+    lab(
+        'token-key-renewal',
+        'single',
+        ['--private-call', '--mcvideo', '--mcdata'] + KEYS
+        + ['--xml-protection', '--transport-keys', '--token-ttl', '120', '--kms-key-period', '180'],
+        ['token_key_renewal_scenario'],
+        ['mcptt', 'mcvideo', 'mcdata', 'protected', 'kms'],
+    ),
+    # TS 33.180 clause 5.11.2, last paragraph: the keys go when an access token expires without a new one (the user
+    # suspended, then IdMS not reachable) and come back with the access.
+    lab(
+        'access-ended',
+        'single',
+        ['--private-call', '--mcvideo', '--mcdata'] + KEYS + ['--xml-protection', '--token-ttl', '120'],
+        ['access_ended_scenario'],
+        ['mcptt', 'mcvideo', 'mcdata', 'protected'],
+    ),
     # TS 24.481 clause 7.2.8 NOTE 4, TS 33.180 clause 9.4.2: a group with protected floor control and clear media.
     lab(
         'floor-protection',
@@ -891,6 +987,14 @@ LABS = [
         'single',
         KEYS + ['--transport-keys'],
         ['kms_transport_keys_scenario', 'prearranged_scenario'],
+        ['mcptt', 'protected', 'kms'],
+    ),
+    # The same clause's other arrangement: the KMS behind the home HTTP proxy, where the TrK is mandatory.
+    lab(
+        'kms-via-proxy',
+        'single',
+        KEYS + ['--transport-keys', '--http-proxy-mode', 'forward', '--log-level', 'debug', '--kms-via-proxy'],
+        ['kms_transport_keys_scenario'],
         ['mcptt', 'protected', 'kms'],
     ),
     lab(

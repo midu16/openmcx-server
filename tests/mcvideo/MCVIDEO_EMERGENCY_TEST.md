@@ -44,6 +44,9 @@ mcx-client --config FILE --command 'mcvideo-alert on'                 # on|off
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =mcvideo-emergency
 ```
 
+The labs `mcvideo-emergency-protected` (video under the GMK, transmission control under the CSK) and
+`mcvideo-emergency-xml` (also encrypted identities and indications) run the same scenario.
+
 The scenario makes 26 checks. Over TLS the wire checks (MV-EM-08) are skipped.
 
 ## Tests
@@ -53,7 +56,7 @@ The scenario makes 26 checks. Over TLS the wire checks (MV-EM-08) are skipped.
 | MV-EM-01 | client-a calls operations as an emergency group call; all four join; all four in the emergency state |
 | MV-EM-02 | client-a cancels the emergency (200); all four back to normal |
 | MV-EM-03 | client-c, authorised by its user profile but not by the group, raises an emergency: the server answers 403 (not the `150` of a malformed request); the call stays normal |
-| MV-EM-04 | client-b raises imminent peril; all four follow; client-b ends it |
+| MV-EM-04 | client-b raises imminent peril; all four follow; client-b transmits and client-a decodes it; client-b ends it |
 | MV-EM-05 | client-c transmits; client-a raises the emergency and requests transmission; client-a is granted and client-c revoked |
 | MV-EM-06 | client-a's emergency private call to client-b; both in the emergency state |
 | MV-EM-07 | client-a's emergency alert reaches client-b, client-c and client-d with its location; its cancellation withdraws it everywhere |

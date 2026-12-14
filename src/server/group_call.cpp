@@ -760,13 +760,16 @@ void McServer::notify_conference(const std::shared_ptr<Session> &session, bool e
 
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.7 and RFC 5875: the NOTIFY of a change of the user's MCS GKTP document of a group; the
-// GMS is polled for a new group key.
+// GMS is polled for a new group key. RFC 6665 section 4.1.3, the reason of the final NOTIFY: "timeout" for a
+// subscription that ran out or whose user is gone; "noresource" when the GMS has no key for the user (no member, no
+// such group), on which a client deletes its GMK (TS 33.180 clause 5.7.3).
 void McServer::notify_key(const std::string &dialog) {
   auto found = key_subscriptions_.find(dialog);
   if (found == key_subscriptions_.end() || found->second.pending) return;
   auto &sub = found->second;
   auto *user = by_id(sub.user);
-  bool terminated = !user || user->expires <= std::time(nullptr) || sub.expires <= std::time(nullptr);
+  const bool ran_out = !user || user->expires <= std::time(nullptr) || sub.expires <= std::time(nullptr);
+  bool terminated = ran_out;
   std::string body;
   if (!terminated) {
     const auto &common = cfg_.at("common");
@@ -786,6 +789,9 @@ void McServer::notify_key(const std::string &dialog) {
         key_answers_[answer_key] = {reply, now + key_answer_ms};
       }
       if (reply.status == 304) return;
+      // Not an answer on the user's membership: retried as an unreachable GMS.
+      if (reply.status == 401 || reply.status >= 500)
+        throw std::runtime_error("GMS answered " + std::to_string(reply.status));
       if (reply.status != 200)
         terminated = true;
       else {
@@ -815,7 +821,7 @@ void McServer::notify_key(const std::string &dialog) {
   }
   sub.pending = true;
   sip_.notify(dialog, "xcap-diff",
-              terminated ? "terminated;reason=noresource"
+              terminated ? (ran_out ? "terminated;reason=timeout" : "terminated;reason=noresource")
                          : "active;expires=" + std::to_string(sub.expires - std::time(nullptr)),
               "application/xcap-diff+xml", body, {}, [this, dialog, terminated](const SipResponse &response) {
                 if (response.status_code < 200) return;

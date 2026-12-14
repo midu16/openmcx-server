@@ -10,7 +10,10 @@ The protected lifecycle runs in the `protected-prearranged` lab of the regressio
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =protected-prearranged
 ```
 
-The floor and priority scenarios on protected media run by hand on a prepared lab. The numeric key-parameter IEI
+The priority scenario (emergency, imminent peril and alerts) on protected calls runs in two labs: `priority-protected`,
+and `priority-xml`, which also encrypts the identities and indications in the signalling (`--xml-protection`).
+
+The floor scenario on protected media runs by hand on a prepared lab. The numeric key-parameter IEI
 below is an explicit **local test profile**, not an assigned standard value. The preparation command needs a new
 directory:
 
@@ -134,3 +137,21 @@ sequenceDiagram
 ```
 
 The server terminates each client's floor protection but relays group media without the group media key. Debug mode disables SIP TLS only; KMS and common-service HTTPS remain protected, and SRTP/SRTCP remain encrypted. Wireshark cannot decode encrypted floor fields without the corresponding key material.
+
+## Designated emergency group
+
+The lab `designated-group-protected` (`--priority --designated-group --protected`) gives client-a's user profile a
+dedicated group for emergency and imminent peril calls and alerts (TS 33.180 clauses 7.3.6 to 7.3.8: a security context
+of its own). `tests/integration/designated_group_scenario.py` checks:
+
+| ID | Check |
+|---|---|
+| DG-01 | A protected call on the usual group |
+| DG-02 | An emergency call on the usual group, not the designated one, is refused with 403 |
+| DG-03 | An emergency call on the designated group, decrypted by the other three clients |
+| DG-04 | An imminent peril call on the designated group, the same |
+| DG-05 | An emergency call with an alert on the designated group, the same |
+
+```text
+tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =designated-group-protected
+```

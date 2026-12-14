@@ -67,7 +67,7 @@ def verifiers(scenario, flags):
     if '--http-proxy-mode' in flags and flags[flags.index('--http-proxy-mode') + 1] == 'forward':
         required = HTTP_PROXY_ROLES.get(scenario, 'gms,cms')
         found = (found[0] if found else 'http-proxy',
-                 (found[1] if found else []) + [['verify_http_proxy.py', '{proxy_log}', '--require', required]])
+                 (found[1] if found else []) + [['verify_http_proxy.py', '{proxy_log}', '--require', required] + (['--kms'] if '--kms-via-proxy' in flags else [])])
     if '--integrity-protection' not in flags:
         return found
     server = found[0] if found else SIGNED_SCENARIO_SERVERS.get(scenario)
@@ -135,6 +135,9 @@ def scenario_verifiers(scenario, flags):
         'broadcast_call_scenario': ('mcptt-server', [['verify_broadcast_call.py', '--service', MCPTT]]),
         # TS 33.180 clauses 7.3.4 and 7.3.5: the broadcast hierarchy calls' SRTP and SRTCP, the GMKs in GKTP NOTIFYs.
         'protected_broadcast_scenario': ('mcptt-server', [['verify_protected.py']]),
+        # TS 33.180 clauses 7.3.11, 7.3.12 and 7.3.6 to 7.3.8: regroups and designated emergency groups.
+        'protected_regroup_scenario': ('mcptt-server', [['verify_protected.py']]),
+        'designated_group_scenario': ('mcptt-server', [['verify_protected.py']]),
         'chat_call_scenario': (
             'mcptt-server',
             [['verify_chat_call.py', '--service', MCPTT, '--chat-group', 'sip:operations-chat@mcx.test']],
@@ -190,6 +193,10 @@ def scenario_verifiers(scenario, flags):
                 + (['--integrity'] if '--integrity-protection' in flags else [])
             ],
         ),
+        'token_key_renewal_scenario': (
+            'mcptt-server',
+            [['verify_xml_keys.py', '--users', '4', '--confidentiality']],
+        ),
         'first_to_answer_emergency_scenario': (
             'mcptt-server',
             [['verify_first_to_answer_emergency.py', '--service', MCPTT, '--emergency-priority', 'mcpttp.15']],
@@ -206,7 +213,11 @@ def scenario_verifiers(scenario, flags):
                     '--imminent-priority',
                     'mcpttp.10',
                 ]
-            ],
+                + (['--protected-floor'] if protected else [])
+            ]
+            # With XML protection the indications are encrypted (TS 24.379 clause 4.8): that nothing goes out clear.
+            if '--xml-protection' not in flags
+            else [['verify_xml_keys.py', '--users', '4', '--confidentiality']],
         ),
         'functional_alias_scenario': ('mcptt-server', [['verify_functional_alias.py', '--service', MCPTT]]),
         'regroup_scenario': ('mcptt-server', [['verify_regroup.py', '--service', MCPTT]]),
@@ -343,6 +354,8 @@ def scenario_verifiers(scenario, flags):
     if scenario in expected:
         command = ['verify_mcvideo.py', '--service', MCVIDEO]
         for kind in expected[scenario]:
+            if kind == 'emergency' and '--xml-protection' in flags:
+                continue  # <emergency-ind> is encrypted (TS 24.281 clause 4.8): call_conformance.py opens it
             command += ['--expect', kind]
         commands = [command]
         # TS 24.229 clauses 5.1.3.1 and 5.1.4.1, RFC 3840: an MCVideo client's tags (audio, video, application).
@@ -397,19 +410,34 @@ def paths(args):
     return base.with_name(base.name + '-wire.pcap'), base.with_name(base.name + '-wire.json')
 
 
+# Scenarios whose wire check needs no other capture, but whose GMKs pass another server: payload_conformance.py opens the
+# payloads with the keys of that second capture (<scenario>-keys.pcap).
+KEY_CAPTURES = {'mcdata_protected_scenario': 'mcptt-server'}
+
+
 # ------------------------------------------------------------------------------
 def start(args, cli):
-    """Start the capture in the server's network namespace; return once tcpdump listens."""
-    found, reason = applicable(args, cli)
+    """Start the capture in the server's network namespace, and that of the keys; return once tcpdump listens."""
+    found, _ = applicable(args, cli)
     if not found:
         return 0
-    server = subprocess.run(cli + ['ps', '-q', found[0]], capture_output=True, text=True).stdout.strip()
-    if not server:
-        subprocess.run(cli + ['up', '-d', '--wait', found[0]], capture_output=True, timeout=300)
-        server = subprocess.run(cli + ['ps', '-q', found[0]], capture_output=True, text=True).stdout.strip()
     pcap, _ = paths(args)
+    if args.scenario in KEY_CAPTURES and (
+        code := capture_at(args, cli, KEY_CAPTURES[args.scenario], pcap.with_name(pcap.name.replace('-wire', '-keys')), 'keys')
+    ):
+        return code
+    return capture_at(args, cli, found[0], pcap, 'wire')
+
+
+# ------------------------------------------------------------------------------
+def capture_at(args, cli, service, pcap, suffix):
+    """Start one capture in a server's network namespace, after starting the server."""
+    server = subprocess.run(cli + ['ps', '-q', service], capture_output=True, text=True).stdout.strip()
+    if not server:
+        subprocess.run(cli + ['up', '-d', '--wait', service], capture_output=True, timeout=300)
+        server = subprocess.run(cli + ['ps', '-q', service], capture_output=True, text=True).stdout.strip()
     pcap.parent.mkdir(parents=True, exist_ok=True)
-    name = f'{args.project}-wire'
+    name = f'{args.project}-{suffix}'
     subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
     log = pcap.with_suffix('.log')
     with open(pcap, 'wb') as out, open(log, 'wb') as err:
@@ -452,7 +480,8 @@ def finish(args, cli):
     # Buffered final packets: tcpdump writes each packet at once (-U, --immediate-mode); a short grace still lets
     # the last responses of the scenario arrive.
     time.sleep(2)
-    subprocess.run(['docker', 'stop', '-t', '2', f'{args.project}-wire'], capture_output=True)
+    stopped = [f'{args.project}-wire'] + ([f'{args.project}-keys'] if args.scenario in KEY_CAPTURES else [])
+    subprocess.run(['docker', 'stop', '-t', '2', *stopped], capture_output=True)
     results = (
         Path(args.artifacts)
         / 'integration'

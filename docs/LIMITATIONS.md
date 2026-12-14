@@ -67,6 +67,21 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   - the KMS URI the KMS's documents carry (clause 3.1, a security domain identifier) and the address the KMS is
     contacted at (TS 24.484 clause 7.2.2.7 `<kms>`) can differ, and no configuration item gives the first: the Linux
     and Android clients' `security.kms_id`, by default the address;
+- **Security profile in a key message.** TS 33.180 annex E.1.2 lets the sender of a MIKEY-SAKKE message name its
+  security policies (CS# above 0 with a GENERIC-ID map, a Security Properties payload; annexes E.2.2, E.3.3 and E.4.3).
+  The servers, the GMS and the clients (Linux and Android) send none, so the default profiles apply, the only ones
+  mandatory to support. A received message with a profile is refused, also when the profile equals the default one: the
+  GMK, PCK or CSK in it is not taken, and protected calls under that key fail. This matters with a GMS, server or client
+  of another vendor that sends one.
+- **Keys through a restart or a log-off of the client.** TS 33.180 clause 5.11.2 keeps the CSKs, GMKs, KMS key sets and
+  tokens in the UE through power cycles and log-offs. The clients (Linux and Android) keep them in memory only and fetch
+  them again from the IdMS, KMS and GMS; kept keys would serve off-network use, which they do not have. Kept are the
+  refresh token (Linux, `oauth.refresh_token_file`, a file only its owner reads), the pre-provisioned TrK and InK and
+  the TLS key.
+- **End of the user's access.** When the access token expires without a new one, the clients delete the CSKs, GMKs, PCKs,
+  MBMS keys and the access token, and a refresh token that the IdMS refused (TS 33.180 clause 5.11.2). A refresh token
+  that could not be tried, the IdMS not being reachable, is kept, which the clause does not provide for: the client signs
+  in again by itself once the IdMS answers.
 - **ECCSI and SAKKE implementation.** ECCSI (RFC 6507) and SAKKE (RFC 6508, parameter set 1 of RFC 6509) are
   OpenMCS's own, on OpenSSL (`src/security/eccsi.cpp`, `src/security/sakke.cpp`). They reproduce the test data of
   RFC 6507 and RFC 6508 appendix A, and refuse
@@ -162,9 +177,9 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **CRLs.** CRLs are retrieved from the CRL distribution point a certificate names (TS 33.310 clauses 6.3.1, 7.1 and
   7.6; see the [feature list](FEATURES.md)), with these deviations and choices. Only http URIs are fetched: LDAP, "the
   primary method" of clause 6.1a, is not supported, so a certificate whose distribution points are all LDAP fails the
-  handshake (no valid CRL can be had); OCSP (clause 6.1b, "should") is not supported either. A certificate without a
-  distribution point is accepted unchecked unless a CRL file is configured (clause 6.1.3a makes the extension mandatory
-  for TLS entity certificates; clause 6.3.1 refuses an empty one only for NEs and SEGs). The limits are OpenMCS's
+  handshake (no valid CRL can be had); OCSP (clause 6.1b, "should") is not supported either. A client's certificate without a
+  distribution point is accepted unchecked unless a CRL file is configured, since the Credential Service issues device
+  certificates without one; a server's is refused (next item). The limits are OpenMCS's
   choices, fixed in the code (`mcx::CrlRetrievalLimits`, Go `DefaultCRLRetrievalLimits`), not configuration keys: a
   fetch is given 5 s in all, a CRL at most 1 MiB, the cache 32 distribution points (least recently used evicted); a
   CRL is used until its nextUpdate but fetched again after an hour, so a newly revoked certificate is refused within
@@ -180,8 +195,21 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   client checks the certificates that name a distribution point, with the same limits (`CrlRevocation`), but has no
   CRL file; its fetch goes directly to the distribution point (through the provisioned address map, never through the
   home HTTP proxy), and an answer with a transfer coding (chunked) is refused.
-- **Push and pull of video (protected).** The PCK of an MCVideo push or pull is encrypted to the MCVideo server's PSI:
-  TS 33.180 clauses 7.2.7.2 and 7.2.8.2 name "the identity of the MCVideo server" without defining it (reported).
+- **Profile of server certificates.** The C++ programs (as TLS clients) and the Android client take a server certificate
+  only in the profile of TS 33.310 clauses 6.1.1, 6.1.3a and 6.1.4a: see the [feature list](FEATURES.md). This holds for a
+  certificate of a public CA too (an external IdMS). Not checked: the form of the subject and issuer names, that the CA's
+  key is at least as strong as the certificate's, the path length 0 of the CA, and anything of the trust anchor, which the
+  operator configures. The Go services, as clients of each other, do not check the profile. The certificates of
+  `tools/provision.py` have names without an organisation.
+- **SHA-1 in the Android client's TLS offer.** Android offers `rsa_pkcs1_sha1` as its last signature algorithm, though TS
+  33.210 clause 6.2.1 says that SHA-1 shall not be supported, and gives an app no setting for it. The app also completes a
+  TLS 1.2 handshake that a server signs with SHA-1; the server's certificate must still pass every check, and TLS 1.3 has
+  no such signatures. The OpenMCS servers refuse SHA-1, so it is never used with them. Only a TLS library of the app's
+  own would change it.
+- **Video push to the server and pull from the server (protected).** The PCK of these two calls is encrypted to the
+  MCVideo server's PSI: TS 33.180 clauses 7.2.7.2 and 7.2.8.2 name "the identity of the MCVideo server" without defining
+  it (reported). The server holds that PCK, so it stores the pushed video in the clear in `recordings_dir`: protect that
+  storage. Where `security.protect_media` is on, a clear call is refused with 488.
 - **GMK of a broadcast hierarchy group (clients).** A client learns of a group-broadcast or user-broadcast group only
   from the hierarchy call's invitation (no client-side document names the hierarchies its groups belong to), so it
   subscribes to the broadcast group's GKTP then (TS 33.180 clauses 7.3.4 and 7.3.5): the first call on the group is

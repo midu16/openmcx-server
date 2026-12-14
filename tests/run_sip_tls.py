@@ -505,11 +505,30 @@ with tempfile.TemporaryDirectory(prefix='openmcx-sip-tls-') as directory:
             '/CN=127.0.0.1',
             '-addext',
             'subjectAltName=IP:127.0.0.1',
+            # What the engine asks of a server's certificate (TS 33.310 clause 6.1.3a).
+            '-addext',
+            'keyUsage=critical,digitalSignature,keyCertSign,cRLSign',
+            '-addext',
+            'crlDistributionPoints=URI:http://127.0.0.1:9/test.crl',
             '-keyout',
             directory + '/key.pem',
             '-out',
             directory + '/cert.pem',
         ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # The certificate's CRL, for the engine's CRL file: nothing serves the distribution point.
+    files = pathlib.Path(directory)
+    (files / 'index.txt').touch()
+    (files / 'crlnumber').write_text('01\n')
+    (files / 'ca.cnf').write_text(
+        '[ca]\ndefault_ca=t\n[t]\ndatabase=index.txt\ncrlnumber=crlnumber\ndefault_md=sha256\ndefault_crl_days=1\n'
+    )
+    subprocess.run(
+        'openssl ca -config ca.cnf -keyfile key.pem -cert cert.pem -gencrl -out crl.pem'.split(),
+        cwd=directory,
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

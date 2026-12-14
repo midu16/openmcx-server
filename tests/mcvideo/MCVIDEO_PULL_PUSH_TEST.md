@@ -53,6 +53,9 @@ mcx-client --config FILE --command 'mcvideo-remote-transmit <MCVideo ID>'   # or
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =mcvideo-pull-push
 ```
 
+The labs `mcvideo-pull-push-protected` (one-to-one video under a PCK, transmission control under the CSK) and
+`mcvideo-pull-push-xml` (also encrypted identities) run the same scenario.
+
 The scenario makes 61 checks. Over TLS the wire checks (MV-PP-06) are skipped. The unit tests cover the Remote Transmission messages and their Result field and the Media Transmission Notification of the server's own transmission (`test_transmission`) and the two URL elements (`test_protocol`).
 
 ## Tests
@@ -62,7 +65,7 @@ The scenario makes 61 checks. Over TLS the wire checks (MV-PP-06) are skipped. T
 | MV-PP-01 | client-a pushes its video to client-b. Both are in a `one-to-one video push` call, and client-a transmits without asking. client-b decodes its pictures, all equal to client-a's, and does not transmit |
 | MV-PP-02 | client-a pulls client-b's video. client-b transmits without asking (the implicit request in its answer). client-a decodes its pictures, all equal, and does not transmit |
 | MV-PP-03 | client-a pushes to the server and transmits without asking. It receives the `<video-push-url>` in a SIP INFO. The server records its video; nobody else is in the call |
-| MV-PP-04 | client-b pulls that URL from the server. The server tells client-b of its transmission with a Media Transmission Notification (TS 24.581 clause 6.3.6.3.3) and streams the whole recording once client-b may receive (clause 6.2.5.1), and client-b decodes every picture, **all equal to the ones client-a pushed**. client-b does not transmit |
+| MV-PP-04 | client-b pulls that URL from the server. The server tells client-b of its transmission with a Media Transmission Notification (TS 24.581 clause 6.3.6.3.3) and streams the whole recording once client-b may receive (clause 6.2.5.1), and client-b decodes every picture, **all equal to the ones client-a pushed**. client-b does not transmit. In a protected lab the push and the pull are each under a PCK that the client sends to the server (TS 33.180 clauses 7.2.7.2 and 7.2.8.2) |
 | MV-PP-05 | Refusals: client-c's pull from and push to the server get 403 with warning `100`; a pull of an unknown recording gets 404; client-d's video push call is refused 403 by the private-call rules |
 | MV-RT-01 | In a group call of four, client-a's Remote Transmission request for client-b is answered with Result 1. client-b transmits, and client-c decodes its pictures, all equal |
 | MV-RT-02 | client-c's cancel request for client-b is answered with Result 0 (not authorised); client-b still transmits |
@@ -79,5 +82,5 @@ The scenario makes 61 checks. Over TLS the wire checks (MV-PP-06) are skipped. T
 | Remotely initiated video push | The SIP flows of TS 23.281 §7.4.2.5 and §7.4.2.6 have no on-network stage-3 procedure in TS 24.281 |
 | Capability information sharing | §14.2 has no procedure |
 | Remote transmission across servers | Remote transmission requests are not relayed by a non-controlling MCVideo function ([temporary group calls](MCVIDEO_TEMPORARY_GROUP_TEST.md)) |
-| Security | Push to and pull from the server stay unprotected; protected one-to-one push and pull are not exercised |
+| Security | In a protected lab the PCK of these calls is encrypted to the MCVideo PSI, and the server stores the recording in the clear. A clear call refused where protection is configured: unit test of the rule only |
 | Recordings | No deletion or retention policy; a pull accepts only this server's own URLs |

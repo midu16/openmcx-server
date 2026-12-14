@@ -5,7 +5,8 @@
 // One-to-server video push and one-from-server video pull, with this server as the far end (member functions
 // of McvideoServer).
 //
-// Specifications: TS 24.281 V19.6.0 (Rel-19), TS 24.581 V19.2.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19).
+// Specifications: TS 24.281 V19.6.0 (Rel-19), TS 24.581 V19.2.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19), TS 33.180
+// V19.4.0 (Rel-19).
 
 #include "mcvideo_server.hpp"
 
@@ -57,6 +58,8 @@ std::optional<SipResponse> McvideoServer::open_server_video(Session &session, co
       return reject(500);
     }
     if (session.playback.empty()) return reject(404, warn(Warning::function_not_allowed, "empty video"));
+    // SRTP is sent in sequence order only (SecureStream::protect_rtp), and the recording has the order of arrival.
+    if (session.server_media) order_by_sequence(session.playback);
     session.recording_url = info.video_pull_url;
   }
 
@@ -86,8 +89,6 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   } catch (const std::exception &) {
     return reject(488);
   }
-  if (message.remote_media->protected_media)
-    return reject(403, warn(Warning::function_not_allowed, "protected server video"));
   bool authorised = false;
   try {
     authorised =
@@ -102,8 +103,30 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   const auto protect_floor =
       server_video_floor_protection(cfg_.value("security", Json()), keys_ != nullptr, csk && csk->floor_ready());
   if (!protect_floor) return reject(488, warn(Warning::function_not_allowed, "transmission control key unavailable"));
+
+  // TS 33.180 clauses 7.2.7.2 and 7.2.8.2: "a PCK is created for the session and provided securely in the [...] request
+  // sent from the MCVideo client to the MCVideo server", "encrypted to the identity of the MCVideo server": the PSI,
+  // whose key material this server holds. Clear video is not taken where media protection is configured.
+  const bool protected_media = message.remote_media->protected_media;
+  if (!protected_media && server_video_media_protected(cfg_.value("security", Json()), keys_ != nullptr))
+    return reject(488, warn(Warning::function_not_allowed, "server video without media protection"));
+  std::shared_ptr<ProtectedCall> media_keys;
+  if (protected_media) {
+    if (!keys_) return reject(488, warn(Warning::function_not_allowed, "media protection unavailable"));
+    if (const auto refusal = protected_private_refusal(user, *message.remote_media, false))
+      return reject(488, *refusal);
+    try {
+      media_keys = std::make_shared<ProtectedCall>(true);
+      media_keys->set_private(keys_->accept_pck(user.id, message.remote_media->key_mgmt).first, false);
+    } catch (const std::exception &error) {
+      event("server_video_key_refused", {{"user_id", user.id}, {"reason", error.what()}});
+      return reject(488, warn(Warning::mikey_authentication_failed));
+    }
+  }
   auto session = std::make_shared<Session>();
   session->private_call = true;
+  session->protected_private = protected_media; // of the leg's media (make_leg)
+  session->server_media = std::move(media_keys);
   session->group = "private:" + random_id();
   session->uri = session_service_ + ";mcptt-session=" + random_id();
   session->initiator = user.id;
@@ -156,6 +179,7 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
                                  {"session_type", info.session_type},
                                  {"url", session->recording_url},
                                  {"packets", session->playback.size()},
+                                 {"protected", protected_media},
                                  {"session_uri", session->uri}});
   return response;
 }
@@ -188,7 +212,15 @@ void McvideoServer::stream_tick(const std::shared_ptr<Session> &session, std::ui
          session->playback[session->playback_next].first <= now - session->playback_start) {
     auto packet = session->playback[session->playback_next++].second;
     packet.payload_type = leg->remote->video->payload_type;
-    send_to_peer(*leg, LatchStream::video, encode_rtp(packet));
+    auto bytes = encode_rtp(packet);
+    if (session->server_media) try {
+        bytes = session->server_media->protect_media(bytes, {});
+      } catch (const std::exception &) {
+        // Never sent in the clear: a PCK past its Expiry time, or more streams in the recording than a call may have.
+        status_["video_unprotected_packets"] = status_.value("video_unprotected_packets", 0u) + 1;
+        continue;
+      }
+    send_to_peer(*leg, LatchStream::video, bytes);
     session->last_media = now;
     status_["video_streamed"] = status_.value("video_streamed", 0u) + 1;
   }

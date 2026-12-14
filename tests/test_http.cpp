@@ -250,15 +250,31 @@ void configured_timeout() {
 }
 
 //------------------------------------------------------------------------------
+// Helper: the shell commands that make, in dir, a CA (ca.pem), a certificate of name in the profile of TS 33.310 clauses
+// 6.1.1 and 6.1.3a (cert.pem, key.pem) and the CA's CRL (crl.pem, for the CRL file: nothing serves the distribution point).
+std::string server_pki(const std::string &dir, const std::string &name) {
+  return "mkdir -p " + dir + " && cd " + dir +
+         " && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1 -subj '/O=OpenMCS test/CN=CA'"
+         " -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign,cRLSign"
+         " -keyout ca.key -out ca.pem >/dev/null 2>&1 && openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes"
+         " -subj '/O=OpenMCS test/CN=" + name + "' -keyout key.pem -out server.csr >/dev/null 2>&1"
+         " && printf '%s\\n' subjectAltName=DNS:" + name + " keyUsage=critical,digitalSignature"
+         " crlDistributionPoints=URI:http://127.0.0.1:9/ca.crl > server.ext"
+         " && openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 1 -extfile server.ext"
+         " -out cert.pem >/dev/null 2>&1 && : > index.txt && echo 01 > crlnumber"
+         " && printf '%s\\n' '[ca]' 'default_ca=t' '[t]' 'database=index.txt' 'crlnumber=crlnumber' 'default_md=sha256'"
+         " 'default_crl_days=1' > ca.cnf"
+         " && openssl ca -config ca.cnf -keyfile ca.key -cert ca.pem -gencrl -out crl.pem >/dev/null 2>&1";
+}
+
+//------------------------------------------------------------------------------
 // The address map and the pinned GET of an MCX Admin activation, against an openssl s_server whose certificate names
 // pinned.test: a mapped request reaches 127.0.0.1 and passes the name check; a mapped name the certificate does not
 // carry is refused; the certificate's pin is accepted, another pin refused; without a map nothing is mapped.
 void address_map_and_pin() {
   const std::string dir = "/tmp/mcx-test-http-" + std::to_string(getpid());
-  const std::string make = "mkdir -p " + dir + " && cd " + dir +
-                           " && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1"
-                           " -subj /CN=pinned.test -addext subjectAltName=DNS:pinned.test -keyout key.pem -out cert.pem"
-                           " >/dev/null 2>&1 && openssl x509 -in cert.pem -outform DER | openssl dgst -sha256 -binary"
+  const std::string make = server_pki(dir, "pinned.test") +
+                           " && openssl x509 -in cert.pem -outform DER | openssl dgst -sha256 -binary"
                            " | openssl base64 -A | tr '+/' '-_' | tr -d '=' > pin";
   if (std::system(make.c_str()) != 0) throw std::runtime_error("test certificate");
   int port = 0;
@@ -292,16 +308,18 @@ void address_map_and_pin() {
   };
   try {
     const std::string here = "127.0.0.1:" + std::to_string(port);
-    const mcx::HttpClient mapped(dir + "/cert.pem", {}, {{"pinned.test:8443", here}});
+    const mcx::HttpClient mapped(dir + "/ca.pem", {}, {{"pinned.test:8443", here}}, mcx::HttpTrust::configured,
+                                 dir + "/crl.pem");
     if (mapped.request("GET", "https://pinned.test:8443/").status != 200)
       throw std::runtime_error("the mapped request did not reach the server");
     expect_rejected("a mapped name the certificate does not carry", [&] {
-      mcx::HttpClient(dir + "/cert.pem", {}, {{"other.test:8443", here}}).request("GET", "https://other.test:8443/");
+      mcx::HttpClient(dir + "/ca.pem", {}, {{"other.test:8443", here}}, mcx::HttpTrust::configured, dir + "/crl.pem")
+          .request("GET", "https://other.test:8443/");
     });
     expect_rejected("an unmapped name", [&] {
-      mcx::HttpClient(dir + "/cert.pem", {.connect_ms = 500, .total_ms = 1000}).request("GET", "https://pinned.test:8443/");
+      mcx::HttpClient(dir + "/ca.pem", {.connect_ms = 500, .total_ms = 1000}).request("GET", "https://pinned.test:8443/");
     });
-    expect_rejected("a malformed address map", [&] { mcx::HttpClient(dir + "/cert.pem", {}, {{"pinned.test", here}}); });
+    expect_rejected("a malformed address map", [&] { mcx::HttpClient(dir + "/ca.pem", {}, {{"pinned.test", here}}); });
     if (mcx::http_get_pinned("https://" + here + "/", pin).status != 200)
       throw std::runtime_error("the pinned certificate was refused");
     std::string other = pin;
@@ -322,10 +340,7 @@ void address_map_and_pin() {
 // target's authority in Host; a proxy URI with more than FQDN and port, and a target that is no http(s) URI, are refused.
 void home_http_proxy() {
   const std::string dir = "/tmp/mcx-test-proxy-" + std::to_string(getpid());
-  const std::string make = "mkdir -p " + dir + " && cd " + dir +
-                           " && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1"
-                           " -subj /CN=proxy.test -addext subjectAltName=DNS:proxy.test -keyout key.pem -out cert.pem"
-                           " >/dev/null 2>&1";
+  const std::string make = server_pki(dir, "proxy.test");
   if (std::system(make.c_str()) != 0) throw std::runtime_error("test certificate");
   const auto free_port = [] {
     const int probe = socket(AF_INET, SOCK_STREAM, 0);
@@ -352,7 +367,8 @@ void home_http_proxy() {
       std::cerr << "cleanup\n";
   };
   try {
-    mcx::HttpClient proxied(dir + "/cert.pem", {}, {{"proxy.test:8443", "127.0.0.1:" + answering}});
+    mcx::HttpClient proxied(dir + "/ca.pem", {}, {{"proxy.test:8443", "127.0.0.1:" + answering}},
+                            mcx::HttpTrust::configured, dir + "/crl.pem");
     proxied.use_proxy("https://proxy.test:8443");
     if (proxied.request("GET", "https://kms.test/keymanagement/identity/v1/init").status != 200)
       throw std::runtime_error("an https target through the proxy refused");
@@ -361,15 +377,17 @@ void home_http_proxy() {
     expect_rejected("a target that is no http(s) URI", [&] { proxied.request("GET", "ftp://kms.test/"); });
     expect_rejected("a target with a space", [&] { proxied.request("GET", "https://kms.test/a b"); });
     expect_rejected("a target with userinfo", [&] { proxied.request("GET", "https://user@kms.test/"); });
-    mcx::HttpClient misnamed(dir + "/cert.pem", {}, {{"other.test:8443", "127.0.0.1:" + answering}});
+    mcx::HttpClient misnamed(dir + "/ca.pem", {}, {{"other.test:8443", "127.0.0.1:" + answering}},
+                             mcx::HttpTrust::configured, dir + "/crl.pem");
     misnamed.use_proxy("https://other.test:8443/");
     expect_rejected("a proxy whose certificate does not carry its FQDN",
                     [&] { misnamed.request("GET", "https://proxy.test/"); });
     for (const auto *uri : {"http://proxy.test:8443", "https://proxy.test:8443/path", "https://u@proxy.test", "proxy.test"})
-      expect_rejected(std::string("the proxy URI ") + uri, [&] { mcx::HttpClient(dir + "/cert.pem").use_proxy(uri); });
+      expect_rejected(std::string("the proxy URI ") + uri, [&] { mcx::HttpClient(dir + "/ca.pem").use_proxy(uri); });
 
-    mcx::HttpClient recorded(dir + "/cert.pem", {.connect_ms = 1000, .total_ms = 1500},
-                             {{"proxy.test:443", "127.0.0.1:" + recording}});
+    mcx::HttpClient recorded(dir + "/ca.pem", {.connect_ms = 1000, .total_ms = 1500},
+                             {{"proxy.test:443", "127.0.0.1:" + recording}}, mcx::HttpTrust::configured,
+                             dir + "/crl.pem");
     recorded.use_proxy("https://proxy.test");
     expect_rejected("an answer from the recording server",
                     [&] { recorded.request("GET", "https://kms.test:8443/keymanagement/identity/v1/init?x=1"); });

@@ -206,6 +206,11 @@ def main():
 
             command('client-a', 'imminent on')
             wait('normal call upgraded to imminent peril', lambda: priority('imminent'))
+            received = status('client-a').get('received_packets', 0)
+            take_floor('client-b', 'a participant talks in the imminent peril call')
+            wait('imminent peril speech received', lambda: status('client-a').get('received_packets', 0) >= received + 10)
+            command('client-b', 'release')
+            wait('imminent peril speaker releases', idle_floor)
             command('client-a', 'alert on')
             wait(
                 'alert precedes emergency upgrade',

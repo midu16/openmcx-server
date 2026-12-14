@@ -18,6 +18,8 @@ PROGRAM_IMAGES = {
     'mcx-common': 'openmcx-common',
     'mcx-http-proxy': 'openmcx-http-proxy',
     'mcx-user-db': 'openmcx-user-db',
+    # The crl service: Python's http.server, which the common services' image has.
+    'python3': 'openmcx-common',
 }
 
 # The image each regression summary identifies the run by (the programs most labs exercise).

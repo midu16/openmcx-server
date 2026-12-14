@@ -39,9 +39,7 @@ namespace mcx {
 //------------------------------------------------------------------------------
 // TS 24.581 clause 13.3.2 2. and TS 33.180 clause 9.4: whether the transmission control of a one-to-server video push
 // or one-from-server video pull call (TS 24.281 clauses 13.2.3.2.3 and 12.2.3.2.5, this server the far end) is SRTCP
-// under the user's CSK. Such a call carries no protected media (the server holds no PCK and refuses it), so its
-// transmission control cannot follow the offer's protected media as a private call between two clients does. Like
-// an ad hoc group call it has no group document either, and follows the server's keying configuration
+// under the user's CSK. Like an ad hoc group call it has no group document, and follows the server's keying configuration
 // (adhoc_floor_protected: security.protect_floor, the setting its clients read, with the key management client).
 // security: the server's "security" block, or null; keyed: the key management client is there; csk_ready: the user's
 // CSK is known and in use. Returns true or false, or nothing when protection is configured but the user's CSK is
@@ -50,6 +48,14 @@ inline std::optional<bool> server_video_floor_protection(const nlohmann::json &s
   if (!adhoc_floor_protected(security, keyed)) return false;
   if (!csk_ready) return std::nullopt;
   return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clauses 7.2.7.2 and 7.2.8.2: "The media plane [...] shall be protected as for a private call using a PCK":
+// whether such a call must come with protected media: the server's keying configuration asks for media protection
+// (security.protect_media, the setting its clients read) and it has the key management client to open the PCK.
+inline bool server_video_media_protected(const nlohmann::json &security, bool keyed) {
+  return keyed && security.is_object() && security.value("protect_media", false);
 }
 
 //------------------------------------------------------------------------------

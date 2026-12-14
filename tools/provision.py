@@ -31,6 +31,7 @@ import pathlib
 import re
 import secrets
 import subprocess
+import tempfile
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -392,6 +393,10 @@ def main():
         "-addext",
         "keyUsage=critical,keyCertSign,cRLSign",
     )
+    # TS 33.310 clause 6.1.3a: "Mandatory non-critical Distribution points: CRL distribution point"; the clients refuse a
+    # server certificate without one. The crl service of docker/compose/compose.yaml serves the CRL over plain HTTP
+    # (clause 7.1: "accessible without relying on a secure connection").
+    distribution_point = "http://crl:8080/lab.crl"
     roles = (
         [
             "sip-core",
@@ -437,6 +442,7 @@ def main():
         extension.write_text(
             f"subjectAltName={','.join('DNS:' + dns_name for dns_name in names)}\n"
             f"extendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\nkeyUsage=critical,{key_usage}\n"
+            f"crlDistributionPoints=URI:{distribution_point}\n"
         )
         openssl(
             "x509",
@@ -457,6 +463,21 @@ def main():
         )
         extension.unlink()
         (tlsdir / f"{role}.csr").unlink()
+    # Clauses 6.1a and 7.6: the CA's full CRL, version 2 and SHA-256, in DER (RFC 5280 section 4.2.1.13); it lists nothing.
+    point = out / "crl-point"
+    point.mkdir()
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        (work / "index.txt").write_text("")
+        (work / "crlnumber").write_text("01\n")
+        (work / "openssl.cnf").write_text(
+            f"[ca]\ndefault_ca = lab\n[lab]\ndatabase = {work / 'index.txt'}\ncrlnumber = {work / 'crlnumber'}\n"
+            f"default_md = sha256\ndefault_crl_days = {args.certificate_days}\n"
+        )
+        openssl("ca", "-config", work / "openssl.cnf", "-keyfile", tlsdir / "ca.key", "-cert", tlsdir / "ca.crt",
+                "-gencrl", "-out", work / "lab.pem")  # fmt: skip
+        openssl("crl", "-in", work / "lab.pem", "-outform", "DER", "-out", point / "lab.crl")
+    (point / "lab.crl").chmod(0o644)
     openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", out / "oidc-private.pem")
     openssl("pkey", "-in", out / "oidc-private.pem", "-pubout", "-out", out / "oidc-public.pem")
     service = f"sip:{source['service_user']}@{domain}"

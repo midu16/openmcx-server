@@ -185,6 +185,7 @@ Bytes eccsi_issue(ByteView secret, ByteView identifier) {
 // RFC 6507 section 5.1.2: the PVT lies on E, and KPAK = [SSK]G - [HS]PVT, checked as [SSK]G = KPAK + [HS]PVT.
 bool eccsi_validate(ByteView kpak, ByteView identifier, ByteView pair) {
   if (pair.size() != eccsi_pair_bytes) return false;
+  const ErrorQueueGuard errors;
   try {
     const Curve curve;
     const auto kpak_point = decode_point(curve.group.get(), kpak, curve.ctx.get());
@@ -222,6 +223,7 @@ Bytes eccsi_sign(ByteView kpak, ByteView identifier, ByteView pair, ByteView mes
 // J = [s]( [HE]G + [r]Y ) (step 5), and J_x = r modulo p with J_x non-zero (step 6).
 bool eccsi_verify(ByteView kpak, ByteView identifier, ByteView message, ByteView signature) {
   if (signature.size() != eccsi_signature_bytes) return false;
+  const ErrorQueueGuard errors;
   try {
     const Curve curve;
     const auto r_bytes = signature.first(eccsi_scalar_bytes);

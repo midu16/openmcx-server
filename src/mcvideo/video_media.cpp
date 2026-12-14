@@ -122,14 +122,14 @@ void McvideoServer::video_packet(Leg &leg, const Datagram &datagram) {
   const auto expected = open ? leg.remote->video->ssrc : leg.video_ssrc;
   if (packet.ssrc != expected || packet.payload_type != leg.remote->video->payload_type)
     throw std::runtime_error("video RTP negotiation mismatch");
+  // TS 33.180 clause 7.2.8.2: a push to this server is under the PCK that its user sent it.
+  if (session->server_media) packet = decode_rtp(session->server_media->unprotect_media(datagram.bytes, leg.user));
   latch_source(leg, LatchStream::video, datagram);
   session->last_media = monotonic_ms();
   if (!open) session->arbitrator->media_received(leg.user, session->last_media);
-  if (leg.local.protected_media) {
-    // TS 24.281 clause 4.7.1: SRTP under the GMK or PCK, which the server does not hold, so
+  if (leg.local.protected_media && !session->server_media) {
+    // TS 24.281 clause 4.7.1: SRTP under the GMK or the PCK of two clients, which the server does not hold, so
     // the packet is relayed unchanged to receivers with the same protected profile.
-    // The server neither records nor rewrites it (pull and push stay clear).
-    if (session->recording) throw std::runtime_error("protected video cannot be recorded");
     // RTP header, AES-GCM tag and at least the PCK's 4-byte MKI (a GMK adds the ROC and
     // GUK-ID), with a payload byte: small H.264 units such as the parameter sets are short.
     if (datagram.bytes.size() < 12 + 16 + 4 + 1) throw std::runtime_error("truncated protected media");

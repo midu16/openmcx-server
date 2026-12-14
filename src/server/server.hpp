@@ -142,6 +142,8 @@ protected:
     // streams a recording ("stream"), named by recording_url.
     std::string server_video, recording_url;
     std::shared_ptr<std::ofstream> recording;
+    // Its media keys when its user offered a PCK for this server (TS 33.180 clauses 7.2.7.2 and 7.2.8.2).
+    std::shared_ptr<ProtectedCall> server_media;
     std::uint64_t recording_start = 0;
     unsigned recorded = 0;
     std::vector<std::pair<std::uint64_t, RtpPacket>> playback; // offset (ms), packet

@@ -10,13 +10,18 @@
 #include "mcx/key_client.hpp"
 #include "mcx/key_documents.hpp"
 #include "mcx/security.hpp"
+#include "mcx/transport_keys.hpp"
 
 #include <openssl/evp.h>
+#include <unistd.h>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 //------------------------------------------------------------------------------
@@ -44,6 +49,14 @@ static std::string token_type = "Bearer";
 static std::string last_keyprov_url, keyprov_identity;
 // Whether the stub partner KMS refuses every request.
 static bool partner_down = false;
+// A KMS with a key period of 4 s, the only access token it accepts and the number of requests to it.
+static auto brief = mcx::keying::create_authority({"https://kms.brief.example.org", 4, 0});
+static std::string brief_token;
+static int brief_requests = 0;
+// The transport keys the stub KMS shares with its users (TS 33.180 clause 5.3.2), and the users whose signed requests
+// it verified, by operation.
+static nlohmann::json shared_keys;
+static std::vector<std::string> signed_requests;
 
 namespace mcx {
 //------------------------------------------------------------------------------
@@ -74,7 +87,46 @@ HttpResponse HttpClient::request(std::string_view method, const std::string &url
                 .dump(),
             {}};
   }
-  if (method != "POST" || !body.empty() || !basic.empty()) throw std::runtime_error("invalid provisioning request");
+  if (method != "POST" || !basic.empty()) throw std::runtime_error("invalid provisioning request");
+  // The KMS with transport keys (TS 33.180 annex D.2.2): it verifies a signed request with the keys of the user the
+  // request is for (the token's user, the identity of the subdirectory for "keyprov") and refuses any other with 403.
+  if (!shared_keys.is_null()) {
+    const auto path = url.find("/keyprov/");
+    const auto user = path == std::string::npos ? headers.at("Authorization").substr(7) : url.substr(path + 9);
+    const auto keys = transport::load_for(shared_keys, user);
+    const auto operation = url.substr(url.find("/v1/") + 4, 4);
+    if (!body.empty()) {
+      try {
+        if (keying::verify_kms_request(
+                body, [&](const std::string &) { return keys; }, "https://kms.example.org", url, now(), 30) != user)
+          return {403, "", {}};
+      } catch (const std::exception &) {
+        return {403, "", {}};
+      }
+      signed_requests.push_back(operation + " " + user);
+    }
+    const auto &home = authority.public_parameters;
+    const auto answer =
+        operation == "init" ? keying::kms_init_xml(home, user, url, now(), &keys)
+        : operation == "keyp"
+            ? keying::kms_keyprov_xml(home, keying::issue(authority, user, now()), url, now(), &keys)
+            : keying::kms_certcache_xml(home, user, url, now(), std::vector{external.public_parameters}, &keys);
+    return {200, answer, {{"content-type", "application/xml"}}};
+  }
+  if (!body.empty()) throw std::runtime_error("unexpected signed request");
+  // The KMS with the short key period: 401 for any token but the one valid now (RFC 6750 section 3.1).
+  if (url.starts_with("https://kms.brief.example.org/")) {
+    ++brief_requests;
+    if (headers.at("Authorization") != "Bearer " + brief_token) return {401, "", {}};
+    const std::string user = "sip:alice@example.org";
+    const auto &home = brief.public_parameters;
+    return {200,
+            url.ends_with("/init") ? keying::kms_init_xml(home, user, url, now())
+            : url.ends_with("/certcache")
+                ? keying::kms_certcache_xml(home, user, url, now())
+                : keying::kms_keyprov_xml(home, keying::issue(brief, user, now()), url, now()),
+            {{"content-type", "application/xml"}}};
+  }
   const auto identity = substituted_identity.empty() ? headers.at("Authorization").substr(7) : substituted_identity;
   // The partner KMS answers as well (a Migration KMS of a key management client, TS 33.180 clause 5.3.1.3), with the
   // home KMS in its KmsCertCache; it is down while partner_down is set.
@@ -156,6 +208,60 @@ int main() {
       reject([&] { alice.make_pck("sip:bob@example.org", "https://kms.other.example.org"); });
     }
     bob.provision("sip:bob@example.org");
+    // TS 33.180 clause 5.3.2 and annex D.2.2 ("based on the UserUri and the InK or TrK"): the key management client of
+    // the user's MCData ID signs its init and certcache requests, which name the token's user, with that user's keys
+    // and its KeyProvision request with the MCData ID's; the External KMSs are known to it as well.
+    {
+      const auto folder = std::filesystem::temp_directory_path() / ("test-key-client-" + std::to_string(getpid()));
+      std::filesystem::create_directory(folder);
+      const auto held = [&](char digit, int id) {
+        const auto file = folder / std::string(1, digit);
+        std::ofstream(file) << std::string(64, digit) << '\n';
+        std::filesystem::permissions(file, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+        return nlohmann::json{{"trk", {{"file", file.string()}, {"id", id}}},
+                              {"ink", {{"file", file.string()}, {"id", id + 1}}}};
+      };
+      shared_keys = {{"transport_keys",
+                      {{"sip:alice@example.org", held('1', 10)}, {"sip:alice-data@example.org", held('2', 20)}}}};
+      auto keyed = config;
+      keyed["transport_keys"] = shared_keys["transport_keys"];
+      std::vector<std::string> warnings;
+      mcx::KeyClient data(http, keyed, "sip:alice-data@example.org", "sip:alice@example.org");
+      data.set_warning_handler([&](std::string_view text) { warnings.emplace_back(text); });
+      data.provision("sip:alice@example.org");
+      check(signed_requests == std::vector<std::string>{"init sip:alice@example.org", "keyp sip:alice-data@example.org",
+                                                        "cert sip:alice@example.org"},
+            "each KMS request signed with the keys of the user it names");
+      check(data.knows_kms("https://kms.partner.example.org") && warnings.empty(),
+            "External KMS known to the MCData ID's key management client");
+      shared_keys = nullptr;
+      std::filesystem::remove_all(folder);
+    }
+    // TS 33.180 annex B.12 ("no client requests shall be made using the expired token"): the keys of the next key
+    // period are fetched with the renewed token, which set_access_token gives without a KMS request.
+    {
+      const auto next_period = [] {
+        for (const auto period = now() / 4; now() / 4 == period;)
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      };
+      auto short_period = config;
+      short_period["kms_uri"] = "https://kms.brief.example.org";
+      mcx::KeyClient renewed(http, short_period, "sip:alice@example.org");
+      next_period();
+      brief_token = "first";
+      renewed.provision("first");
+      const auto requests = brief_requests;
+      brief_token = "second";
+      renewed.set_access_token("second");
+      check(brief_requests == requests, "a renewed token alone asks the KMS for nothing");
+      next_period();
+      renewed.make_csk("sip:bob@example.org");
+      check(brief_requests > requests, "the keys of the new key period fetched with the renewed token");
+      brief_token = "third";
+      next_period();
+      reject([&] { renewed.make_csk("sip:bob@example.org"); });
+      reject([&] { renewed.set_access_token(""); });
+    }
     // TS 33.180 annex D.2.4: the plain "keyprov" form for the token's identity, the subdirectory for another of the
     // user's MC service IDs; the option must be a boolean.
     {
@@ -193,6 +299,7 @@ int main() {
                             "3gpp:mc:ptt_key_management_service");
     check(token_grants == 1 && server.knows_kms("https://kms.example.org"), "server provisioned with its own token");
     reject([&] { server.provision("sip:mcptt@example.org"); });
+    reject([&] { server.set_access_token("sip:mcptt@example.org"); });
     server.make_csk("sip:bob@example.org");
     check(token_grants == 1, "token reused while valid");
     auto [csk, wire] = alice.make_csk("sip:bob@example.org");
@@ -288,6 +395,13 @@ int main() {
         mcx::keying::create_mikey(authority.public_parameters, gms, "sip:bob@example.org", ahead, &profile);
     auto ahead_xml = mcx::keying::gktp_document_xml("sip:group@example.org", "126", ahead_data, now() + 30);
     check(bob.open_group(gms.uri, "sip:group@example.org", ahead_xml).csb_id == 126, "GMK ahead of its activation");
+    // TS 33.180 clause 5.7.3: the GMK of a group the user left is dropped; the GMS may give the same one again (the
+    // user is back), but no older one.
+    bob.forget_group("sip:unknown@example.org");
+    bob.forget_group("sip:group@example.org");
+    reject([&] { bob.open_group(gms.uri, "sip:group@example.org", next_xml); });
+    check(bob.open_group(gms.uri, "sip:group@example.org", ahead_xml).csb_id == 126, "the same GMK given again");
+    check(bob.open_group(gms.uri, "sip:group@example.org", ahead_xml).csb_id == 126, "and repeated");
     // A current signature cannot make expired CSK properties usable.
     auto alice_identity = mcx::keying::issue(authority, "sip:alice@example.org", now());
     auto expired_csk = csk;

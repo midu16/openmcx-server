@@ -107,6 +107,8 @@ void stable_group_context() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.4.7 step 1: the receiver looks the master key and salt up by the MKI: a packet that names the
+// replaced CSK is refused, one that names the new CSK opens.
 // TS 33.180 clauses 9.4.6 and 9.4.7: floor control protected with SRTCP keys derived from the CSK. A
 // repeated CSK keeps the outbound SRTCP index and the replay state; an altered packet is rejected; a new CSK
 // starts a new context; an unprotected packet is rejected.
@@ -234,6 +236,8 @@ void next_group_key_waits() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 7.5.2 step 1: the receiver looks the master key and salt up by the MKI (the transmitted ROC:
+// test_security.cpp).
 // TS 33.180 clauses 5.7.1 and 7.4.2: during a re-key the receiver opens a packet under the GMK its MKI names, any
 // held GMK of the selected one's MC group IDs: the sender's packets under the old GMK after the receiver took the new
 // one, and under a new GMK still ahead of its Activation time at the receiver (annex E.6.4 bounds transmission only).

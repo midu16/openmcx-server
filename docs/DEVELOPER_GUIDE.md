@@ -655,6 +655,12 @@ OpenMCS applies TS 33.180 in four layers. Where each applies in the request pipe
   `csk_replaced_grace_s` (30 s, `receiving_csk`). The labs `csk-renewal` and `csk-renewal-integrity` run with a
   two-minute key period (the KMS's `security.kms_key_period_seconds`, fixture flag `--kms-key-period`) and cover the
   three services.
+- **Access token of the key client.** The user's `KeyClient` fetches its identity keys again at the end of the key
+  period; a client gives it each renewed access token (`KeyClient::set_access_token`, TS 33.180 annex B.12). The lab
+  `token-key-renewal` ends a key period after the first tokens have expired, with transport keys.
+- **SPK and CS-ID.** Floor control between servers under the SPK uses CS-ID 6, transmission control CS-ID 8 (TS 33.180
+  clauses 9.4.5 and 9.4.6, table E.1.3-1; `configured_peer`). The MCVideo servers of a split system are updated
+  together: one with CS-ID 6 for MCVideo, as before 2026-12-14, does not open the other's packets.
 - **Wire profile.** TS 33.180 annex E.6 leaves the Key Parameters IEI unassigned; the protected labs use an explicitly
   configured value (`--key-parameters-iei 0x79` in `tools/regress.py`). See the [limitations](LIMITATIONS.md).
 
