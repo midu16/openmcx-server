@@ -45,6 +45,9 @@ def main():
         parser.error('this scenario requires a separate test project')
     cli = [str(ROOT / '.cache/deps/docker-compose-linux-x86_64'), '-p', args.project, '-f', str(args.compose.resolve())]
     generated = args.compose.resolve().parent / 'generated'
+    # Over TLS the captured SIP is encrypted: the check of the offers needs a --debug-sip lab.
+    compose = json.loads(args.compose.read_text())
+    sip_on_wire = '--disable-tls' in compose['services']['client-a']['command']
     configs = {role: json.loads((generated / f'{role}.json').read_text()) for role in ROLES}
     group = configs['client-a']['mcptt']['group_id']
     entry = next(item for item in json.loads((generated / 'site.json').read_text())['groups'] if item['id'] == group)
@@ -161,9 +164,12 @@ def main():
         longest = max((len(packet) - 12 for packet in speech), default=0)
         observations.update(speech_packets=len(speech), longest_payload=longest)
         check('FP-04 the speech is clear RTP', len(speech) >= 200 and longest <= 63, (len(speech), longest))
-        offers = [message for message in capture.split(sip) if message.startswith('INVITE sip:') and 'm=audio' in message]
-        check('FP-04 the offers have clear audio',
-              offers and all(re.search(r'm=audio \d+ RTP/AVP ', offer) for offer in offers) and 'RTP/SAVP' not in sip, len(offers))
+        if sip_on_wire:
+            offers = [message for message in capture.split(sip) if message.startswith('INVITE sip:') and 'm=audio' in message]
+            check('FP-04 the offers have clear audio',
+                  offers and all(re.search(r'm=audio \d+ RTP/AVP ', offer) for offer in offers) and 'RTP/SAVP' not in sip, len(offers))
+        else:
+            observations['sip_wire_checks'] = 'skipped: SIP over TLS'
         result['passed'] = True
     except (AssertionError, RuntimeError, ValueError, subprocess.SubprocessError, KeyError) as error:
         result['error'] = str(error)

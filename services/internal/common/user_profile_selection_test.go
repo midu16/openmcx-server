@@ -5,7 +5,9 @@
 package common
 
 import (
+	"encoding/json"
 	"encoding/xml"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -143,7 +145,7 @@ func TestFurtherProfileInSubscription(test *testing.T) {
 	for name, want := range map[string]string{"mcptt-user-profile-2.xml": documentETag([]byte(second)), "mcptt-user-profile-5.xml": ""} {
 		request := httptest.NewRequest(http.MethodGet, "/internal/configuration-document?"+url.Values{"auid": {mcpttProfileAUID},
 			"xui": {alicePTT}, "document": {name}}.Encode(), nil)
-		request.SetBasicAuth(run.cfg.ServerClientID, run.cfg.ServerSecret)
+		asNetworkEntity(request, run.cfg.ServerClientID, run.cfg.ServerSecret, testServerIdentity)
 		rr := httptest.NewRecorder()
 		run.cms.ServeHTTP(rr, request)
 		body := rr.Body.String()
@@ -167,5 +169,55 @@ func TestPreselectedIndicationConforms(test *testing.T) {
 	}
 	if err != nil {
 		test.Fatal(err)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clauses 9.3.2.12, 10.3.2.12 and 7.4.2.12: the subscription function gets the entity tag of the MCVideo
+// and MCData user profiles and of the location user configuration document, the latter under each MC service ID of
+// the user; and follows a change of a document.
+func TestOtherUsagesInSubscription(test *testing.T) {
+	run := newCMSTest(test, mcvideoConfig(mcdataLocationConfig(testConfig())))
+	location := locationConfigAUID + "/users/%s/location-user-config-1.xml"
+	tag := func(auid, xui, name string) (int, map[string]string) {
+		rr := httptest.NewRecorder()
+		run.cms.ServeHTTP(rr, internalRequest(run.cfg, "/internal/configuration-document?"+url.Values{"auid": {auid},
+			"xui": {xui}, "document": {name}, "reader": {alicePTT}}.Encode()))
+		reply := map[string]string{}
+		_ = json.Unmarshal(rr.Body.Bytes(), &reply)
+		return rr.Code, reply
+	}
+	for _, tc := range []struct{ auid, xui, name, path string }{
+		{mcvideoProfileAUID, aliceVideo, "mcvideo-user-profile-1.xml", mcvideoProfileAUID + "/users/" + aliceVideo + "/mcvideo-user-profile-1.xml"},
+		{mcdataProfileAUID, aliceData, "mcdata-user-profile-1.xml", mcdataProfileAUID + "/users/" + aliceData + "/mcdata-user-profile-1.xml"},
+		{locationConfigAUID, alicePTT, "location-user-config-1.xml", fmt.Sprintf(location, alicePTT)},
+		{locationConfigAUID, aliceVideo, "location-user-config-1.xml", fmt.Sprintf(location, alicePTT)},
+		{locationConfigAUID, aliceData, "location-user-config-1.xml", fmt.Sprintf(location, alicePTT)},
+	} {
+		served := run.want(200, "GET", tc.path, run.alice, "", "")
+		code, reply := tag(tc.auid, tc.xui, tc.name)
+		if code != 200 || reply["document"] != tc.name || reply["document_etag"] != documentETag([]byte(served)) {
+			test.Fatalf("%s %s: %d %v", tc.auid, tc.xui, code, reply)
+		}
+	}
+	// A document of no user is not found.
+	for _, auid := range []string{mcvideoProfileAUID, mcdataProfileAUID, locationConfigAUID} {
+		if code, _ := tag(auid, "sip:nobody@mcx.test", "x.xml"); code != 404 {
+			test.Fatalf("%s of nobody: %d", auid, code)
+		}
+	}
+	// A deleted document is not found (the subscription function then notifies its deletion), a stored one has the
+	// entity tag of its content.
+	for _, path := range []string{mcvideoProfileAUID + "/users/" + aliceVideo + "/mcvideo-user-profile-1.xml", fmt.Sprintf(location, aliceData)} {
+		auid, xui, name := strings.Split(path, "/")[0], strings.Split(path, "/")[2], strings.Split(path, "/")[3]
+		document := run.want(200, "GET", path, run.alice, "", "")
+		run.want(200, "DELETE", path, run.bob, "", "")
+		if code, _ := tag(auid, xui, name); code != 404 {
+			test.Fatalf("deleted %s: %d", path, code)
+		}
+		run.want(201, "PUT", path, run.bob, document, map[string]string{mcvideoProfileAUID: mcvideoProfileMIME, locationConfigAUID: locationConfigMIME}[auid])
+		if code, reply := tag(auid, xui, name); code != 200 || reply["document_etag"] != documentETag([]byte(document)) {
+			test.Fatalf("stored %s: %d %v", path, code, reply)
+		}
 	}
 }

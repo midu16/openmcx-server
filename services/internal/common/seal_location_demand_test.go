@@ -69,7 +69,7 @@ func TestSealTriggersAndDemand(test *testing.T) {
 			httpRequest.Header.Set("Authorization", "Bearer "+token)
 		}
 		if internal {
-			httpRequest.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+			asNetworkEntity(httpRequest, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		}
 		if body != "" {
 			httpRequest.Header.Set("Content-Type", sealLocationMIME)

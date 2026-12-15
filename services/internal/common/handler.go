@@ -128,6 +128,17 @@ func NewHandlerWithKeys(role Role, cfg Config, signingKey *rsa.PrivateKey, verif
 	for _, opt := range opts {
 		opt(svc)
 	}
+	if svc.serviceClient != nil {
+		// The MCData content server and message store send their requests to the other servers of this system as
+		// HTTP clients in a network entity (TS 24.482 annex A.2.1.3).
+		transport, err := cfg.NetworkEntityTransport(role, svc.serviceClient.Transport)
+		if err != nil {
+			return nil, err
+		}
+		client := *svc.serviceClient
+		client.Transport = transport
+		svc.serviceClient = &client
+	}
 	if role == RoleIDMS {
 		var err error
 		if svc.refresh, err = newRefreshStore(dataDir); err != nil {

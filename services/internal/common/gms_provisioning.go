@@ -46,7 +46,7 @@ type provisionedGroup struct {
 // Helper: listProvisionedGroups gives every group with its version, so that MCX Admin sees
 // what users changed by XCAP (slice D3). A configured group never changed is version 0.
 func (svc *service) listProvisionedGroups(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
+	if !svc.requireServerCredentials(writer, request) {
 		return
 	}
 	svc.groupDocs.mu.Lock()
@@ -82,7 +82,7 @@ func (svc *service) listProvisionedGroups(writer http.ResponseWriter, request *h
 // TS 24.481 clause 6.3.4.3 (as for a group document update): provisionGroup creates or replaces a group, ?id=<group
 // ID>. An unchanged group is not a new version, so writing every group again notifies no one.
 func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
+	if !svc.requireServerCredentials(writer, request) {
 		return
 	}
 	id := request.URL.Query().Get("id")
@@ -155,7 +155,7 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 // TS 24.481 clause 6.3.5.3 (as for a group document deletion): deprovisionGroup deletes a group, ?id=<group ID>;
 // deleting a missing group succeeds.
 func (svc *service) deprovisionGroup(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
+	if !svc.requireServerCredentials(writer, request) {
 		return
 	}
 	id := request.URL.Query().Get("id")

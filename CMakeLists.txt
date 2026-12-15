@@ -235,6 +235,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/server/parts/served_users.cpp
         src/server/parts/service_config_client.cpp
         src/server/parts/settings_subscriptions.cpp
+        src/server/parts/subscription_protection.cpp
         src/server/parts/message_parts.cpp)
     target_include_directories(mcx_service_parts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
     target_link_libraries(mcx_service_parts PUBLIC mcx_sip)
@@ -355,7 +356,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         # reSIProcate looks for TLS certificates in $HOME/.sipCerts and logs when it is missing.
         set_tests_properties(sip_tls sip_tcp PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}")
         # The service profiles (include/mcx/service.hpp) and the service parts (src/server/parts).
-        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client)
+        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client subscription_protection)
             add_executable(test_${component} tests/test_${component}.cpp)
             target_link_libraries(test_${component} PRIVATE mcx_service_parts)
             add_test(NAME ${component} COMMAND test_${component})

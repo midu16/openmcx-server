@@ -43,6 +43,10 @@ TLS12_CIPHERS = (
 )
 # The protected server port of an IMS AKA client (TS 33.203 clause 7.1: not 5060 or 5061).
 AKA_PROTECTED_SERVER_PORT = 5064
+# TS 24.482 annex A.2.1.3 items 1 and 2 (A.2.2.3): the FQDN and port of the HTTP proxy for trusted entities, the
+# listener of mcx-http-proxy for the MC servers and the MCData content server and message store
+# (docker/compose/compose.yaml).
+TRUSTED_HTTP_PROXY = "https://http-proxy:9443"
 
 
 # The tables of Kamailio's presence and pua modules (schema versions of Kamailio 6.1.4, which the modules check at
@@ -257,6 +261,8 @@ def save_mcdata_server(save, name, servers, mcdata_service, service, endpoints, 
                 **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                 "client_id": site["server_client_id"],
                 "secret": site["server_secret"],
+                # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                "http_proxy": TRUSTED_HTTP_PROXY,
             },
             "mcdata": {
                 "service_uri": mcdata_service,
@@ -613,6 +619,8 @@ def main():
         },
         "mcdata_service": {"max_data_size_fd_bytes": 8388608, "service_uri": mcdata_service},
         "mcvideo_service": {"service_uri": mcvideo_service},
+        # TS 24.482 annex A.2.1.3: the home HTTP proxy of the MCData content server and message store.
+        "http_proxy": TRUSTED_HTTP_PROXY,
     }
     save("site.json", site)
     save(
@@ -624,6 +632,11 @@ def main():
                 "msgstore": message_store,
                 "notification": notification_server,
             },
+            # TS 24.482 annex A.2.2.3: the trusted entities' credentials (the servers' client credentials) on the listener
+            # for trusted entities, and the authority under which the servers are at path prefixes of the proxy.
+            "server_client_id": site["server_client_id"],
+            "server_secret": site["server_secret"],
+            "public_authorities": ["http-proxy:8443"],
             # The own MC service provider's servers by the authority of their URIs (A.2.2.2 step 3).
             **(
                 {
@@ -716,6 +729,8 @@ TLS_CA = "/config/tls/ca.crt";
                     **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                     "client_id": site["server_client_id"],
                     "secret": site["server_secret"],
+                    # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                    "http_proxy": TRUSTED_HTTP_PROXY,
                 },
                 mcptt={
                     "service_uri": service,
@@ -857,6 +872,8 @@ TLS_CA = "/config/tls/ca.crt";
                     **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                     "client_id": site["server_client_id"],
                     "secret": site["server_secret"],
+                    # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                    "http_proxy": TRUSTED_HTTP_PROXY,
                 },
                 "mcvideo": {
                     "service_uri": mcvideo_service,

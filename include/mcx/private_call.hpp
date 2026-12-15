@@ -230,6 +230,20 @@ inline bool private_policy_flag(const nlohmann::json &policy, const char *key) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.3.1 step 5 with TS 24.484 clause 8.3.2.7: whether the requesting user's ruleset lets a
+// private call transfer request go to the <mcptt-called-party-id> target: "transfer_any"
+// (<allow-call-transfer-to-any-user>, "false" when absent) allows any target; otherwise the target must be an entry of
+// "transfer_targets" (<AllowedMCPTTIdsForCallTransfer>, <AllowedTargetMCPTTIDList> in clause 8.3.2.7), or of
+// "transfer_alias_targets" (<AllowedFunctionalAliasesForCallTransfer>) when it is a functional alias.
+inline bool transfer_target_allowed(const nlohmann::json &policy, const std::string &target, bool functional_alias) {
+  if (private_policy_flag(policy, "transfer_any")) return true;
+  const char *list = functional_alias ? "transfer_alias_targets" : "transfer_targets";
+  if (target.empty() || !policy.is_object() || !policy.contains(list) || !policy.at(list).is_array()) return false;
+  const auto &entries = policy.at(list);
+  return std::find(entries.begin(), entries.end(), target) != entries.end();
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clauses 6.3.3.1.13.1 and 6.3.3.1.13.2: whether the flag allows the request and the target is a permitted
 // recipient: any recipient ("LocallyDetermined") or one of the listed ones ("UsePreConfigured").
 inline bool private_recipient_allowed(const nlohmann::json &policy, const char *allow, const char *list,

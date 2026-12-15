@@ -57,7 +57,8 @@ type UEInitConfig struct {
 	GMSURI                    string `json:"gms_uri,omitempty"`
 	IntegrityProtection       bool   `json:"integrity_protection,omitempty"`
 	ConfidentialityProtection bool   `json:"confidentiality_protection,omitempty"`
-	// <IPv6-Required> of the <...-Service-Details>.
+	// <IPv6-Required> of the <...-Service-Details>, those of the MC services and of the MC IDM service (TS 24.484 clause
+	// 7.2.2.7 items 9, 11, 13 and 14b)).
 	IPv6Required bool `json:"ipv6_required,omitempty"`
 }
 
@@ -142,6 +143,7 @@ type ueInitConfigXML struct {
 			MCPTT   *serviceDetailsXML `xml:"MCPTT-Service-Details,omitempty"`
 			MCVideo *serviceDetailsXML `xml:"MCVideo-Service-Details,omitempty"`
 			MCData  *serviceDetailsXML `xml:"MCData-Service-Details,omitempty"`
+			MCIdM   *idmDetailsXML     `xml:"MCIdM-Service-Details,omitempty"`
 		} `xml:"anyExt"`
 	} `xml:"on-network"`
 }
@@ -149,6 +151,14 @@ type ueInitConfigXML struct {
 type serviceDetailsXML struct {
 	IPv6Required bool   `xml:"IPv6-Required"`
 	ServerURI    string `xml:"Server-URI"`
+}
+
+// TS 24.484 clause 7.2.2.7 items 14b), 14c) and 14e): the <MCIdM-Service-Details>, with the <Idm-Client-Id> in its
+// <anyExt>.
+type idmDetailsXML struct {
+	IPv6Required bool   `xml:"IPv6-Required"`
+	ServerURI    string `xml:"Server-URI"`
+	ClientID     string `xml:"anyExt>Idm-Client-Id"`
 }
 
 // ------------------------------------------------------------------------------
@@ -165,7 +175,9 @@ func (svc *service) ueOwner(instanceID string) (User, bool) {
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 7.2.1.1: the CMS generates the MCS UE initial configuration document of a UE from the master
 // document, its <MCPTT-UE-id> set to the UE's ID, its <Default-user-profile> the one of the user the UE is provisioned
-// for. <group-creation-XUI> is the GMS XCAP root URI (TS 24.483 clause 8.2.9A).
+// for. <group-creation-XUI> is the GMS XCAP root URI (TS 24.483 clause 8.2.9A). The <MCIdM-Service-Details> (clause
+// 7.2.2.7 items 14b) to 14e)) name this system's IdMS: its issuer, which the IdMS endpoints are under, and the client ID
+// of the authorization request; no <PDUSessionType> (item 14d)), as for the MC services.
 func (svc *service) ueInitConfigDocument(instanceID string) ([]byte, error) {
 	conf := svc.cfg.UEInitConfig
 	if conf == nil {
@@ -215,6 +227,7 @@ func (svc *service) ueInitConfigDocument(instanceID string) ([]byte, error) {
 	}
 	on.AnyExt.MCPTT = details(svc.cfg.ServiceURI)
 	on.AnyExt.MCVideo, on.AnyExt.MCData = details(svc.cfg.MCVideoService.ServiceURI), details(svc.cfg.MCDataService.ServiceURI)
+	on.AnyExt.MCIdM = &idmDetailsXML{IPv6Required: conf.IPv6Required, ServerURI: issuer, ClientID: svc.cfg.OAuthClientID}
 	raw, _, err := marshalUEConfig(doc)
 	return raw, err
 }

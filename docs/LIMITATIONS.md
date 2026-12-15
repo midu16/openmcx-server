@@ -103,15 +103,43 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   ECCSI and SAKKE operation under that KMS (the ETSI test suite's reading where the KMS's keys are for the 32 octets,
   not a 3GPP rule; the Linux client's status file shows it as `key_management.uid_form`).
 - **Home HTTP proxy** (TS 24.482 annex A.2.1.2). With `<http-proxy>` configured, the Linux and Android clients send
-  their HTTP requests over a TLS tunnel to the proxy in absolute-form, the IdMS's directly. Not implemented, as the
-  texts leave them open (reported): mutual TLS tunnel authentication with a certificate (TS 24.484 clause 7.2.2.7 g)
-  gives the `<x509>` certificate but no private key) or with a pre-shared key (no PSK identity); a configuration that
-  asks for either is refused. The KMS requests stay direct: TS 24.482 A.2.1.2 sends every request but the IdMS's
+  their HTTP requests over a TLS tunnel to the proxy in absolute-form, the IdMS's directly.
+  - **One-way tunnel authentication only** (TS 24.482 annex A.2.1.2, step 5)). The clients authenticate the proxy by
+    its certificate; mutual TLS tunnel authentication is not implemented, as the texts leave it open (reported): with a
+    certificate, TS 24.484 clause 7.2.2.7 g) gives the `<x509>` certificate but no private key; with a pre-shared key,
+    no PSK identity. A configuration that asks for either is refused at activation. A proxy that requires mutual
+    authentication therefore cannot be used with OpenMCS clients.
+  - **HTTP/1.1 only through the proxy** (TS 24.482 annex A.2.1.1). Through the tunnel the clients send HTTP/1.1, so
+    their location management client has no HTTP/2 client role there (the Linux client's HTTP client asks libcurl for
+    HTTP/1.1 when a proxy is configured; the Android client's own HTTP client speaks HTTP/1.1 only). The proxy and the LMS
+    accept HTTP/2, so a third-party client that uses it works.
+
+  The KMS requests stay direct: TS 24.482 A.2.1.2 sends every request but the IdMS's
   through the proxy, TS 33.180 clause 5.3.2 lets the KMS be used without it, and no configuration item tells the UE
   which applies (reported). The Linux and Android clients' `security.kms_via_proxy` (off by default) sends them through the proxy,
   as the ETSI test system for TS 37.579 expects (that test system's reading, not a 3GPP rule), and then requires a
-  TrK for each MC service user (clause 5.3.2: "for public safety users the TrK shall be used"). The MC servers and the GMS reach the other servers directly, not through the proxy with
-  X-3GPP-Asserted-Identity (TS 24.482 annex A.2.1.3).
+  TrK for each MC service user (clause 5.3.2: "for public safety users the TrK shall be used").
+- **Network entities and the home HTTP proxy** (TS 24.482 annex A.2.1.3, A.2.2.3, A.2.3; TS 24.484 clause 6.2.3). The
+  MCPTT, MCVideo and MCData servers and the MCData content server and message store send their HTTP requests to the
+  GMS, CMS, LMS, KMS, IdMS and the MCData content server, message store and notification server through
+  `mcx-http-proxy`'s listener for trusted entities (`--trusted-listen`; `http_proxy` of their configuration, the lab's
+  `https://http-proxy:9443`), with X-3GPP-Asserted-Identity set to their public service identity (the MCData server's
+  for the content server and message store).
+  - The trust domain is proven by credentials, not by the network: the listener for trusted entities takes a request
+    only with the servers' client credentials in Proxy-Authorization (407 otherwise), and the HTTP servers take
+    X-3GPP-Asserted-Identity only with the same credentials in Authorization (HTTP Basic, passed on by the proxy) and
+    for one of the system's three service URIs (403 otherwise). TS 24.482 does not say how a server knows the header
+    field came from the trust domain; the servers are reachable from outside it, and the UE listener refuses the header
+    field (A.2.2.2 step 1). A third-party network entity needs those credentials.
+  - The MCData server reaches the message store directly (MCData-8, TS 33.180 clause 8.6.1.2: "does not pass through
+    the HTTP proxy"), against A.2.1.3's "all HTTP messages"; still with X-3GPP-Asserted-Identity.
+  - The GMS's own requests to the IdMS and KMS (its key management client, TS 33.180 clause 5.3.2: the KMS "may or may
+    not make use of the HTTP proxy") and the requests of the IdMS, CMS, LMS, GMS and Credential Service to MCX Admin
+    (not 3GPP) go directly. MCX Admin's requests to the GMS (group provisioning), IdMS and Credential Service carry the
+    servers' credentials only (not 3GPP interfaces); any other request to the GMS, CMS, LMS, KMS and the MCData
+    servers without a bearer access token or a trusted X-3GPP-Asserted-Identity gets 403 (A.2.3 step 1).
+  - The Helm chart does not configure the listener for trusted entities: there the servers send their requests
+    directly, with X-3GPP-Asserted-Identity and the credentials.
 - **CSK key download** (TS 24.379 and TS 24.281 clauses 7.3.7 and 7.2.5, TS 33.180 clauses 5.8 and 9.2.1.4). The
   MCPTT and MCVideo servers send it on the operator command `csk-download <MC service ID>` and to renew a CSK before
   its Expiry time (see "Key expiry and CSK renewal"); the MCData server does not send it, because TS 24.282 clause
@@ -807,7 +835,7 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   group document over XCAP and name themselves by their service URI (`X-3GPP-Asserted-Identity`, TS 24.482 annex A).
   - The GMS's authorized MCS server list (§6.2.5.1) is the three service URIs of its own system. It takes the header field
     only with the servers' client credentials (HTTP Basic), so a server of another vendor needs them too.
-  - The requests go to the GMS directly, not through an HTTP proxy as TS 24.482 annex A.2.1.3 has it.
+  - The requests go through the home HTTP proxy (see "Network entities and the home HTTP proxy").
   - The group keys, the list of temporary groups and the provisioning by MCX Admin still use private interfaces of the GMS.
   - The GMS and the servers have to be updated together: there is no `/internal/group` any more.
 - **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the

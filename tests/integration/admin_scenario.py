@@ -144,6 +144,7 @@ def main():
             site['server_client_id'],
             site['server_secret'],
             f'{site["endpoints"]["cms"]}/internal/user?mcptt_id={quote(mcptt_id)}',
+            site['service_uri'],
         )
 
     # ------------------------------------------------------------------------------
@@ -176,6 +177,7 @@ def main():
             site['server_client_id'],
             site['server_secret'],
             f'{site["endpoints"]["cms"]}/internal/user?mcptt_id={mcptt_id}',
+            site['service_uri'],
         )['status']
 
     # ------------------------------------------------------------------------------

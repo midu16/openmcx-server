@@ -462,7 +462,8 @@ struct ServiceCallSettings {
   std::optional<std::uint64_t> adhoc_hang_ms, adhoc_max_ms;
   // MCPTT <num-levels-priority-hierarchy>, 4 to 256 (TS 24.380 clause 14.3.3).
   std::optional<unsigned> priority_levels;
-  // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4").
+  // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4"),
+  // and the MBMS timers of <tc-timers-counters-R15> ("t300", "t301", "t303").
   std::map<std::string, std::uint64_t> transmission_timers;
 };
 

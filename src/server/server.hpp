@@ -56,6 +56,7 @@
 #include "parts/peers.hpp"
 #include "parts/program.hpp"
 #include "parts/served_users.hpp"
+#include "parts/subscription_protection.hpp"
 #include "parts/settings_subscriptions.hpp"
 #include "group_session.hpp"
 #include "parts/task_queue.hpp"
@@ -1971,10 +1972,6 @@ protected:
     std::string last_control;
     std::uint64_t last_control_ms = 0;
   };
-  struct MbmsTimers {
-    std::uint64_t t15 = 30000, t16 = 500, t17 = 200;
-    unsigned c17 = 3;
-  };
 
   [[nodiscard]] SubchannelMessage mbms_message(SubchannelMessageType type, const MbmsConversation &conversation) const;
 
@@ -1993,7 +1990,8 @@ protected:
   bool mbms_control(Leg &leg, const std::string &kind,
                     const std::function<std::vector<std::uint8_t>(std::uint32_t, std::uint16_t)> &encode);
 
-  MbmsTimers mbms_timers_;
+  // The timers of the MBMS conversations as the service configuration document sets them now (mcx::mbms_timers).
+  MbmsTimers mbms_timers() const { return mcx::mbms_timers(svc_.name, service_config_); }
   std::map<std::string, MbmsConversation> mbms_conversations_;
 
   // TS 24.380 clause 13 and TS 33.180 clause 9.2.2 and annex H: the MSCCK of the subchannel control messages and the
@@ -2364,6 +2362,19 @@ protected:
   static bool csk_in_subscribe(const SipMessage &message);
 
   std::optional<bool> subscription_protection(const std::string &dialog) const;
+  // TS 24.484 clause 6.3.13.3.2.2 and TS 24.481 clause 6.3.13.3.2.2 (identity hiding): the CSKs of the initial
+  // SUBSCRIBEs, by dialog (parts/subscription_protection.hpp), and the protection counted.
+  SubscriptionCsks subscription_csks_;
+  SubscriptionProtectionCounts subscription_protection_counts_;
+  [[nodiscard]] SubscriptionProtectionRules subscription_rules() const;
+  // TS 24.484 clause 6.3.13.3.2.2 steps a) and b), re-SUBSCRIBE step a): a client's SUBSCRIBE (xcap-diff) with the CSK
+  // in an application/mikey body, or in the dialog of a subscription that has one, opened under that CSK; nothing
+  // for any other message.
+  std::optional<std::vector<BodyPart>> open_hidden_subscription(const SipTransmission &transmission,
+                                                                const std::vector<BodyPart> &parts);
+  // Step c) with steps a) and b): whether the CSK of the request's initial SUBSCRIBE, if any, is the authenticated
+  // identity's own.
+  [[nodiscard]] bool hiding_csk_owned(const SipMessage &message, const std::string &identity) const;
   // RFC 6665 section 4.2.1.2: a refresh (or end) of a group or configuration document subscription in its dialog;
   // a resource list in it is the modified list of group documents (TS 24.481 clauses 6.3.13.2.1, 6.3.13.2.2).
   bool refresh_document_subscription(const SipMessage &message, SipResponse &response);

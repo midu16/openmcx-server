@@ -30,7 +30,10 @@ func TestUEInitConfigGenerated(test *testing.T) {
 		"<T101>1<", "<T103>9<", "<T104>1<", "<T132>2<", `<HPLMN PLMN="999-70"><service><MCPTT-to-con-ref>`, "<GMS-URI>sip:gms@mcx.test<",
 		"<idms-auth-endpoint>" + cfg.Issuer + "/authorize<", "<CMS-XCAP-root-URI>" + cfg.Endpoints.CMS + "/xcap-root<",
 		"<gms>https://proxy.mcx.test/gms<", "<GMS-XCAP-root-URI>https://proxy.mcx.test/gms/xcap-root<",
-		"<mutual-authentication>false<", "<MCPTT-Service-Details><IPv6-Required>false</IPv6-Required><Server-URI>" + cfg.ServiceURI} {
+		"<mutual-authentication>false<", "<MCPTT-Service-Details><IPv6-Required>false</IPv6-Required><Server-URI>" + cfg.ServiceURI,
+		// Clause 7.2.2.7 items 14b), 14c) and 14e).
+		"<MCIdM-Service-Details><IPv6-Required>false</IPv6-Required><Server-URI>" + cfg.Issuer + "</Server-URI><anyExt><Idm-Client-Id>" +
+			cfg.OAuthClientID + "</Idm-Client-Id></anyExt></MCIdM-Service-Details>"} {
 		if !strings.Contains(generated, want) {
 			test.Errorf("without %s: %s", want, generated)
 		}
@@ -57,6 +60,14 @@ func TestUEInitConfigGenerated(test *testing.T) {
 	}
 	if code := tag("sip:carol@mcx.test", testUE); code != http.StatusForbidden {
 		test.Errorf("another user's subscription: %d", code)
+	}
+
+	// Clause 7.2.2.7 items 9 and 14b): a site that requires IPv6 says so for the MC IDM service too.
+	cfg.UEInitConfig.IPv6Required = true
+	run = newCMSTest(test, cfg)
+	if got := run.want(200, "GET", initPath(testUE), run.alice, "", ""); !strings.Contains(got,
+		"<MCIdM-Service-Details><IPv6-Required>true<") || !strings.Contains(got, "<MCPTT-Service-Details><IPv6-Required>true<") {
+		test.Errorf("IPv6 required: %s", got)
 	}
 
 	cfg.Users[0].UEs, cfg.Users[1].UEs = nil, []string{testUE}

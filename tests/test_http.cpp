@@ -338,6 +338,8 @@ void address_map_and_pin() {
 // certificate names proxy.test), the TLS tunnel is checked against the proxy's FQDN and not against the target's,
 // https and http targets both go through it, and the request line carries the target URI in absolute-form with the
 // target's authority in Host; a proxy URI with more than FQDN and port, and a target that is no http(s) URI, are refused.
+// TS 24.482 annex A.2.1.3: the HTTP client in a network entity also sends X-3GPP-Asserted-Identity (its identity in
+// double quotes) and the proxy's credentials in Proxy-Authorization.
 void home_http_proxy() {
   const std::string dir = "/tmp/mcx-test-proxy-" + std::to_string(getpid());
   const std::string make = server_pki(dir, "proxy.test");
@@ -388,7 +390,10 @@ void home_http_proxy() {
     mcx::HttpClient recorded(dir + "/ca.pem", {.connect_ms = 1000, .total_ms = 1500},
                              {{"proxy.test:443", "127.0.0.1:" + recording}}, mcx::HttpTrust::configured,
                              dir + "/crl.pem");
-    recorded.use_proxy("https://proxy.test");
+    // TS 24.482 annex A.2.1.3: as the HTTP client in a network entity, through its home HTTP proxy.
+    recorded.as_network_entity("sip:mcptt@mcx.test", "https://proxy.test", "server", "secret");
+    expect_rejected("an identity with a double quote",
+                    [&] { mcx::HttpClient(dir + "/ca.pem").as_network_entity("sip:\"x", "", "", ""); });
     expect_rejected("an answer from the recording server",
                     [&] { recorded.request("GET", "https://kms.test:8443/keymanagement/identity/v1/init?x=1"); });
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
@@ -404,6 +409,9 @@ void home_http_proxy() {
       throw std::runtime_error("request line not in absolute-form: " + received.substr(0, 120));
     if (received.find("\r\nHost: kms.test:8443\r\n") == received.npos || received.find("Host: proxy.test") != received.npos)
       throw std::runtime_error("Host is not the target's authority: " + received.substr(0, 300));
+    if (received.find("\r\nX-3GPP-Asserted-Identity: \"sip:mcptt@mcx.test\"\r\n") == received.npos ||
+        received.find("\r\nProxy-Authorization: Basic c2VydmVyOnNlY3JldA==\r\n") == received.npos)
+      throw std::runtime_error("no X-3GPP-Asserted-Identity or Proxy-Authorization: " + received.substr(0, 400));
   } catch (...) {
     stop();
     throw;

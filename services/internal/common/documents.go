@@ -134,9 +134,11 @@ func (svc *service) routesCMS(mux *http.ServeMux) {
 // identity of the sender of the request.
 func (svc *service) authenticateBearer(writer http.ResponseWriter, request *http.Request) (TokenClaims, bool) {
 	value := request.Header.Get("Authorization")
-	if value == "" {
-		// TS 24.482 annex A.2.3 step 1: no bearer access token: 403, with the challenge RFC 6750 section 3 requires
-		// ("MUST include the HTTP WWW-Authenticate response header field") and no error code (section 3.1).
+	if scheme, _, _ := strings.Cut(value, " "); !strings.EqualFold(scheme, "Bearer") {
+		// TS 24.482 annex A.2.3 step 1: no Authorization header field "with the "Bearer" authentication scheme" (none,
+		// or another scheme such as the servers' HTTP Basic credentials without X-3GPP-Asserted-Identity): 403, with
+		// the challenge RFC 6750 section 3 requires ("MUST include the HTTP WWW-Authenticate response header field")
+		// and no error code (section 3.1).
 		writer.Header().Set("WWW-Authenticate", bearerChallenge)
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "no_identity"})
 		return TokenClaims{}, false
@@ -637,8 +639,9 @@ func writeDocument(writer http.ResponseWriter, request *http.Request, raw []byte
 }
 
 // ------------------------------------------------------------------------------
-// Helper: whether a request of the internal interface carries the server client credentials (HTTP Basic).
-func (svc *service) internalAuthorized(request *http.Request) bool {
+// Helper: whether a request carries the server client credentials (HTTP Basic): the MCX Admin integration (not 3GPP)
+// and, with X-3GPP-Asserted-Identity, a network entity of this system (internalAuthorized).
+func (svc *service) serverCredentials(request *http.Request) bool {
 	username, password, ok := request.BasicAuth()
 	if !ok || len(username) != len(svc.cfg.ServerClientID) || len(password) != len(svc.cfg.ServerSecret) {
 		return false
@@ -659,18 +662,46 @@ func (cfg Config) authorizedMCSServers() []string {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.482 annex A.2.3: the sender of a request for a group document: the user of its bearer access token, else the
-// MCS server its X-3GPP-Asserted-Identity header field names (server). Any client of the GMS could send that header
-// field: it is taken only with the credentials of this system's servers, and for an identity of the authorized MCS
-// server list; otherwise the answer is 403.
+// TS 24.482 annex A.2.3 step 3: the sender of a request without a bearer access token: "the URI in the
+// X-3GPP-Asserted-Identity header field" (TS 24.109: the URI in double quotes), one only. The header field is the
+// assertion of a network entity of the trust domain, which reaches this server through the HTTP proxy for trusted
+// entities (annex A.2.2.3); as this server is reachable from outside the trust domain too, the header field is taken
+// only with the servers' client credentials (HTTP Basic, which the proxy passes on and no UE holds), and for one of
+// this system's MC service servers, whose public service identities make the authorized MCS server lists (TS 24.481
+// clause 6.2.5.1, TS 24.484 clause 6.2.4.1); the MCData content server and message store name themselves by the
+// MCData server's.
+func (svc *service) assertedSender(request *http.Request) (string, bool) {
+	asserted := request.Header.Values(assertedIdentityHeader)
+	if len(asserted) != 1 {
+		return "", false
+	}
+	identity := strings.Trim(strings.TrimSpace(asserted[0]), `"`)
+	if _, bearer := bearerToken(request.Header.Get("Authorization")); bearer || !svc.serverCredentials(request) ||
+		!slices.Contains(svc.cfg.authorizedMCSServers(), identity) {
+		return "", false
+	}
+	return identity, true
+}
+
+// ------------------------------------------------------------------------------
+// Helper: whether a request comes from a network entity of this system (assertedSender): the internal interface of
+// the MC service servers and the MCData content server and message store.
+func (svc *service) internalAuthorized(request *http.Request) bool {
+	_, ok := svc.assertedSender(request)
+	return ok
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 6.2.5.1 with TS 24.482 annex A.2.3: the sender of a request for a group document: the user of its
+// bearer access token (step 2), else the MCS server its X-3GPP-Asserted-Identity header field names (step 3, server;
+// assertedSender); otherwise the answer is 403 (step 1, or an identity this GMS does not trust).
 func (svc *service) groupReader(writer http.ResponseWriter, request *http.Request) (claims TokenClaims, server, ok bool) {
 	asserted := request.Header.Values(assertedIdentityHeader)
 	if _, bearer := bearerToken(request.Header.Get("Authorization")); bearer || len(asserted) == 0 {
 		claims, ok = svc.authenticateBearer(writer, request)
 		return claims, false, ok
 	}
-	identity := strings.Trim(strings.TrimSpace(asserted[0]), `"`)
-	if len(asserted) > 1 || !svc.internalAuthorized(request) || !slices.Contains(svc.cfg.authorizedMCSServers(), identity) {
+	if !svc.internalAuthorized(request) {
 		writeJSON(writer, http.StatusForbidden, map[string]string{"error": "not_an_authorized_mcs_server"})
 		return TokenClaims{}, false, false
 	}
@@ -678,9 +709,21 @@ func (svc *service) groupReader(writer http.ResponseWriter, request *http.Reques
 }
 
 // ------------------------------------------------------------------------------
-// Helper: answers 401 to a request of the internal interface without the server client credentials.
+// TS 24.482 annex A.2.3: a request of the internal interface, which serves this system's network entities only: one
+// without a bearer access token and without X-3GPP-Asserted-Identity is rejected with 403 (step 1), as is one whose
+// sender is not such an entity (a user's token, step 2 b), or an identity not asserted by a trusted entity).
 func (svc *service) requireInternal(writer http.ResponseWriter, request *http.Request) bool {
 	if svc.internalAuthorized(request) {
+		return true
+	}
+	writeJSON(writer, http.StatusForbidden, map[string]string{"error": "not_a_network_entity"})
+	return false
+}
+
+// ------------------------------------------------------------------------------
+// Not 3GPP (MCX Admin integration): a request of MCX Admin, with the server client credentials; 401 otherwise.
+func (svc *service) requireServerCredentials(writer http.ResponseWriter, request *http.Request) bool {
+	if svc.serverCredentials(request) {
 		return true
 	}
 	writer.Header().Set("WWW-Authenticate", `Basic realm="mcx-internal"`)

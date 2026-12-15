@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace mcx {
@@ -65,6 +66,15 @@ public:
   // and port, RFC 9110 section 4.2.2 default port 443): every request of this client then goes over a TLS tunnel to
   // the proxy, checked against the proxy's FQDN, in absolute-form (RFC 9112 section 3.2.2). Empty: direct requests.
   void use_proxy(const std::string &proxy_uri);
+  // TS 24.482 annex A.2.1.3: the HTTP client in a network entity (an MC server): every request carries the
+  // X-3GPP-Asserted-Identity header field with the entity's identity (a public service identity), unless the caller
+  // gives one; proxy_uri, when not empty, is the home HTTP proxy (items 1 and 2: the HTTP proxy for trusted entities,
+  // annex A.2.2.3), as use_proxy, whose Proxy-Authorization (RFC 9110 section 11.7.2) holds the trusted entities'
+  // credentials (proxy_user, proxy_password: HTTP Basic, RFC 7617). The servers of direct ("host:port" of their URIs)
+  // are reached without the proxy: the MCData message store, as TS 33.180 clause 8.6.1.2 wants MCData-8 ("a direct
+  // connection ... does not pass through the HTTP proxy").
+  void as_network_entity(const std::string &identity, const std::string &proxy_uri, const std::string &proxy_user,
+                         const std::string &proxy_password, const std::vector<std::string> &direct = {});
 
 private:
   std::string ca_;
@@ -73,6 +83,10 @@ private:
   HttpTrust trust_;
   std::string crl_file_;
   std::string proxy_;
+  // as_network_entity: the X-3GPP-Asserted-Identity value and the Proxy-Authorization value.
+  std::string asserted_identity_;
+  std::string proxy_authorization_;
+  std::vector<std::string> direct_;
 };
 
 //------------------------------------------------------------------------------
@@ -161,10 +175,16 @@ std::map<std::string, std::string> html_form_fields(const HtmlForm &form, const 
 std::string resolve_https_reference(const std::string &base, const std::string &reference);
 
 //------------------------------------------------------------------------------
+// TS 24.482 clause 6.2.1 step 1) of the HTTP 200 (OK): "prompt the MC service user for their username and
+// password". Called with the configured user name (empty without one); returns the user name and the password.
+using CredentialPrompt = std::function<std::pair<std::string, std::string>(const std::string &username)>;
+
+//------------------------------------------------------------------------------
 // TS 24.482 clause 6.2.1 and TS 33.180 annex B.4.2: the authorization code grant with the user's password; the result
 // holds the tokens, the verified ID token's "claims", its "nonce" and, from an IdMS that issues one, the
-// "refresh_token".
-nlohmann::json oidc_login(const HttpClient &http, const nlohmann::json &cfg);
+// "refresh_token". With a prompt, the user name and password are asked once the IdMS has answered the Authentication
+// Request; without one, they are the configured "username" and "password".
+nlohmann::json oidc_login(const HttpClient &http, const nlohmann::json &cfg, const CredentialPrompt &prompt = {});
 
 //------------------------------------------------------------------------------
 // TS 33.180 annex B.5 (RFC 6749 section 6): the refresh token grant, new tokens without the password. IdMS refusing

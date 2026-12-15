@@ -43,6 +43,7 @@ func applyProfile(user User, doc profileXML) User {
 	private.CallbackCancel = rights["allow-cancel-private-call-call-back"]
 	private.RemoteInit = rights["allow-request-remote-init-private-call"]
 	private.Transfer = rights["allow-call-transfer"]
+	private.TransferAny = rights["allow-call-transfer-to-any-user"]
 	private.ForwardManual = rights["allow-call-forward-manual-input"]
 	private.AllowForwarding = rights["allow-call-forwarding"]
 	private.IncomingAny = rights["allow-to-receive-private-call-from-any-user"]
@@ -74,6 +75,8 @@ func applyProfile(user User, doc profileXML) User {
 		if on.AnyExt != nil {
 			private.IncomingFrom = on.AnyExt.IncomingList.uris()
 			on.AnyExt.forwarding(private)
+			private.TransferTargets = on.AnyExt.TransferTargets.uris()
+			private.TransferAliasTargets = on.AnyExt.TransferAliasTargets.uris()
 		}
 		if alert := on.EmergencyAlert; alert != nil && alert.Entry.EntryInfo == "LocallyDetermined" {
 			private.AlertAny = true
@@ -449,6 +452,7 @@ func applyMCVideoProfile(configured map[string]any, doc mcvideoProfileXML, kms s
 		call := rights.PrivateCall
 		call.FirstToAnswer, call.Callback, call.CallbackCancel = old.FirstToAnswer, old.Callback, old.CallbackCancel
 		call.RemoteInit, call.Transfer, call.ForwardManual = old.RemoteInit, old.Transfer, old.ForwardManual
+		call.TransferAny, call.TransferTargets, call.TransferAliasTargets = old.TransferAny, old.TransferTargets, old.TransferAliasTargets
 		call.AllowForwarding, call.ForwardingOn, call.ForwardingCondition = old.AllowForwarding, old.ForwardingOn, old.ForwardingCondition
 		call.ForwardingTarget, call.ForwardToFunctionalAlias = old.ForwardingTarget, old.ForwardToFunctionalAlias
 		call.NoAnswerTimeout = old.NoAnswerTimeout

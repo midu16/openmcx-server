@@ -878,7 +878,8 @@ bool McServer::token_config_subscribe(const SipMessage &message, SipResponse &re
     if (!subscribed_groups(part.body).empty()) return false;
     const auto configuration = subscribed_configuration(part.body);
     if (configuration.empty()) return false;
-    // A body this server cannot read here (identity hiding needs the CSK the authorisation brings) goes on as before.
+    // A body this server cannot read here goes on as before (one protected for identity hiding was opened with the CSK
+    // of its application/mikey body before, open_hidden_subscription).
     std::string token;
     try {
       token = message_info(message, svc_).access_token;
@@ -1021,7 +1022,7 @@ void McServer::key_subscribe(const SipMessage &message, const User &user, SipRes
   const auto claims = tokens_.verify(info.access_token, svc_);
   if (!claims || claims->value(svc_.id_claim, "") != user.id ||
       (openmcx_token(*claims) && claims->value("mc_client_id", "") != user.client) ||
-      !key_member(group_profile(info.request_uri), user.id)) {
+      !key_member(group_profile(info.request_uri), user.id) || !hiding_csk_owned(message, user.id)) {
     response.status_code = 403;
     return;
   }

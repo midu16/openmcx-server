@@ -100,7 +100,7 @@ func TestContentServerStoresAndServesFiles(test *testing.T) {
 	// The MCData server lists and removes the file (TS 24.282 clause 12.4.2.2).
 	rr = httptest.NewRecorder()
 	listing := httptest.NewRequest(http.MethodGet, "/internal/files", nil)
-	listing.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(listing, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, listing)
 	var files struct {
 		Files []StoredFile `json:"files"`
@@ -111,7 +111,7 @@ func TestContentServerStoresAndServesFiles(test *testing.T) {
 	}
 	rr = httptest.NewRecorder()
 	removal := httptest.NewRequest(http.MethodDelete, "/internal/files/"+files.Files[0].ID, nil)
-	removal.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(removal, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, removal)
 	if rr.Code != http.StatusOK {
 		test.Fatalf("delete status=%d body=%s", rr.Code, rr.Body.String())

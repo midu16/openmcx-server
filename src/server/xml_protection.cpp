@@ -185,6 +185,9 @@ void McServer::send_csk_download(const std::string &id, bool renewal) {
 // CSK the client replaces in the meantime (its own upload in a service authorisation, TS 24.379 clause 7.2.2 step 3)
 // is renewed in its turn.
 void McServer::csk_renewal_tick(std::uint64_t now) {
+  // The CSKs of subscriptions with identity hiding go with their subscriptions (subscription_csks_).
+  subscription_csks_.purge([this](const std::string &dialog) { return subscription_protection(dialog).has_value(); },
+                           now);
   if (!keys_ || !xml_protection() || now < csk_renewal_checked_ms_ + csk_renewal_check_ms) return;
   csk_renewal_checked_ms_ = now;
   std::uint64_t lead = default_csk_renewal_lead_s;
@@ -239,8 +242,11 @@ std::vector<BodyPart> McServer::protect_outgoing(const SipTransmission &transmis
   // that subscription's security context, not the service configuration document (subscription_protection).
   if (const auto hiding = subscription_protection(transmission.call_id)) {
     if (!*hiding) return parts;
-    throw std::runtime_error("subscription with identity hiding (CSK in the initial SUBSCRIBE): not supported, the "
-                             "protection it requires cannot be applied");
+    // TS 24.484 clause 6.3.13.3.2.2 (TS 24.481 likewise): under the CSK of the initial SUBSCRIBE; without it (past its
+    // Expiry time, TS 33.180 annex E.6.10) nothing is sent, never in the clear.
+    const auto key = subscription_csks_.key(transmission.call_id, static_cast<std::uint64_t>(std::time(nullptr)));
+    if (!key) throw std::runtime_error("no usable CSK of the subscription with identity hiding");
+    return protect_subscription_parts(std::move(parts), *key, subscription_rules(), subscription_protection_counts_);
   }
   const bool to_client = transmission.address == core_address_;
   const auto peer = to_client ? std::string() : peer_at(transmission.address);
@@ -291,9 +297,10 @@ bool McServer::csk_in_subscribe(const SipMessage &message) {
 // of these procedures: whether that protection applies (identity hiding). An MCS server's group document subscription
 // (TS 24.481 clause 6.3.13.3.2.3) has no protection step: "the GMS shall act as a notifier according to IETF RFC 5875",
 // so its NOTIFYs are sent without a client's key (false). Nothing for any other dialog, whose protection is decided
-// as before. Identity hiding is not
-// supported yet: with it protection applies, and protect_outgoing then refuses (no key it could use), never clear.
-// The GMK in a GKTP document stays protected by its own MIKEY-SAKKE I_MESSAGE (TS 33.180 clause 5.7) either way.
+// as before. With identity hiding the protection is applied under the CSK of the initial SUBSCRIBE
+// (subscription_csks_, protect_outgoing), whatever the service configuration document enables: the clause makes it
+// depend on the CSK received only. The GMK in a GKTP document stays protected by its own MIKEY-SAKKE I_MESSAGE
+// (TS 33.180 clause 5.7) either way.
 std::optional<bool> McServer::subscription_protection(const std::string &dialog) const {
   if (dialog.empty()) return std::nullopt;
   if (const auto found = config_subscriptions_.find(dialog); found != config_subscriptions_.end())
@@ -303,6 +310,68 @@ std::optional<bool> McServer::subscription_protection(const std::string &dialog)
   if (const auto found = key_subscriptions_.find(dialog); found != key_subscriptions_.end())
     return found->second.identity_hiding;
   return std::nullopt;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 4.8 and clause 6.6.3.1: what the MCPTT server protects, for the subscriptions with identity hiding.
+SubscriptionProtectionRules McServer::subscription_rules() const {
+  return {[this](const std::string &type) { return mcptt_xml_part(type); }, &mcptt_xml_profile(), signed_mime,
+          signed_ns};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.13.3.2.2 (TS 24.481 clause 6.3.13.3.2.2 likewise for the GMS): "a) if an <EncryptedData> XML tag
+// is included in the application/vnd.3gpp.mcptt-info+xml MIME body and the CSK is received in an application/mikey
+// MIME body of the initial SIP SUBSCRIBE request, shall decrypt the application/vnd.3gpp.mcptt-info+xml MIME body;
+// b) [the same for] the application/resource-lists+xml MIME body", and for a re-SUBSCRIBE "a) if an <EncryptedData> XML
+// tag is included in the application/resource-lists+xml MIME body of the received SIP re-SUBSCRIBE request and the CSK
+// was received in an application/mikey MIME body of the initial SIP SUBSCRIBE request, shall decrypt" it. The client
+// protects them with "the confidentiality protection procedures and integrity protection procedures defined in 3GPP TS
+// 24.379" (clause 6.3.13.2.2 steps d) 1) and c)), so the signatures are verified first (TS 24.379 clause 6.6.1.4). The
+// CSK of an initial SUBSCRIBE (one whose dialog is no subscription yet) is accepted as a CSK upload (TS 33.180 clause
+// 5.4, KeyClient::accept_csk) and held for the dialog; a failure is the request's protection error (403 with warning
+// 139 or 140, refuse_unprotectable). Step c) then checks the CSK is the authenticated identity's (hiding_csk_owned).
+std::optional<std::vector<BodyPart>> McServer::open_hidden_subscription(const SipTransmission &transmission,
+                                                                        const std::vector<BodyPart> &parts) {
+  if (transmission.response || transmission.method != "SUBSCRIBE" || transmission.address != core_address_ ||
+      get_header(transmission.headers, "Event") != "xcap-diff")
+    return std::nullopt;
+  const auto unix_now = static_cast<std::uint64_t>(std::time(nullptr));
+  // In the dialog of a subscription: only one whose initial SUBSCRIBE carried the CSK.
+  if (subscription_protection(transmission.call_id)) {
+    if (!subscription_csks_.holds(transmission.call_id)) return std::nullopt;
+    const auto key = subscription_csks_.key(transmission.call_id, unix_now);
+    if (!key) throw std::runtime_error("140 the CSK of the subscription is past its Expiry time");
+    return open_subscription_parts(parts, *key, subscription_rules(), subscription_protection_counts_);
+  }
+  const auto mikey = std::find_if(parts.begin(), parts.end(),
+                                  [](const BodyPart &part) { return part.content_type == "application/mikey"; });
+  if (mikey == parts.end()) return std::nullopt;
+  if (!keys_) throw std::runtime_error("140 no key management to accept the CSK of the SUBSCRIBE");
+  xmlsec::Key key;
+  try {
+    key = subscription_csks_.accept(
+        transmission.call_id, mikey->body,
+        [this](std::string_view encoded) {
+          auto initiator = KeyClient::initiator(encoded);
+          auto csk = keys_->accept_csk(initiator, encoded);
+          return std::make_pair(std::move(csk), std::move(initiator));
+        },
+        monotonic_ms());
+  } catch (const std::exception &error) {
+    throw std::runtime_error(std::string("140 the CSK of the SUBSCRIBE: ") + error.what());
+  }
+  event("subscription_csk_accepted", {{"dialog", transmission.call_id}, {"csk_id", key.id}, {"user_id", key.user}});
+  return open_subscription_parts(parts, key, subscription_rules(), subscription_protection_counts_);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.13.3.2.2 step c) ("shall use the originating MCPTT ID as an authenticated identity") with steps
+// a) and b): the CSK that protected the request is the one the authenticated identity signed (its I_MESSAGE's
+// initiator, TS 33.180 clause 5.4), as a CSK uploaded in a service authorisation must be (bind_authorized_user).
+bool McServer::hiding_csk_owned(const SipMessage &message, const std::string &identity) const {
+  if (!csk_in_subscribe(message)) return true;
+  return subscription_csks_.owner(message.dialog_id) == identity;
 }
 
 //------------------------------------------------------------------------------
@@ -324,6 +393,7 @@ std::optional<xmlsec::Key> McServer::key_by_id(const SipTransmission &transmissi
 // TS 24.379 clause 6.6.1.4: verify the integrity of the XML bodies of a received SIP request or response, then
 // decrypt their confidentiality protected content, before any other procedure.
 std::vector<BodyPart> McServer::protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
+  if (auto opened = open_hidden_subscription(transmission, parts)) return std::move(*opened);
   const bool uploads = std::any_of(parts.begin(), parts.end(),
                                    [](const BodyPart &part) { return part.content_type == "application/mikey"; });
   // TS 24.379 clause 6.6.1.4 step 1: integrity first. The service authorisation's own CSK is checked

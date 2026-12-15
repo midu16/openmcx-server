@@ -84,6 +84,39 @@ int main() {
     check(parse_gktp_document(gktp_document_xml("sip:g@example.org", "key2", mikey, now + 3600), "sip:g@example.org") ==
               mikey,
           "GKTP ahead of its activation time");
+    {
+      // TS 24.481 clause 7.7.2 p1 a), b), p2 a): the GMS's MCS GKTP document has <group> as its root, one
+      // <list-service> with the "uri" of the group; a reader refuses another root, a second <list-service> and a
+      // <list-service> without "uri".
+      const std::string poc = "urn:oma:xml:poc:list-service";
+      check(group.find("<group xmlns=\"" + poc + "\"") != std::string::npos &&
+                group.find("<list-service uri=\"sip:g@example.org\">") != std::string::npos &&
+                group.find("<list-service", group.find("<list-service") + 1) == std::string::npos,
+            "GKTP document root, list-service and uri");
+      auto root = group;
+      root.replace(root.find("<group "), 7, "<other ");
+      root.replace(root.rfind("</group>"), 8, "</other>");
+      rejects([&] { parse_gktp_document(root, "sip:g@example.org"); });
+      const auto start = group.find("<list-service"), end = group.rfind("</list-service>") + 15;
+      auto twice = group;
+      twice.insert(end, group.substr(start, end - start));
+      rejects([&] { parse_gktp_document(twice, "sip:g@example.org"); });
+      auto nameless = group;
+      nameless.replace(nameless.find(" uri=\"sip:g@example.org\""), 24, "");
+      rejects([&] { parse_gktp_document(nameless, "sip:g@example.org"); });
+      // TS 24.481 clause 7.7.8 p1, p2, p3: an unknown element with "must-understand" "true" makes the document
+      // ignored; one without it, and an unknown attribute, are ignored and the GMK still read.
+      auto extended = group;
+      extended.insert(extended.find("<mgktp:GKTPs>"), "<x:new xmlns:x=\"urn:example:new\" must-understand=\"true\"/>");
+      rejects([&] { parse_gktp_document(extended, "sip:g@example.org"); });
+      extended = group;
+      extended.insert(extended.find("<mgktp:GKTPs>"), "<x:new xmlns:x=\"urn:example:new\"><x:more/></x:new>");
+      check(parse_gktp_document(extended, "sip:g@example.org") == mikey, "unknown GKTP element not ignored");
+      extended = group;
+      extended.insert(extended.find("<mgktp:GKTP ") + 12, "x:unknown=\"1\" xmlns:x=\"urn:example:new\" ");
+      extended.insert(extended.find("<mgktp:GKTPs") + 12, " other=\"2\"");
+      check(parse_gktp_document(extended, "sip:g@example.org") == mikey, "unknown GKTP attribute not ignored");
+    }
     check(gktp_selector("sip:g@example.org").find("org.3gpp.MCPTT-GKTP/global/byGroupID/sip:g@example.org/~~/") ==
               0,
           "standard GKTP selector");

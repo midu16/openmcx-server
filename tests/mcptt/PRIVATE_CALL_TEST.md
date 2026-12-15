@@ -40,6 +40,7 @@ The CMS serves the private-call subset of the TS 24.484 `<ruleset>` as `private_
 | `callback`, `callback_cancel` | `<allow-request-private-call-call-back>`, `<allow-cancel-private-call-call-back>` | 403 `151` / `152` |
 | `remote_init` | `<allow-request-remote-init-private-call>` | 403 `158` |
 | `transfer` | `<allow-call-transfer>` (the requester must be in an established private call with the transferred user) | 403 `170` |
+| `transfer_any`, `transfer_targets`, `transfer_alias_targets` | `<allow-call-transfer-to-any-user>`; `<AllowedMCPTTIdsForCallTransfer>` and `<AllowedFunctionalAliasesForCallTransfer>` entries in the `<anyExt>` of `<OnNetwork>` (TS 24.484 §8.3.2.7; TS 24.379 §11.1.8.3.1 step 5): without `transfer_any` a transfer goes only to a listed target | 403 `170` |
 | `forward_manual` | `<allow-call-fwd-manual-any>` (the requester must have the forwarded call ringing) | 403 `173` |
 | `allow_forwarding`, `forwarding_on`, `forwarding_condition`, `forwarding_target`, `forward_to_functional_alias` (callee) | `<allow-call-forwarding>` (ruleset), `<call-forwarding-on>`, `<call-forwarding-condition>` (`immediate` or `no-answer`), `<call-forwarding-target>`, `<forward-to-functional-alias>` (TS 24.484 §8.3.2.7) | With both flags true: `immediate` answers the caller 480 `175 call is forwarded` and sends a forward request; `no-answer` does so after TNP1, or at once for an unregistered callee. 403 `174 maximum number of allowed forwardings exceeded` when the call's `<forwarding-immediate-list>` has `max_immediate_forwardings` entries (immediate) or its `<forwarding-other-list>` has an entry (no answer) |
 | `forward_no_answer_timeout_ms` (callee) | `<call-forwarding-no-answer-timeout>` (TNP1, default 20000) | |
@@ -98,7 +99,9 @@ Over debug TCP SIP the run also captures at the MCPTT server and checks the capt
 `tests/integration/verify_private_call.py`, which reassembles TCP/5060 itself and does not need tshark.
 
 The `--private-services` option adds client-d's forwarding on no answer to client-a with a 3 s TNP1, and a user
-`offline` that never registers and forwards to client-a on no answer; client-a may call client-d. client-b, the
+`offline` that never registers and forwards to client-a on no answer; client-a may call client-d. client-a may
+transfer to client-b, client-d and the unknown user of PS-06b only (`transfer_targets`), client-c to any user
+(`transfer_any`). client-b, the
 transferred user of PS-06 to PS-08, has `<allow-force-auto-answer>`: its call to the transfer target carries
 Priv-Answer-Mode with the transferred call's value (§11.1.1.2.1.1 14A a)), which the participating function refuses
 with 403/143 without that right (§11.1.1.3.1.1 step 18 b)).
@@ -136,6 +139,7 @@ with 403/143 without that right (§11.1.1.3.1.1 step 18 b)).
 | PS-04, PS-05 | Remotely initiated call: the remote user calls the requested target and the requester is told of success; unauthorised request → 403/158 |
 | PS-04a | Remotely initiated private call with `<ric-app-level-priority>` mcptt.6: the remote user's call is placed, and the server accepts its Resource-Priority for that call |
 | PS-06, PS-06b, PS-07 | Transfer: the transferred user keeps its call with the requester while it calls the target, ends up in a call with the target, and the requester is told of success and leaves; a failed transfer leaves the requester and the transferred user in their call; unauthorised transfer → 403/170 |
+| PS-07a, PS-07b | `<allow-call-transfer-to-any-user>` (TS 24.484 §8.3.2.7 p186): client-a, without it, transferring to a target not on its `<AllowedMCPTTIdsForCallTransfer>` → 403/170 and the call goes on; client-c, with it "true", transfers client-b to client-a, on no list |
 | PS-08 | Manual forwarding: the ringing callee forwards, the caller gets 480/175, reaches the target, and the forwarding user is told of success |
 | PS-09 | Immediate forwarding: 480/175, the forwarding user is never rung, and the caller reaches the forwarding target |
 | PS-10 | Client-side profile enforcement: a client with enforcement on refuses a call-back its downloaded `<ruleset>` does not grant, and nothing reaches the target |

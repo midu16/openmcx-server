@@ -244,7 +244,7 @@ func (store *credentialStore) set(ctx context.Context, username, domain, passwor
 // Only MCX Admin, with the server client credentials, may ask; the answer carries no credential. Each action is
 // idempotent.
 func (svc *service) changeSIPCredential(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
+	if !svc.requireServerCredentials(writer, request) {
 		return
 	}
 	login, action := request.PathValue("login"), request.PathValue("action")

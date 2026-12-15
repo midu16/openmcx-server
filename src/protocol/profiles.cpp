@@ -769,12 +769,20 @@ ServiceCallSettings parse_service_call_settings(std::string_view xml) {
                                                                     {"T4-transmission-granted", "t4"}};
   static const std::pair<const char *, const char *> counters[] = {{"C2-transmission-idle", "c2"},
                                                                    {"C4-transmission-granted", "c4"}};
+  static const std::pair<const char *, const char *> mbms_durations[] = {
+      {"T300-transmission", "t300"}, {"T301-map-group-to-bearer", "t301"}, {"T303-unmap-group-to-bearer", "t303"}};
   for (auto ext = on->children; ext; ext = ext->next) {
     if (!is(ext, "anyExt", ns)) continue;
     if (auto adhoc = unique_child(ext, "adhoc-group-call", ns, false)) {
       out.adhoc_hang_ms = duration(adhoc, "hang-time");
       out.adhoc_max_ms = duration(adhoc, "max-duration-of-call");
     }
+    // TS 24.484 clause 9.4.2.3 tc-timers-counters-R15Type: the MBMS timers T300, T301 and T303 (TS 24.581 table
+    // 11.1.4-1), xs:duration.
+    if (auto mbms =
+            ns == service_config_namespaces[1] ? unique_child(ext, "tc-timers-counters-R15", ns, false) : nullptr)
+      for (const auto &[element, name] : mbms_durations)
+        if (const auto value = duration(mbms, element)) out.transmission_timers[name] = *value;
     auto timers = ns == service_config_namespaces[1] ? unique_child(ext, "tc-timers-counters-R14", ns, false) : nullptr;
     if (!timers) continue;
     out.private_hang_ms = duration(timers, "private-call-hang-timer");

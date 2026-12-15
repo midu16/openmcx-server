@@ -62,10 +62,13 @@ McServer::followed_configuration(const std::string &identity, const std::vector<
         return false;
       }
     }
+    // The location user configuration document is the same document under each MC service ID of the user (clause
+    // 7.4.1.2).
+    const bool location = document.auid == "org.3gpp.mcs.location-user-config";
     const auto *claim = document.auid.starts_with("org.3gpp.mcvideo.")  ? "mcvideo_id"
                         : document.auid.starts_with("org.3gpp.mcdata.") ? "mcdata_id"
                                                                         : nullptr;
-    if (!claim) return false;
+    if (!claim && !location) return false;
     if (!user) {
       try {
         user = internal("cms", std::string("/internal/user?") + svc_.id_claim + "=" + url_encode(identity));
@@ -73,6 +76,9 @@ McServer::followed_configuration(const std::string &identity, const std::vector<
         user = Json::object();
       }
     }
+    if (location)
+      return user->value("mcvideo_id", std::string{}) == document.xui ||
+             user->value("mcdata_id", std::string{}) == document.xui;
     return user->value(claim, std::string{}) == document.xui;
   };
   for (const auto &document : documents) {
@@ -106,6 +112,11 @@ SipResponse McServer::config_subscribe(const SipMessage &message, const std::str
   sub.subscriber = identity;
   sub.sip = asserted_identity(message);
   sub.identity_hiding = csk_in_subscribe(message);
+  // Identity hiding (steps a) and b)): the CSK is the authenticated identity's own (hiding_csk_owned).
+  if (!hiding_csk_owned(message, identity)) {
+    response.status_code = 403;
+    return response;
+  }
   sub.expires = std::time(nullptr) + static_cast<std::int64_t>(*expires);
   sub.etags = followed_configuration(identity, documents, nullptr);
   if (sub.etags.empty()) {
@@ -144,7 +155,11 @@ SipResponse McServer::server_config_subscribe(const SipMessage &message, const s
     response.status_code = 404;
     return response;
   }
-  return config_subscribe(message, identity, {ConfigDocument{*auid, {}, service_config_document_name(*auid)}});
+  response = config_subscribe(message, identity, {ConfigDocument{*auid, {}, service_config_document_name(*auid)}});
+  // TS 24.484 clause 6.3.13.2.3 p3 a): the Request-URI of the MCS server's re-SUBSCRIBE, the remote target of the
+  // dialog, is the subscription function's Contact.
+  if (response.status_code == 200) response.contact_uri = config_subscription_contact(psi, *auid);
+  return response;
 }
 
 //------------------------------------------------------------------------------

@@ -16,6 +16,7 @@
 #include <curl/curl.h>
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/objects.h>
@@ -37,6 +38,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace mcx {
 namespace {
@@ -266,6 +268,30 @@ void HttpClient::use_proxy(const std::string &proxy_uri) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.482 annex A.2.1.3 with TS 24.109: the identity in double quotes; RFC 9110 section 11.7.2 with RFC 7617 section
+// 2: Proxy-Authorization "Basic" with base64 (RFC 4648 section 4, padded) of user-id ":" password.
+void HttpClient::as_network_entity(const std::string &identity, const std::string &proxy_uri,
+                                   const std::string &proxy_user, const std::string &proxy_password,
+                                   const std::vector<std::string> &direct) {
+  if (identity.empty() || identity.find_first_of("\"\r\n") != std::string::npos)
+    throw std::invalid_argument("network entity: an identity URI required");
+  if (proxy_user.find(':') != std::string::npos ||
+      (proxy_user + proxy_password).find_first_of("\r\n") != std::string::npos)
+    throw std::invalid_argument("network entity: invalid proxy credentials");
+  use_proxy(proxy_uri);
+  direct_.clear();
+  for (const auto &authority : direct) direct_.push_back(lower(authority));
+  asserted_identity_ = "\"" + identity + "\"";
+  proxy_authorization_.clear();
+  if (proxy_uri.empty() || proxy_user.empty()) return;
+  const auto credentials = proxy_user + ":" + proxy_password;
+  std::string encoded(4 * ((credentials.size() + 2) / 3), '\0');
+  EVP_EncodeBlock(reinterpret_cast<unsigned char *>(encoded.data()),
+                  reinterpret_cast<const unsigned char *>(credentials.data()), static_cast<int>(credentials.size()));
+  proxy_authorization_ = "Basic " + encoded;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.482 annex A.2.1.2: sends one HTTP request over TLS (server certificate and host name verified, no
 // redirects, bounded timeouts), with optional basic authentication and header fields. With a home HTTP proxy, the
 // TCP connection and the TLS tunnel go to the proxy ("shall check the home HTTP proxy FQDN against the server's
@@ -277,7 +303,10 @@ HttpResponse HttpClient::request(std::string_view method, const std::string &url
                                  const std::map<std::string, std::string> &headers, const std::string &user,
                                  const std::string &password) const {
   std::string target_host;
-  if (proxy_.empty()) {
+  // A server reached without the proxy (as_network_entity).
+  const auto direct = std::find(direct_.begin(), direct_.end(), lower(uri_authority(url))) != direct_.end();
+  const auto via_proxy = !proxy_.empty() && !direct;
+  if (!via_proxy) {
     if (!url.starts_with("https://")) throw std::invalid_argument("HTTPS required");
   } else {
     target_host = uri_authority(url);
@@ -289,7 +318,7 @@ HttpResponse HttpClient::request(std::string_view method, const std::string &url
   HttpResponse response;
   std::string verb(method);
 
-  if (proxy_.empty()) {
+  if (!via_proxy) {
     curl_easy_setopt(easy, CURLOPT_URL, url.c_str());
   } else {
     // libcurl connects to (and verifies) the URL's host: the proxy; the request line carries the target URI.
@@ -349,6 +378,14 @@ HttpResponse HttpClient::request(std::string_view method, const std::string &url
   }
   // RFC 9112 section 3.2: Host carries the target URI's authority (libcurl would send the proxy's).
   if (!target_host.empty()) list = curl_slist_append(list, ("Host: " + target_host).c_str());
+  // TS 24.482 annex A.2.1.3: "shall insert an X-3GPP-Asserted-Identity header field ... in the HTTP request"; and the
+  // credentials of the home HTTP proxy for trusted entities.
+  if (!asserted_identity_.empty() && std::none_of(headers.begin(), headers.end(), [](const auto &field) {
+        return lower(field.first) == "x-3gpp-asserted-identity";
+      }))
+    list = curl_slist_append(list, ("X-3GPP-Asserted-Identity: " + asserted_identity_).c_str());
+  if (via_proxy && !proxy_authorization_.empty())
+    list = curl_slist_append(list, ("Proxy-Authorization: " + proxy_authorization_).c_str());
   std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> holder(list, curl_slist_free_all);
   curl_easy_setopt(easy, CURLOPT_HTTPHEADER, list);
 
@@ -1025,14 +1062,24 @@ std::string cookie_header(const HttpResponse &response) {
 // with the user authentication form (table 5.3.2.3.2-5), the form posted to its action with the user name and
 // password (table 5.5.4.3-1, condition USERAUTH) and the cookies the page set, the 302 (Found) to the redirect URI
 // with the authorization code, and the code exchange. An IdMS that offers no form but the OpenMCS request ID (its
-// scripted login of OpenMCS 1.0.0) is answered with POST {issuer}/login.
-json oidc_login(const HttpClient &http, const json &cfg) {
+// scripted login of OpenMCS 1.0.0) is answered with POST {issuer}/login. With a prompt, the user is asked for the
+// user name and password when the IdMS's answer has come (TS 24.482 clause 6.2.1, step 1) of the HTTP 200 (OK)).
+json oidc_login(const HttpClient &http, const json &cfg, const CredentialPrompt &prompt) {
   const std::string issuer = cfg.at("issuer"), redirect = cfg.at("redirect_uri");
   const auto request = oidc_authorization_request(http, cfg);
   const std::string state = request.at("state"), url = request.at("url");
-  const std::string user = cfg.at("username"), password = cfg.at("password");
+  std::string user = cfg.value("username", std::string()), password = cfg.value("password", std::string());
   const auto page = http.request("GET", url, {}, {{"Accept", "text/html, application/json;q=0.5"}});
   const auto type = lower(page.headers.contains("content-type") ? page.headers.at("content-type") : "");
+
+  struct Wipe {
+    std::string &secret;
+
+    ~Wipe() { OPENSSL_cleanse(secret.data(), secret.size()); }
+  } wipe{password};
+
+  if (page.status == 200 && prompt) std::tie(user, password) = prompt(user);
+  if (user.empty() || password.empty()) throw std::runtime_error("no user name and password for the IdMS sign-in");
 
   HttpResponse login;
   if (page.status == 200 && type.starts_with("text/html")) {

@@ -130,7 +130,8 @@ def main():
         through = [r for r in CLIENTS if json.loads((generated / f'{r}.json').read_text())['security'].get('kms_via_proxy')]
         if through:
             run = subprocess.run(cli + ['logs', '--no-color', 'http-proxy'], capture_output=True, text=True, timeout=60)
-            asked = re.findall(r'HTTP POST https://kms:8443/keymanagement/identity/v1/(\S+) \| (\d+) \|', run.stdout)
+            # The clients' listener only ([http-proxy]); the MC servers' requests pass the one for trusted entities.
+            asked = re.findall(r'\[http-proxy\] HTTP POST https://kms:8443/keymanagement/identity/v1/(\S+) \| (\d+) \|', run.stdout)
             observations['kms_via_proxy'] = dict(clients=through, requests=asked)
             named = {role: sum(users[role] in unquote(path) and status == '200' for path, status in asked) for role in CLIENTS}
             if set(through) != set(PROTECTED) or any((count > 0) != (role in through) for role, count in named.items()):

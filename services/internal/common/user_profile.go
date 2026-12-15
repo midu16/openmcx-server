@@ -246,6 +246,32 @@ type profileEntryList struct {
 }
 
 // ------------------------------------------------------------------------------
+// Helper: the list of an <entry> per URI; none for no URIs.
+func newProfileEntryList(uris []string) *profileEntryList {
+	if len(uris) == 0 {
+		return nil
+	}
+	list := &profileEntryList{}
+	for _, uri := range uris {
+		list.Entries = append(list.Entries, profileEntry{URI: uri})
+	}
+	return list
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the URIs of the entries of a list.
+func (list *profileEntryList) uris() []string {
+	if list == nil {
+		return nil
+	}
+	var out []string
+	for _, entry := range list.Entries {
+		out = append(out, strings.TrimSpace(entry.URI))
+	}
+	return out
+}
+
+// ------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.3: profileAlert is the EmergencyAlertType: one <entry>.
 type profileAlert struct {
 	Entry profileEntry `xml:"entry"`
@@ -267,6 +293,11 @@ type profileOnNetworkExt struct {
 	ForwardingTarget    string `xml:"call-forwarding-target,omitempty"`
 	ForwardingOn        *bool  `xml:"call-forwarding-on,omitempty"`
 	ForwardToAlias      *bool  `xml:"forward-to-functional-alias,omitempty"`
+	// Items 10 g iv) and v): <AllowedMCPTTIdsForCallTransfer> and <AllowedFunctionalAliasesForCallTransfer>, the
+	// targets of a private call transfer without <allow-call-transfer-to-any-user> (TS 24.484 clause 8.3.2.7, TS
+	// 24.379 clause 11.1.8.3.1 step 5).
+	TransferTargets      *profileEntryList `xml:"AllowedMCPTTIdsForCallTransfer,omitempty"`
+	TransferAliasTargets *profileEntryList `xml:"AllowedFunctionalAliasesForCallTransfer,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -480,6 +511,7 @@ func profileRights(user User) []profileRight {
 		mcptt(private.CallbackCancel, "allow-cancel-private-call-call-back")
 		mcptt(private.RemoteInit, "allow-request-remote-init-private-call")
 		mcptt(private.Transfer, "allow-call-transfer")
+		mcptt(private.TransferAny, "allow-call-transfer-to-any-user")
 		mcptt(private.ForwardManual, "allow-call-forward-manual-input")
 		mcptt(private.AllowForwarding, "allow-call-forwarding")
 		mcptt(private.IncomingAny, "allow-to-receive-private-call-from-any-user")
@@ -673,6 +705,13 @@ func userProfileXML(user User) profileXML {
 				on.AnyExt = &profileOnNetworkExt{}
 			}
 			on.AnyExt.setForwarding(private)
+		}
+		if len(private.TransferTargets) > 0 || len(private.TransferAliasTargets) > 0 {
+			if on.AnyExt == nil {
+				on.AnyExt = &profileOnNetworkExt{}
+			}
+			on.AnyExt.TransferTargets = newProfileEntryList(private.TransferTargets)
+			on.AnyExt.TransferAliasTargets = newProfileEntryList(private.TransferAliasTargets)
 		}
 		if private.Emergency {
 			doc.Extension.EmergencyRecipients = recipients(private.EmergencyAny, private.EmergencyRecipients)

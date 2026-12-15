@@ -48,7 +48,8 @@ ROLES = OPTED_IN + ['client-d']
 MIN_PACKETS = 50
 # Packets client-c receives by multicast in burst 2 before it stops listening.
 BEFORE_FALLBACK = 60
-# T15 (Conversation) of the lab (tools/prepare-prearranged-test.py), in seconds.
+# T15 (Conversation) of the lab (tools/prepare-prearranged-test.py, in its service configuration document), in
+# seconds.
 T15 = 10
 
 
@@ -382,12 +383,24 @@ def main():
             checks.append('MS-09 MSCCK (tag 5) in the announcement and MuSiK (tag 6) downloaded to every user')
             result['protected_signalling'] = dict(mscck=server['mbms_mscck_id'], musik=server['mbms_musik_id'])
         result['floor_over_subchannel'] = control
+        # TS 24.484 clause 8.4.2.7 items 18) and 28) (req 24.484:8.4.2.7/p6/28)): T15 and C17 are those of the
+        # <fc-timers-counters> of the service configuration document (the lab's site service_config), which the
+        # server applies (its status); Unmap Group To Bearer goes once and then C17 times more (TS 24.380 clauses
+        # 10.2.3.6 and 10.2.3.8, released at the C17th expiry of T17, clause 10.2.3.9).
+        document = json.loads((generated / 'site.json').read_text())['service_config']['mcptt']['fc_timers_counters']
+        applied = status('mcptt-server').get('mbms_timers', {})
+        assert applied.get('c17') == document['c17'] and applied.get('t15_ms') == document['t15'], (applied, document)
         unmaps = status('mcptt-server').get('mbms_unmap_sent', 0)
         wait(
-            'MS-06 silence longer than T15: Unmap Group To Bearer, repeated C17 times, then released',
-            lambda: status('mcptt-server').get('mbms_unmap_sent', 0) >= unmaps + 4 and not conversation(),
+            f"MS-06 silence longer than T15: Unmap Group To Bearer, repeated C17 ({document['c17']}, the service "
+            'configuration document\'s) times, then released',
+            lambda: status('mcptt-server').get('mbms_unmap_sent', 0) >= unmaps + document['c17'] + 1
+            and not conversation(),
             T15 + 10,
         )
+        sent = status('mcptt-server').get('mbms_unmap_sent', 0) - unmaps
+        assert sent == document['c17'] + 1, f"{sent} Unmap Group To Bearer messages, C17 {document['c17']}"
+        result['unmap_group_to_bearer'] = dict(c17=document['c17'], sent=sent)
         wait(
             'MS-07 the clients left the subchannel and the server counts nobody listening',
             lambda: all(status(role).get('multicast_joined') == '' for role in ROLES) and not listening(),

@@ -109,7 +109,7 @@ func TestInternalConfigurationDocument(test *testing.T) {
 			"/xcap-root/org.3gpp.mcptt.service-config/global/service-config.xml"},
 	} {
 		request := httptest.NewRequest(http.MethodGet, "/internal/configuration-document?"+url.Values{"auid": {tc.auid}, "xui": {tc.xui}, "document": {tc.document}}.Encode(), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, request)
 		var answer map[string]string
@@ -124,7 +124,7 @@ func TestInternalConfigurationDocument(test *testing.T) {
 	}
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/internal/configuration-document?auid=org.3gpp.mcptt.service-config&document=service-config.xml", nil))
-	if rr.Code != http.StatusUnauthorized {
+	if rr.Code != http.StatusForbidden {
 		test.Fatalf("internal document without credentials: %d", rr.Code)
 	}
 }

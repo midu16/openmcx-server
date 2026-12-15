@@ -672,6 +672,9 @@ def service_configuration(fixture, documents_only=False):
     earlier = site.get('service_config', {}).get('mcptt', {})
     if 'max_immediate_forwardings' in earlier:
         mcptt['max_immediate_forwardings'] = earlier['max_immediate_forwardings']
+    # <fc-timers-counters> (TS 24.484 clause 8.4.2.7 items 12) to 32)) a lab set before (add_multicast: T15, C17).
+    if 'fc_timers_counters' in earlier:
+        mcptt['fc_timers_counters'] = earlier['fc_timers_counters']
     # The MCS UE initial configuration document (TS 24.484 clause 7.2.2.7 items 3, 7 and 8) gives the addresses the
     # clients use, which are those of the HTTP proxy where the lab has one.
     client = json.loads((generated / 'client-a.json').read_text())
@@ -851,11 +854,12 @@ def add_manual_only_caller(fixture):
 # ------------------------------------------------------------------------------
 def add_private_services(fixture):
     """Private call services (TS 24.379 clauses 11.1.5 to 11.1.9) on top of --private-call:
-    client-a may request call-backs, remotely initiated calls and transfers and
+    client-a may request call-backs, remotely initiated calls and transfers (to client-b, client-d and the unknown user
+    of PS-06b only: <AllowedMCPTTIdsForCallTransfer>, TS 24.484 clause 8.3.2.7) and
     forward manually; client-b may forward manually and force automatic commencement (the transferred user's
     call to the target carries Priv-Answer-Mode, TS 24.379 clause 11.1.1.2.1.1 14A a)); client-c forwards every
-    private call immediately to client-b, and may also call client-d (an announced
-    transfer target); client-d becomes callable and forwards
+    private call immediately to client-b, and may transfer to any user (<allow-call-transfer-to-any-user>); client-a
+    may also call client-d (an announced transfer target); client-d becomes callable and forwards
     to client-a on no answer after 3 s (TS 24.379 clause 6.3.2.5). The call forwarding settings are those of the
     MCPTT user profile (TS 24.484 clause 8.3.2.7): <allow-call-forwarding>, <call-forwarding-on>,
     <call-forwarding-condition>, <call-forwarding-target> and <call-forwarding-no-answer-timeout>. Three more users
@@ -881,6 +885,11 @@ def add_private_services(fixture):
         policy = user.setdefault('private_call', {})
         if user['mcptt_id'] == ids['client-a']:
             policy.update(callback=True, callback_cancel=True, remote_init=True, transfer=True, forward_manual=True)
+            # TS 24.379 clause 11.1.8.3.1 step 5: without <allow-call-transfer-to-any-user> only the targets of
+            # <AllowedMCPTTIdsForCallTransfer>: client-b and client-d (PS-06, PS-17, PS-18) and the unknown user of
+            # PS-06b; client-c is not one (PS-07a).
+            unknown = 'sip:nobody.mcptt@' + ids['client-d'].split('@', 1)[1]
+            policy['transfer_targets'] = [ids['client-b'], ids['client-d'], unknown]
             # client-a calls client-d to announce a transfer (TS 24.379 clause 11.1.8.2.3).
             policy['targets'] = sorted(set(policy.get('targets', [])) | {ids['client-d']})
         elif user['mcptt_id'] == ids['client-b']:
@@ -890,6 +899,8 @@ def add_private_services(fixture):
             policy.update(forward_manual=True, force_auto_answer=True)
         elif user['mcptt_id'] == ids['client-c']:
             policy.update(forwarding('immediate', ids['client-b']))
+            # TS 24.484 clause 8.3.2.7 p186: "true", a transfer to any user, here client-a, on no list (PS-07b).
+            policy.update(transfer=True, transfer_any=True)
         elif user['mcptt_id'] == ids['client-d']:
             policy.update(callable=True, **forwarding('no-answer', ids['client-a'], forward_no_answer_timeout_ms=3000))
     template = next(profile for profile in site['users'] if profile['mcptt_id'] == ids['client-d'])
@@ -1875,14 +1886,21 @@ def add_multicast(fixture, protected=False, mbs=False):
     """MBMS delivery of the prearranged group's media over a pre-activated MBMS bearer (TS 24.379 clause 14, TS 24.380
     clause 10; the BM-SC and the radio emulated on the lab network): the bearer is announced to the four users, whose
     clients have the emulated MBMS interface (the mbms block); client-d starts outside the bearer's service area, so it
-    keeps unicast. T15 is 10 s, so the scenario sees the conversation unmapped after a silence."""
+    keeps unicast. T15 is 10 s, so the scenario sees the conversation unmapped after a silence, and C17 4 (not the
+    default 3): both are the <fc-timers-counters> of the MCPTT service configuration document (TS 24.484 clause 8.4.2.7
+    items 18) and 28)), carried into it by service_configuration."""
     roles = ['client-a', 'client-b', 'client-c', 'client-d']
     configs = {role: json.loads((fixture / f'generated/{role}.json').read_text()) for role in roles}
     server_file = fixture / 'generated/mcptt-server.json'
     server = json.loads(server_file.read_text())
     # TS 24.379 clause 14.2.2: the bearer is announced to the four users; client-d is outside its service area.
     announced = [configs[role]['mcptt']['user_id'] for role in roles]
-    server['mcptt']['mbms'] = dict(users=announced, bearers=[MBMS_BEARER], bearer_announcement_ms=5000, t15_ms=10000)
+    server['mcptt']['mbms'] = dict(users=announced, bearers=[MBMS_BEARER], bearer_announcement_ms=5000)
+    site_file = fixture / 'generated/site.json'
+    site = json.loads(site_file.read_text())
+    timers = site.setdefault('service_config', {}).setdefault('mcptt', {}).setdefault('fc_timers_counters', {})
+    timers.update(t15=10000, c17=4)
+    site_file.write_text(json.dumps(site, indent=2) + '\n')
     # TS 24.380 clause 13: with key management (the protected labs) the subchannel control messages are protected with
     # an MSCCK and the multicast floor control with a MuSiK (TS 24.379 clauses 14.2.2.2 and 14.2.2.5).
     if protected:
@@ -2826,6 +2844,12 @@ def main():
         'configuration subscription before the service authorisation (TS 37.579-1 order)',
     )
     parser.add_argument(
+        '--cms-identity-hiding',
+        action='store_true',
+        help='With --protected: the clients\' configuration subscription with identity hiding (cms.identity_hiding, TS '
+        '24.484 6.3.13.2.2 p1 d)): the CSK in an application/mikey body, the mcptt-info and resource-lists protected',
+    )
+    parser.add_argument(
         '--protection-documents-only',
         action='store_true',
         help='Test aid: remove the local confidentiality_protection and integrity_protection switches from every '
@@ -3156,6 +3180,8 @@ def main():
     args = parser.parse_args()
     if args.designated_group and not args.priority:
         parser.error('--designated-group requires --priority')
+    if args.cms_identity_hiding and not args.protected:
+        parser.error('--cms-identity-hiding requires --protected (the CSK needs the KMS)')
     if (args.xml_protection or args.integrity_protection) and not args.protected:
         parser.error("--xml-protection and --integrity-protection require --protected")
     if args.xml_only and not (args.xml_protection or args.integrity_protection):
@@ -3783,6 +3809,14 @@ def main():
             path = fixture / f'generated/{role}.json'
             cfg = json.loads(path.read_text())
             cfg['mcptt']['documents_on_notify'] = True
+            path.write_text(json.dumps(cfg, indent=2) + '\n')
+    if args.cms_identity_hiding:
+        # TS 24.484 clause 6.3.13.2.2 p1 d): "if identity hiding is required" (no configuration item says when: a client
+        # setting, cms.identity_hiding).
+        for role in ('client-a', 'client-b', 'client-c', 'client-d'):
+            path = fixture / f'generated/{role}.json'
+            cfg = json.loads(path.read_text())
+            cfg.setdefault('cms', {})['identity_hiding'] = True
             path.write_text(json.dumps(cfg, indent=2) + '\n')
     if args.group_keys_expires is not None:
         # The Expires of the clients' GKTP subscriptions (local policy, subscriptions.group_keys_expires_s): a short

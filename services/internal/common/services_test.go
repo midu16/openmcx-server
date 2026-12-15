@@ -297,7 +297,7 @@ func TestCMSProfileUpdateByAdministrator(test *testing.T) {
 	internal := func() string {
 		rr := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodGet, "/internal/user-profile?mcptt_id="+url.QueryEscape("sip:bob@mcx.test"), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		handler.ServeHTTP(rr, request)
 		if rr.Code != http.StatusOK {
 			test.Fatalf("internal profile status=%d body=%s", rr.Code, rr.Body.String())
@@ -396,14 +396,14 @@ func TestInternalLookupsRequireServerCredentialsAndRedactSecrets(test *testing.T
 			handler := roleHandler(test, tc.role, cfg, key, test.TempDir())
 			rr := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
-			req.SetBasicAuth(cfg.ServerClientID, "wrong")
+			asNetworkEntity(req, cfg.ServerClientID, "wrong", testServerIdentity)
 			handler.ServeHTTP(rr, req)
-			if rr.Code != http.StatusUnauthorized {
+			if rr.Code != http.StatusForbidden {
 				test.Fatalf("wrong credentials status=%d", rr.Code)
 			}
 			rr = httptest.NewRecorder()
 			req = httptest.NewRequest(http.MethodGet, tc.target, nil)
-			req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+			asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 			handler.ServeHTTP(rr, req)
 			if rr.Code != http.StatusOK {
 				test.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
@@ -516,7 +516,7 @@ func TestCMSServesPrivateCallPolicyAndValidatesTargets(test *testing.T) {
 	for _, id := range []string{"sip:alice@mcx.test", "sip:bob@mcx.test"} {
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape(id), nil)
-		req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
 			test.Fatalf("status=%d body=%s", rr.Code, rr.Body.String())
@@ -552,7 +552,7 @@ func TestCMSServesCalleePrivateCallPolicy(test *testing.T) {
 	handler := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape("sip:bob@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"callable":false`) ||
 		!strings.Contains(rr.Body.String(), `"incoming_from":["sip:alice@mcx.test"]`) {
@@ -561,7 +561,7 @@ func TestCMSServesCalleePrivateCallPolicy(test *testing.T) {
 	cfg.Users[0].PrivateCall = &PrivateCallPolicy{Allow: true}
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape("sip:alice@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	roleHandler(test, RoleCMS, cfg, key, test.TempDir()).ServeHTTP(rr, req)
 	if strings.Contains(rr.Body.String(), "callable") || strings.Contains(rr.Body.String(), "incoming_") {
 		test.Fatalf("absent callee fields must be omitted: %s", rr.Body.String())
@@ -586,7 +586,7 @@ func TestCMSServesCallForwardingSettings(test *testing.T) {
 		ForwardingTarget: "sip:alice@mcx.test", NoAnswerTimeout: 3000}
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape("sip:bob@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	roleHandler(test, RoleCMS, cfg, key, test.TempDir()).ServeHTTP(rr, req)
 	for _, want := range []string{`"allow_forwarding":true`, `"forwarding_on":true`, `"forwarding_condition":"no-answer"`,
 		`"forwarding_target":"sip:alice@mcx.test"`, `"forward_no_answer_timeout_ms":3000`} {
@@ -634,7 +634,7 @@ func TestCMSServesEmergencyPrivateCallPolicy(test *testing.T) {
 	handler := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape("sip:alice@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	for _, want := range []string{`"emergency":true`, `"emergency_recipients":["sip:bob@mcx.test"]`, `"emergency_cancel":true`,
 		`"alert":true`, `"alert_any":true`} {
@@ -704,7 +704,7 @@ func TestCMSServesFunctionalAliases(test *testing.T) {
 	} {
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, path, nil)
-		req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), want) {
 			test.Fatalf("%s: %d %s", path, rr.Code, rr.Body.String())
@@ -712,7 +712,7 @@ func TestCMSServesFunctionalAliases(test *testing.T) {
 	}
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/functional-alias?id=sip:none@mcx.test", nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotFound {
 		test.Fatalf("unknown alias served: %d", rr.Code)
@@ -825,7 +825,7 @@ func TestCMSServesAdhocCallPolicy(test *testing.T) {
 	for id, want := range map[string]bool{"sip:alice@mcx.test": true, "sip:bob@mcx.test": false} {
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape(id), nil)
-		req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		handler.ServeHTTP(rr, req)
 		var served publicUser
 		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil {
@@ -852,7 +852,7 @@ func TestCMSServesMCDataPolicyByMCDataID(test *testing.T) {
 	handler := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/user?mcdata_id="+url.QueryEscape("sip:alice.data@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	var served publicUser
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil {
@@ -922,7 +922,7 @@ func TestMCVideoIDLookupAndClaim(test *testing.T) {
 	handler := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 	rr := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/internal/user?mcvideo_id="+url.QueryEscape("sip:alice.mcvideo@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	var served publicUser
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil {
@@ -933,7 +933,7 @@ func TestMCVideoIDLookupAndClaim(test *testing.T) {
 	}
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/internal/user?mcvideo_id="+url.QueryEscape("sip:nobody.mcvideo@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNotFound {
 		test.Fatalf("unknown MCVideo ID served: %d", rr.Code)
@@ -942,7 +942,7 @@ func TestMCVideoIDLookupAndClaim(test *testing.T) {
 	handler = roleHandler(test, RoleCMS, cfg, key, test.TempDir())
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/internal/user?mcvideo_id="+url.QueryEscape("sip:alice.mcvideo@mcx.test"), nil)
-	req.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(req, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &served) != nil ||
 		served.MCVideo["private_call"] == nil {

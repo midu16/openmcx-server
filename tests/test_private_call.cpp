@@ -472,5 +472,26 @@ int main() {
     check(!server_video_media_protected(off, true) && !server_video_media_protected(nlohmann::json(), true),
           "server video protection asked for though not configured");
   }
+  {
+    // TS 24.379 clause 11.1.8.3.1 step 5 with TS 24.484 clause 8.3.2.7 p186: without <allow-call-transfer-to-any-user>
+    // ("false" when absent) a transfer goes only to a listed MCPTT ID (<AllowedMCPTTIdsForCallTransfer>) or functional
+    // alias (<AllowedFunctionalAliasesForCallTransfer>); "true" allows any target.
+    const std::string alias = "sip:dispatch@mcx.test";
+    const nlohmann::json listed = {
+        {"transfer", true}, {"transfer_targets", {bob}}, {"transfer_alias_targets", {alias}}};
+    check(transfer_target_allowed(listed, bob, false), "listed transfer target refused");
+    check(!transfer_target_allowed(listed, carol, false), "transfer to a target not listed allowed");
+    check(transfer_target_allowed(listed, alias, true), "listed functional alias refused");
+    check(!transfer_target_allowed(listed, bob, true), "an MCPTT ID entry taken for a functional alias");
+    check(!transfer_target_allowed(listed, alias, false), "a functional alias entry taken for an MCPTT ID");
+    check(!transfer_target_allowed(nlohmann::json{{"transfer", true}}, bob, false), "no list, yet a target allowed");
+    check(!transfer_target_allowed(nlohmann::json(), bob, false), "no ruleset, yet a target allowed");
+    auto any = listed;
+    any["transfer_any"] = true;
+    check(transfer_target_allowed(any, carol, false) && transfer_target_allowed(any, "sip:fa2@mcx.test", true),
+          "allow-call-transfer-to-any-user true still restricts the target");
+    any["transfer_any"] = false;
+    check(!transfer_target_allowed(any, carol, false), "allow-call-transfer-to-any-user false allows any target");
+  }
   std::cout << "private call authorization and resource-list tests passed\n";
 }

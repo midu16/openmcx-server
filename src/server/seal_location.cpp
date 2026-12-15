@@ -91,10 +91,13 @@ std::shared_ptr<McServer::SealChannel> McServer::seal_open_channel(const std::st
   const auto &common = cfg_.at("common");
   const auto url = seal_root() + "/notifications?val=" + url_encode(val) +
                    "&wait=" + std::to_string(seal::notification_wait_s);
-  std::thread([channel = opened, url, ca = cfg_.at("tls").at("ca_file").get<std::string>(),
-               user = common.at("client_id").get<std::string>(), secret = common.at("secret").get<std::string>()] {
-    // The HTTP timeout outlasts the poll's wait, so that no answer is given up (seal::notification_wait_s).
+  std::thread([channel = opened, url, ca = cfg_.at("tls").at("ca_file").get<std::string>(), common,
+               user = common.at("client_id").get<std::string>(), secret = common.at("secret").get<std::string>(),
+               identity = session_service_] {
+    // The HTTP timeout outlasts the poll's wait, so that no answer is given up (seal::notification_wait_s); the
+    // server polls as the HTTP client in a network entity (TS 24.482 annex A.2.1.3).
     HttpClient client(ca, HttpTimeouts{.connect_ms = 2000, .total_ms = seal::notification_poll_total_ms});
+    network_entity(client, common, identity);
     while (channel->running) {
       try {
         const auto response = client.request("POST", url, {}, {}, user, secret);

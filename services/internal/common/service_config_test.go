@@ -74,7 +74,7 @@ func TestServiceConfigurationDocuments(test *testing.T) {
 	for _, auid := range []string{"org.3gpp.mcptt.service-config", "org.3gpp.mcvideo.service-config", "org.3gpp.mcdata.service-config"} {
 		rr := httptest.NewRecorder()
 		request := httptest.NewRequest("GET", "/xcap-root/"+auid+"/global/"+serviceConfigName(auid), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		cms.ServeHTTP(rr, request)
 		user := httptest.NewRecorder()
 		cms.ServeHTTP(user, bearerRequest("GET", "/xcap-root/"+auid+"/global/"+serviceConfigName(auid), alice, nil))
@@ -91,7 +91,7 @@ func TestServiceConfigurationDocuments(test *testing.T) {
 	}
 	rr := httptest.NewRecorder()
 	request := httptest.NewRequest("GET", "/internal/user?mcptt_id="+url.QueryEscape(cfg.Users[0].MCPTTID), nil)
-	request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	cms.ServeHTTP(rr, request)
 	var user struct {
 		Organization string `json:"organization"`
@@ -193,7 +193,7 @@ func TestServiceConfigurationReplaced(test *testing.T) {
 // Helper: a request of the servers (HTTP Basic with their client credentials).
 func internalRequest(cfg Config, target string) *http.Request {
 	request := httptest.NewRequest("GET", target, nil)
-	request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+	asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	return request
 }
 

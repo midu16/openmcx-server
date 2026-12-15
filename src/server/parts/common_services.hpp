@@ -16,8 +16,19 @@
 #include <chrono>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace mcx {
+//------------------------------------------------------------------------------
+// TS 24.482 annex A.2.1.3 and TS 24.484 clause 6.2.3: the MC server as the HTTP client in a network entity: every
+// request with X-3GPP-Asserted-Identity set to the server's public service identity, through the home HTTP proxy of
+// the configuration's "common" section ("http_proxy": an https URI of the FQDN and port of the HTTP proxy for trusted
+// entities, annex A.2.2.3, items 1 and 2), whose Proxy-Authorization holds the servers' credentials ("client_id",
+// "secret"); without "http_proxy" the requests go directly to the servers, as they do to the servers of direct (URIs;
+// HttpClient::as_network_entity).
+void network_entity(HttpClient &http, const Json &common, const std::string &identity,
+                    const std::vector<std::string> &direct = {});
+
 //------------------------------------------------------------------------------
 // Helper: GET of a document from the internal interface of the common service of the given role ("gms", "cms", ...)
 // in the configuration's "common" section, authenticated as this server.
@@ -43,7 +54,8 @@ Json group_from(const HttpResponse &response);
 // the system's (HttpTrust::configured_and_system), as the clients reach IdMS.
 class AccessTokens {
 public:
-  AccessTokens(const std::string &ca_file, const Json &common);
+  // identity: the MC server's public service identity, with which IdMS's JWKS is fetched (network_entity).
+  AccessTokens(const std::string &ca_file, const Json &common, const std::string &identity);
 
   // The claims of a valid access token with the scope and the MC service ID claim (TS 33.180 tables B.2.2.2-1 and
   // B.2.2.3-1), or none. Throws when IdMS's JWKS cannot be fetched.

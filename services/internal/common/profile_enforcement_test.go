@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -25,7 +26,8 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 		RemoteGroupSelection: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
 		PrivateCall: &PrivateCallPolicy{Allow: true, AutomaticCommencement: true, Targets: []string{"sip:b@mcx.test"},
 			IncomingFrom: []string{"sip:c@mcx.test"}, Emergency: true, EmergencyRecipients: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
-			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, OverrideTransmission: true, DenyMediaProtection: true, AllowForwarding: true, ForwardingOn: true, ForwardingCondition: "no-answer",
+			EmergencyCancel: true, Alert: true, AlertAny: true, Transfer: true, TransferTargets: []string{"sip:d@mcx.test"},
+			TransferAliasTargets: []string{"sip:fa@mcx.test"}, OverrideTransmission: true, DenyMediaProtection: true, AllowForwarding: true, ForwardingOn: true, ForwardingCondition: "no-answer",
 			ForwardingTarget: "sip:d@mcx.test", NoAnswerTimeout: 3500, Callable: &no},
 		AdhocCall:            &AdhocCallPolicy{Allow: true, Participation: true, Modify: true, AlertParticipants: true},
 		RecommendAffiliation: true, AliasManagement: true,
@@ -50,6 +52,13 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 	}
 	if empty := applyProfile(User{}, profileXML{}); empty.PrivateCall.DenyMediaProtection {
 		test.Fatal("protection is allowed by default")
+	}
+	// <AllowedMCPTTIdsForCallTransfer> and <AllowedFunctionalAliasesForCallTransfer> in the <anyExt> of <OnNetwork>
+	// (TS 24.484 clauses 8.3.2.1 item 10 g iv) and v), 8.3.2.7) are rendered and read back.
+	if back := applyProfile(User{}, doc).PrivateCall; !strings.Contains(string(rendered), "<AllowedMCPTTIdsForCallTransfer>") ||
+		!slices.Equal(back.TransferTargets, []string{"sip:d@mcx.test"}) ||
+		!slices.Equal(back.TransferAliasTargets, []string{"sip:fa@mcx.test"}) || back.TransferAny {
+		test.Fatalf("transfer targets lost: %+v in %s", back, rendered)
 	}
 	// <allow-location-info-when-talking> (TS 24.484 clause 8.3.2.7) is rendered and read back.
 	if !strings.Contains(string(rendered), "allow-location-info-when-talking") || !applyProfile(User{}, doc).LocationWhenTalking {
@@ -134,7 +143,7 @@ func TestCMSUploadedProfileEnforced(test *testing.T) {
 	internalUser := func(h http.Handler) publicUser {
 		rr := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodGet, "/internal/user?mcptt_id="+url.QueryEscape(bobID), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		h.ServeHTTP(rr, request)
 		var user publicUser
 		if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &user) != nil {

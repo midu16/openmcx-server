@@ -4,7 +4,7 @@
 
 // mcx-http-proxy exposes only the public common-service reference points: the HTTP proxy of TS 24.482 clause 5.4
 // and annex A.2.2 in front of the GMS, CMS, LMS, KMS and the MCData content server, message store and notification
-// server.
+// server: for the UEs (A.2.2.2) and, on a listener of its own, for the network entities of the trust domain (A.2.2.3).
 //
 // Specifications: TS 24.482 V19.1.0 (Rel-19), TS 24.481 V19.3.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19),
 // TS 23.280 V19.10.1 (Rel-19), TS 24.545.
@@ -46,11 +46,13 @@ func main() {
 // Helper: reads the flags and the site configuration, builds the upstream transport (presenting the proxy's
 // certificate) and the public listener.
 func run() error {
-	var config, listen, cert, key, ca string
+	var config, listen, trustedListen, cert, key, ca string
 	var contentRequestLimit int64
 	var transferTimeoutMs int
 	flag.StringVar(&config, "config", "", "site JSON configuration")
 	flag.StringVar(&listen, "listen", ":8443", "HTTPS listen address")
+	flag.StringVar(&trustedListen, "trusted-listen", "",
+		"HTTPS listen address of the HTTP proxy for trusted entities (TS 24.482 annex A.2.2.3); empty: none")
 	flag.StringVar(&cert, "tls-cert", "", "server certificate PEM")
 	flag.StringVar(&key, "tls-key", "", "server private key PEM")
 	flag.StringVar(&ca, "ca-file", "", "upstream CA certificate PEM")
@@ -74,6 +76,11 @@ func run() error {
 		Endpoints map[string]string `json:"endpoints"`
 		Forward   map[string]string `json:"forward"`
 		LogLevel  string            `json:"log_level"`
+		// The trusted entities' credentials (the MC servers' client credentials) and the authorities under which the
+		// UEs address this proxy (path prefixes), for the listener for trusted entities.
+		ServerClientID    string   `json:"server_client_id"`
+		ServerSecret      string   `json:"server_secret"`
+		PublicAuthorities []string `json:"public_authorities"`
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return err
@@ -102,17 +109,40 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	if debug, err := common.DebugLogging(cfg.LogLevel); err != nil {
+	debug, err := common.DebugLogging(cfg.LogLevel)
+	if err != nil {
 		return err
-	} else if debug {
+	}
+	if debug {
 		handler = common.WithRequestLog(handler, "http-proxy")
+	}
+	failed := make(chan error, 2)
+	if trustedListen != "" {
+		// TS 24.482 annex A.2.2.3: the trusted entities' requests may wait on a long poll (the location management
+		// server's notification channel, TS 24.545) or carry a file: longer upstream and write limits.
+		trustedTransport := transport.Clone()
+		trustedTransport.ResponseHeaderTimeout = 30 * time.Second
+		trusted, err := trustedHandlerWith(cfg.Endpoints, cfg.PublicAuthorities, trustedTransport,
+			trustedOptions{clientID: cfg.ServerClientID, secret: cfg.ServerSecret, limit: contentRequestLimit})
+		if err != nil {
+			return err
+		}
+		if debug {
+			trusted = common.WithRequestLog(trusted, "http-proxy-trusted")
+		}
+		trustedServer := &http.Server{Addr: trustedListen, Handler: trusted, ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout: 60 * time.Second, WriteTimeout: 60 * time.Second, IdleTimeout: 30 * time.Second,
+			MaxHeaderBytes: 64 << 10, TLSConfig: common.TLSProfile(&tls.Config{})}
+		log.Printf("HTTPS proxy for trusted entities listening on %s", trustedListen)
+		go func() { failed <- trustedServer.ListenAndServeTLS(cert, key) }()
 	}
 	serverTLS := common.TLSProfile(&tls.Config{})
 	server := &http.Server{Addr: listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout: 15 * time.Second, WriteTimeout: 20 * time.Second, IdleTimeout: 30 * time.Second,
 		MaxHeaderBytes: 64 << 10, TLSConfig: serverTLS}
 	log.Printf("HTTPS public common-service proxy listening on %s", listen)
-	return server.ListenAndServeTLS(cert, key)
+	go func() { failed <- server.ListenAndServeTLS(cert, key) }()
+	return <-failed
 }
 
 // The largest request body this proxy passes to the MCData content server and the

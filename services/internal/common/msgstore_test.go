@@ -59,7 +59,7 @@ func call(test *testing.T, handler http.Handler, method, target, token string, b
 	}
 	request := httptest.NewRequest(method, target, reader)
 	if token == "server" {
-		request.SetBasicAuth("mcx-server", "server-secret")
+		asNetworkEntity(request, "mcx-server", "server-secret", testServerIdentity)
 	} else if token != "" {
 		request.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -503,9 +503,9 @@ func TestNotificationChannelCarriesStoreNotifications(test *testing.T) {
 	if rr = call(test, handler, http.MethodDelete, pathOf(subscription.NmsSubscription.ResourceURL), alice, nil); rr.Code != http.StatusNoContent {
 		test.Fatalf("delete subscription status=%d", rr.Code)
 	}
-	// The callback requires the service credentials.
+	// The callback requires a network entity of this system (TS 24.482 annex A.2.3 step 1).
 	request, _ := http.NewRequest(http.MethodPost, callback, strings.NewReader("{}"))
-	if response, _ = client.Do(request); response.StatusCode != http.StatusUnauthorized {
+	if response, _ = client.Do(request); response.StatusCode != http.StatusForbidden {
 		test.Fatalf("an unauthenticated callback status=%d", response.StatusCode)
 	}
 }
