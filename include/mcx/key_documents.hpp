@@ -109,14 +109,58 @@ std::string krr_xml(const KmsRedirect &redirect, std::uint64_t now);
 KmsRedirect parse_krr(std::string_view xml);
 
 //------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: one <GKTP>: its "id", the MIKEY-SAKKE I_MESSAGE carrying the key (hexBinary) and
+// its "activationtime" (NTP seconds; 0: none).
+struct Gktp {
+  std::string id;
+  Bytes mikey;
+  std::uint64_t activation = 0;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: one <on-network-regrouped-GKTPs>: the keys of the temporary group whose MCS group
+// ID is its "temporary-MCPTT-group-ID", to be used while the group is one of its constituent groups.
+struct RegroupedGktps {
+  std::string temporary_group;
+  std::vector<Gktp> gktps;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.2: a <GMK-GKTPs> or <MKFC-GKTPs> element (singleTypeGKTPsType of clause 7.7.4.2): the <GKTP>s
+// of the group itself, then the <on-network-regrouped-GKTPs>.
+struct GktpSet {
+  std::vector<Gktp> gktps;
+  std::vector<RegroupedGktps> regrouped;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: the <GKTPs> of the MCS GKTP document of an MCPTT group: zero or one <GMK-GKTPs>
+// (the GMKs) and zero or one <MKFC-GKTPs> (the MKFCs, TS 33.180 annex H).
+struct GktpDocument {
+  std::optional<GktpSet> gmk, mkfc;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: an MCS GKTP document of a group with the given <GKTPs> content. Refused: no
+// <GKTP> at all, a <GKTP> without "id" or I_MESSAGE, two <GKTP>s of one parent with the same "id" or activation time,
+// and two <on-network-regrouped-GKTPs> of one parent for the same temporary group.
+std::string gktp_document_xml(std::string_view group, const GktpDocument &document);
+
+//------------------------------------------------------------------------------
 // TS 24.481 clauses 7.7.2 and 7.7.8: an MCS GKTP document with one <GKTP> of <GMK-GKTPs> (the MIKEY-SAKKE I_MESSAGE
 // carrying the GMK) and its activation time.
 std::string gktp_document_xml(std::string_view group, std::string_view id, std::span<const std::uint8_t> mikey,
                               std::uint64_t now);
 
 //------------------------------------------------------------------------------
-// TS 24.481 clauses 7.7.2 and 7.7.8: the GMK GKTP of the MCS GKTP document of a group. One whose activation time is
-// still to come is returned too: the GMK's own Activation Time (TS 33.180 annex E.6.4) says from when it is used.
+// TS 24.481 clauses 7.7.2 and 7.7.8: the <GKTPs> of the MCS GKTP document of a group, refused as by
+// gktp_document_xml; unknown elements and attributes as clause 7.7.8 says.
+GktpDocument parse_gktp_document_all(std::string_view xml, std::string_view group);
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: the GMK GKTP of the MCS GKTP document of a group (the group's own; the one with
+// the latest activation time when there are several, a key change transition). One whose activation time is still to
+// come is returned too: the GMK's own Activation Time (TS 33.180 annex E.6.4) says from when it is used.
 Bytes parse_gktp_document(std::string_view xml, std::string_view group);
 
 //------------------------------------------------------------------------------

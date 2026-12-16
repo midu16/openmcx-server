@@ -222,9 +222,13 @@ def scenario_verifiers(scenario, flags):
         'functional_alias_scenario': ('mcptt-server', [['verify_functional_alias.py', '--service', MCPTT]]),
         'regroup_scenario': ('mcptt-server', [['verify_regroup.py', '--service', MCPTT]]),
         # TS 24.380 clause 6.3.4.8: 'G: Initialising' of the call on the temporary group of TG-05.
+        # With --protected its floor control messages are SRTCP-protected (TS 33.180 clause 9.4), which that verifier
+        # cannot read: the protected call's wire structure instead (the scenario checks the state from the server log).
         'temporary_group_scenario': (
             'mcptt-server',
-            [['verify_temporary_group_floor.py', '--service', MCPTT, '--group', 'sip:operations-temp-1@mcx.test']],
+            [['verify_protected.py']]
+            if protected
+            else [['verify_temporary_group_floor.py', '--service', MCPTT, '--group', 'sip:operations-temp-1@mcx.test']],
         ),
         # TS 24.379 clauses 10.1.1.4.1.2 and 6.3.4.1.3, TS 24.380 clause 6.5: the INVITEs to the non-controlling
         # function of south, its SIP INFO floor request and the Track Info of the relayed floor control.

@@ -782,10 +782,11 @@ void McServer::notify_key(const std::string &dialog) {
       if (const auto held = key_answers_.find(answer_key); held != key_answers_.end())
         reply = held->second.reply;
       else {
-        reply = http_.request("GET",
-                              common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
-                                  "&user_id=" + url_encode(sub.user) + "&known_key_id=" + std::to_string(sub.key_id),
-                              {}, {}, common.at("client_id"), common.at("secret"));
+        reply =
+            http_.request("GET",
+                          common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
+                              "&user_id=" + url_encode(sub.user) + "&known_document_id=" + std::to_string(sub.key_id),
+                          {}, {}, common.at("client_id"), common.at("secret"));
         key_answers_[answer_key] = {reply, now + key_answer_ms};
       }
       if (reply.status == 304) return;
@@ -796,7 +797,9 @@ void McServer::notify_key(const std::string &dialog) {
         terminated = true;
       else {
         auto data = reply.json();
-        const std::uint32_t key_id = data.at("key_id");
+        // The identifier of the document's content (TS 24.481 clauses 7.7.2 and 7.7.8): the group's GMK and the
+        // temporary group's GMK while the group is regrouped.
+        const std::uint32_t key_id = data.at("document_id");
         // RFC 6665 section 4.2.2 (RFC 5875 as TS 24.481 clauses 6.3.13.3.3 and 7.7 ask): a new group key, seen first
         // by this subscription (also an initial one), is a change of state that every other subscription to the
         // group's GKTP that knows an older key is told of now, not at its own next poll; the answers held for the

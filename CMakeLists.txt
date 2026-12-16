@@ -94,7 +94,7 @@ if(BUILD_TESTING)
     # The MC service information documents the protocol library writes, validated against TS 24.379 / TS 24.281
     # annex F.1.2 (tests/schemas).
     add_executable(test_service_info_schema tests/test_service_info_schema.cpp)
-    target_link_libraries(test_service_info_schema PRIVATE mcx_core)
+    target_link_libraries(test_service_info_schema PRIVATE mcx_keying mcx_core)
     add_executable(test_group_document tests/test_group_document.cpp)
     target_link_libraries(test_group_document PRIVATE mcx_core)
     add_test(NAME group_document COMMAND test_group_document ${CMAKE_CURRENT_SOURCE_DIR}/tests/group_documents)
@@ -227,6 +227,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/server/parts/affiliation_subscriptions.cpp
         src/server/parts/alias_registry.cpp
         src/server/parts/common_services.cpp
+        src/server/parts/group_document_subscriber.cpp
         src/server/parts/location_service.cpp
         src/server/parts/peer_protection.cpp
         src/server/parts/peer_registration.cpp
@@ -356,7 +357,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         # reSIProcate looks for TLS certificates in $HOME/.sipCerts and logs when it is missing.
         set_tests_properties(sip_tls sip_tcp PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}")
         # The service profiles (include/mcx/service.hpp) and the service parts (src/server/parts).
-        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client subscription_protection)
+        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client group_document_subscriber subscription_protection)
             add_executable(test_${component} tests/test_${component}.cpp)
             target_link_libraries(test_${component} PRIVATE mcx_service_parts)
             add_test(NAME ${component} COMMAND test_${component})

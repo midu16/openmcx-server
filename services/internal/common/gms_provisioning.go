@@ -98,6 +98,8 @@ func (svc *service) provisionGroup(writer http.ResponseWriter, request *http.Req
 		writeJSON(writer, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	// TS 24.481 clause 7.7.11 c): the GMK of the group provisioned, after the store's lock is released.
+	defer svc.generateGroupKey(id)
 	svc.groupDocs.mu.Lock()
 	defer svc.groupDocs.mu.Unlock()
 	previous := svc.groupDocs.groups[id]

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.481 clause 7.2.8: unknown elements without must-understand "true" are ignored, unknown attributes too; an
+     unknown element in the <conditions> of a rule evaluates to FALSE (RFC 4745 section 7), so neither rule applies. -->
+<group xmlns="urn:oma:xml:poc:list-service" xmlns:cp="urn:ietf:params:xml:ns:common-policy"
+  xmlns:gi="urn:3gpp:ns:mcpttGroupInfo:1.0" xmlns:x="urn:example:new">
+  <list-service uri="sip:team@mcx.test" x:note="ignored">
+    <list><entry uri="sip:alice@mcx.test"/><entry uri="sip:bob@mcx.test"><x:seat>3</x:seat></entry></list>
+    <cp:ruleset>
+      <cp:rule id="members">
+        <cp:conditions><is-list-member/><x:unknown/></cp:conditions>
+        <cp:actions><gi:on-network-allow-getting-member-list>true</gi:on-network-allow-getting-member-list></cp:actions>
+      </cp:rule>
+      <cp:rule id="alice">
+        <cp:conditions><cp:identity><cp:one id="sip:alice@mcx.test"/></cp:identity><x:unknown must-understand="false"/></cp:conditions>
+        <cp:actions><gi:allow-MCPTT-emergency-call>true</gi:allow-MCPTT-emergency-call></cp:actions>
+      </cp:rule>
+    </cp:ruleset>
+    <x:new must-understand="false">1</x:new>
+    <x:other>2</x:other>
+    <gi:protect-media>false</gi:protect-media>
+    <gi:protect-floor-control-signalling>false</gi:protect-floor-control-signalling>
+  </list-service>
+</group>

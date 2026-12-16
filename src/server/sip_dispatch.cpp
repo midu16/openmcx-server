@@ -42,6 +42,9 @@ SipResponse McServer::incoming(const SipMessage &message) {
     // TS 24.484 clause 6.3.13.2.3: a NOTIFY of this server's subscription to its service configuration document.
     if (message.method == "NOTIFY" && event_name == "xcap-diff")
       if (auto notified = service_config_client_.notified(message)) return *notified;
+    // TS 24.481 clause 6.3.13.2.2: a NOTIFY of this server's subscription to group documents.
+    if (message.method == "NOTIFY" && event_name == "xcap-diff")
+      if (auto notified = group_subscriber_.notified(message)) return *notified;
     // A request in the dialog of a call relayed by this participating function goes on to the other side.
     if (const auto relay = relays_.find(message.dialog_id); relay != relays_.end())
       return relay_request(message, relay->second, !peer.empty());

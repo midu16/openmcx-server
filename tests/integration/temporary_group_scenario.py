@@ -52,6 +52,10 @@ def main():
     group_user = north.split(':', 1)[1].split('-north@', 1)[0]
     tgi = f'sip:{group_user}-temp-1@{domain}'
     chat_tgi = f'sip:{group_user}-temp-2@{domain}'
+    # TS 24.481 clause 7.2.8: with --protected the clients protect the media of every group (security.protect_media),
+    # so the temporary groups are formed with <protect-media> "true": the GMS generates their GMK (TS 33.180 clause
+    # 7.3.3.2). One formed "false" has none, and a client selecting it waits for a GMK that never comes.
+    protect = ' protected' if configs['client-a'].get('security', {}).get('protect_media') else ''
     checks, observations = [], {}
     result = dict(scenario='mcptt-temporary-group', passed=False, checks=checks, observations=observations)
 
@@ -145,10 +149,10 @@ def main():
         return next((call for call in calls if call.get('group_id') == group), {})
 
     # ------------------------------------------------------------------------------
-    def server_events(names):
-        """The MCPTT server's JSON log entries whose 'event' is one of names, in log order."""
+    def server_events(names, service='mcptt-server'):
+        """The JSON log entries of service (the MCPTT server by default) whose 'event' is one of names, in log order."""
         run = subprocess.run(
-            cli + ['logs', '--no-color', '--no-log-prefix', 'mcptt-server'], capture_output=True, text=True, timeout=30
+            cli + ['logs', '--no-color', '--no-log-prefix', service], capture_output=True, text=True, timeout=30
         )
         found = []
         for line in run.stdout.splitlines():
@@ -174,7 +178,7 @@ def main():
         )
 
         # TG-01 TS 24.481 clause 6.3.14.3.1 step b): a user not authorised to form temporary groups.
-        answer = xcap('client-b', f'temporary-create temp-1 {tgi} {north},{south}')
+        answer = xcap('client-b', f'temporary-create temp-1 {tgi} {north},{south}{protect}')
         check('TG-01 a user without the right to form temporary groups is refused 403', answer.get('status') == 403)
         check(
             'TG-01 nothing was formed', holds(lambda: not regroups('client-a') and not held(tgi) and not regrouped(), 3)
@@ -182,7 +186,7 @@ def main():
 
         # TG-02 formation: each constituent group is checked, then marked, then the
         # temporary group's document is created (TS 24.481 clauses 6.3.14.3.1 and 6.3.14.3.2).
-        answer = xcap('client-a', f'temporary-create temp-1 {tgi} {north},{south}')
+        answer = xcap('client-a', f'temporary-create temp-1 {tgi} {north},{south}{protect}')
         check(
             'TG-02 an authorised user forms the temporary group: 200 with the document\'s entity tag',
             answer.get('status') == 200
@@ -211,9 +215,9 @@ def main():
         observations['temporary_group'] = held(tgi)
 
         # TG-03 the identity is taken, and a constituent group is in one temporary group at a time.
-        answer = xcap('client-a', f'temporary-create temp-1 {tgi} {north}')
+        answer = xcap('client-a', f'temporary-create temp-1 {tgi} {north}{protect}')
         check('TG-03 forming the same document again is refused 409', answer.get('status') == 409)
-        answer = xcap('client-a', f'temporary-create temp-3 sip:{group_user}-temp-3@{domain} {north}')
+        answer = xcap('client-a', f'temporary-create temp-3 sip:{group_user}-temp-3@{domain} {north}{protect}')
         check('TG-03 a group already combined cannot be combined again: 403', answer.get('status') == 403)
 
         # TG-04 a regrouped constituent group carries no call (warning 148).
@@ -223,6 +227,21 @@ def main():
             lambda: '148' in json.dumps(status('client-a').get('last_call_failure') or {}),
             40,
         )
+
+        if protect:
+            # TS 24.481 clauses 7.7.2 and 7.7.8 (TS 33.180 clause 7.3.3.2): while south is a constituent group of the
+            # protected temporary group, its GKTP document carries the temporary group's GMK in an
+            # <on-network-regrouped-GKTPs>, which client-c, still on south, installs (at the MCPTT server's next poll
+            # of the GMS, within 5 s).
+            wait(
+                'TG-04b a member on a constituent group installs the temporary group\'s GMK from the constituent '
+                'group\'s GKTP document',
+                lambda: any(
+                    entry.get('group_id') == tgi and entry.get('regrouped_from') == south
+                    for entry in server_events({'group_key_installed'}, 'client-c')
+                ),
+                20,
+            )
 
         # TG-05 a group call on the temporary group reaches both constituent groups.
         for role in roles:
@@ -335,11 +354,14 @@ def main():
             command(role, 'answer-mode auto')
 
         # TG-07 the constituent groups carry calls again.
+        own = {role: north if role in ('client-a', 'client-b') else south for role in roles}
         for role in roles:
-            command(role, f'group {north if role in ("client-a", "client-b") else south}')
+            command(role, f'group {own[role]}')
+        # The group as well: until a client has taken the command, its status still shows the temporary group it was
+        # affiliated to (with protected media the new affiliation waits for the group's GMK).
         wait(
             'TG-07 the members select their constituent groups again',
-            lambda: all(status(role).get('affiliated') for role in roles),
+            lambda: all(status(role).get('group_id') == own[role] and status(role).get('affiliated') for role in roles),
             40,
         )
         command('client-a', 'call')
@@ -354,7 +376,7 @@ def main():
         wait('TG-07 released', lambda: all(status(role).get('call_state') != 'active' for role in roles), 30)
 
         # TG-08 a chat temporary group: the type comes from its own document.
-        answer = xcap('client-a', f'temporary-create temp-2 {chat_tgi} {north},{south} chat')
+        answer = xcap('client-a', f'temporary-create temp-2 {chat_tgi} {north},{south} chat{protect}')
         check('TG-08 a chat temporary group is formed', answer.get('status') == 200)
         wait(
             'TG-08 every member of both constituent groups is told',
@@ -392,6 +414,51 @@ def main():
             lambda: all(chat_tgi not in regroups(role) for role in roles) and not regrouped(),
             30,
         )
+
+        if protect:
+            # TG-09 TS 24.481 clause 7.2.8: a temporary group formed with <protect-media> "false" has no GMK, and the
+            # clients of this lab protect the media of every group (docs/LIMITATIONS.md): one selecting it cannot
+            # affiliate, and says why in its log and last_error rather than waiting silently.
+            clear_tgi = f'sip:{group_user}-temp-4@{domain}'
+            # Alice is still on the chat temporary group of TG-08: back on north, so that she is told of the next one.
+            command('client-a', f'group {north}')
+            wait(
+                'TG-09 alice uses north again',
+                lambda: status('client-a').get('group_id') == north and status('client-a').get('affiliated'),
+                40,
+            )
+            answer = xcap('client-a', f'temporary-create temp-4 {clear_tgi} {north},{south}')
+            check('TG-09 a temporary group without protected media is formed', answer.get('status') == 200)
+            wait('TG-09 alice is told of it', lambda: clear_tgi in regroups('client-a'), 20)
+            command('client-a', f'group {clear_tgi}')
+            wait(
+                'TG-09 alice, selecting it, reports that its GMK is unavailable (group_key_unavailable, last_error) '
+                'and is not affiliated',
+                lambda: (
+                    status('client-a').get('group_id') == clear_tgi
+                    and not status('client-a').get('affiliated')
+                    and (status('client-a').get('last_error') or '').startswith(
+                        f'group key unavailable for {clear_tgi}'
+                    )
+                    and any(
+                        entry.get('group_id') == clear_tgi
+                        for entry in server_events({'group_key_unavailable'}, 'client-a')
+                    )
+                ),
+                20,
+            )
+            command('client-a', f'group {north}')
+            answer = xcap('client-a', 'temporary-delete temp-4')
+            check('TG-09 it is torn down', answer.get('status') == 200)
+            wait(
+                'TG-09 alice uses north again and both constituent groups are free',
+                lambda: (
+                    status('client-a').get('group_id') == north
+                    and status('client-a').get('affiliated')
+                    and not regrouped()
+                ),
+                30,
+            )
         result['passed'] = True
     except (AssertionError, RuntimeError, subprocess.SubprocessError) as error:
         result['error'] = str(error)

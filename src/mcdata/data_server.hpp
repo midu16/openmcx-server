@@ -43,6 +43,7 @@
 #include "parts/alias_registry.hpp"
 #include "parts/common_services.hpp"
 #include "parts/counters.hpp"
+#include "parts/group_document_subscriber.hpp"
 #include "parts/location_service.hpp"
 #include "parts/message_parts.hpp"
 #include "parts/peer_protection.hpp"
@@ -579,22 +580,20 @@ class DataServer {
 
   // ---- Group document subscription as an MCS server (group_documents.cpp): TS 24.481 clause 6.3.13.2.2 ----
   //------------------------------------------------------------------------------
-  // One subscription per group read, each a SUBSCRIBE to the PSI of the GMS's
-  // subscription proxy function; a refresh is a new subscription (TS 24.481 clause 6.3.13.2.2).
-  struct GroupSubscription {
-    std::string dialog;
-    bool active = false;
-    std::uint64_t refresh = 0;
-  };
-
-  std::map<std::string, GroupSubscription> group_subscriptions_;
+  // With mcdata.group_subscription_uri (the PSI of the GMS's subscription proxy function), one subscription to the
+  // documents of the groups read (parts/group_document_subscriber.hpp): a group read for the first time is added to
+  // its list, and a removed document taken out of it, by a re-SUBSCRIBE in its dialog. The documents it covers are
+  // kept until a NOTIFY reports their change.
+  GroupDocumentSubscriber group_subscriber_{
+      cfg_.at("mcdata").value("group_subscription_uri", std::string{}),
+      group_document_callbacks(
+          sip_, [this](std::function<void()> task) { pending_.push_back(std::move(task)); },
+          [](const std::string &kind, const Json &detail) { event(kind, detail); },
+          [this](const std::string &group, bool removed) { group_document_changed(group, removed); })};
   std::map<std::string, Json> group_cache_;
-  std::map<std::string, unsigned> group_docs_{
-      {"reads", 0}, {"hits", 0}, {"notifies", 0}, {"changes", 0}, {"subscriptions", 0}};
+  std::map<std::string, unsigned> group_docs_{{"reads", 0}, {"hits", 0}, {"changes", 0}};
 
-  void subscribe_group_document(const std::string &group);
-
-  std::optional<SipResponse> group_documents_notified(const SipMessage &notify);
+  void group_document_changed(const std::string &group, bool removed);
 
   // ---- Functional aliases (functional_alias.cpp): TS 24.282 clause 22.2.2 ----
   Json profile(const std::string &mcdata_id);

@@ -97,6 +97,16 @@ public:
   // the key parameters (TS 33.180 annex E.6), then converts the received recipient GUK-ID to the GMK-ID. Thus the
   // returned csb_id is the GMK-ID, not the wire GUK-ID.
   keying::KeyMessage open_group(std::string_view gms, std::string_view group, std::string_view xml);
+  // TS 24.481 clauses 7.7.2 and 7.7.8, TS 33.180 clause 7.3.3.2: as open_group, for one I_MESSAGE of a GKTP document:
+  // the GMK of the temporary group [group] carried in an <on-network-regrouped-GKTPs> of a constituent group's
+  // document.
+  keying::KeyMessage open_group_message(std::string_view gms, std::string_view group,
+                                        std::span<const std::uint8_t> message);
+  // TS 33.180 annex H.2 (TS 24.481 clause 7.7.8, <MKFC-GKTPs>): an MKFC of [group] from the GMS [gms] of this MC
+  // system (annex H.1: "reject MKFCs received from other MC systems (based upon the GMS identity)"): distributed as a
+  // GMK, with the MKFC-ID (purpose tag 4) and a zero user salt (the GUK-ID is the MKFC-ID); Key Type 4 (table
+  // E.6.11-1), not revoked, not expired, for the group when it names MC Group IDs.
+  keying::KeyMessage open_mkfc(std::string_view gms, std::string_view group, std::span<const std::uint8_t> message);
   // TS 33.180 clause 5.7.3: wipes and drops the GMK kept for [group]. The order of the group's GMKs is kept: an older
   // one is still refused, and the same one is taken again when the GMS gives it again (the user is back in the group).
   void forget_group(std::string_view group);

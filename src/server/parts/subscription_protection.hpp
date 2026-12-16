@@ -39,6 +39,20 @@ struct SubscriptionProtectionRules {
 };
 
 //------------------------------------------------------------------------------
+// RFC 5875 section 4: the body of the NOTIFYs of these subscriptions (RFC 5874).
+inline constexpr const char *xcap_diff_mime = "application/xcap-diff+xml";
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.13.3.2.2 p3 (TS 24.481 clause 6.3.13.3.2.2 likewise) with TS 24.379 clauses 6.6.2.3.2 and
+// 6.6.2.3.4: what a subscription with identity hiding protects, the service's signalling profile (TS 24.379 clause 4.8)
+// and the selectors of the NOTIFY's xcap-diff document (RFC 5874 section 4: the "sel" attribute of <document> and
+// <element>), which name the subscriber's MCPTT ID or the group ID in their XCAP path, encrypted as the <entry> URIs of
+// the subscriber's resource list are (TS 33.180 clause 9.3.4.3: an encrypted URI). TS 24.379 clause 4.8 does not name
+// the xcap-diff document (a spec text gap, not reported to 3GPP): without it the identities the subscriber hid in its resource
+// list would be sent back in the clear. info_prefix as xmlsec::signalling_profile's.
+const xmlsec::Profile &subscription_profile(std::string_view info_prefix);
+
+//------------------------------------------------------------------------------
 // The protection applied and removed, as the status reports it.
 struct SubscriptionProtectionCounts {
   unsigned encrypted = 0, decrypted = 0, signed_bodies = 0, verified = 0;

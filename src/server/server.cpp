@@ -303,6 +303,7 @@ void McServer::release_departed_leg(const std::shared_ptr<Leg> &leg, const std::
 void McServer::tick() {
   auto now = monotonic_ms();
   service_config_client_.tick(now);
+  group_subscriber_.tick(now); // TS 24.481 clause 6.3.13.2.2
   if (!policy_clients_.empty()) policy_tick(now);
   location_.tick(now);
   docsub_tick(now);
@@ -613,6 +614,7 @@ void McServer::save_status(std::uint64_t now) {
   status_["configuration_subscriptions"] = {{"counters", configsub_counters_.json()},
                                             {"active", config_subscriptions_.size()}};
   status_["service_configuration"] = service_config_client_.status();
+  if (group_subscriber_.enabled()) status_["group_document_subscription"] = group_subscriber_.status();
   status_["xml_protection"] = {
       {"enabled", xml_protection()}, {"encrypted", xml_encrypted_},         {"decrypted", xml_decrypted_},
       {"refused", xml_refused_},     {"integrity", integrity_protection()}, {"signed", xml_signed_},

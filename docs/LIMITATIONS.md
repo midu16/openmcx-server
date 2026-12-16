@@ -92,6 +92,10 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   and g^r is a Montgomery ladder with constant-time swaps; but F_p subtraction and the modular reductions are
   OpenSSL's general big number code, which is not constant time. The implementation has had no independent
   cryptographic or side-channel review.
+- **MIKEY values "reserved for private use"** (deviation). TS 24.481 clauses 7.5.2 to 7.5.4 let a receiver take the ID
+  role, ID type and key type values of the 3GPP registry's private-use range, which exist for Rel-13 to Rel-16
+  implementations (7.5.2 NOTE). The KMS, the MC servers, the GMS and the clients take only the registered values and
+  refuse a MIKEY message with a private-use value: OpenMCX does not interwork with pre-Rel-17 implementations.
 - **MIKEY-SAKKE UID form** (spec defect, reported). TS 33.180 annex F.2.1.1 says "The full 256-bit output shall be
   used as the identifier within MIKEY-SAKKE (referred to as 'ID' in IETF RFC 6507 [9] and 'a' or 'b' within IETF
   RFC 6508 [10]. The resulting UID shall be base64 encoded." It does not say whether ECCSI (RFC 6507) and SAKKE
@@ -954,6 +958,13 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   requires protection without a configured KMS, and shows why. At activation the app, as the Linux client, takes its
   KMS from the `<kms>` of MCX Admin's UE initial configuration (TS 24.484 clause 7.2.2.1); whether it protects MCPTT
   media and transmission control stays a setting of its provisioning, as for the Linux client.
+- **Media protection per group (clients).** The servers decide media protection per group, from its document's
+  `<protect-media>` (TS 24.481 clause 7.2.8). The Linux and Android clients decide it per deployment: with
+  `security.protect_media` they protect the media of every group, with the group's GMK (TS 33.180 clause 5.7). A group
+  whose document has `<protect-media>` "false" has no GMK, so such a client can neither affiliate to it nor call on it:
+  the key subscription is refused or ended without a GMK, and the client logs `group_key_unavailable` and shows the
+  reason in `last_error` (the Android app shows it as its error). A temporary group formed by such a client for
+  protected constituent groups is formed `protected`.
 
 ## Deployment
 

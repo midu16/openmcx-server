@@ -236,8 +236,16 @@ void McServer::notify_configuration(const std::string &dialog) {
                 });
               });
   configsub_counters_.add("notifies");
-  event("configuration_notify",
-        {{"subscriber", sub.subscriber}, {"changes", changes.size()}, {"terminated", terminated}});
+  // The documents named in the clear: with identity hiding the NOTIFY carries them encrypted (TS 24.484 clause
+  // 6.3.13.3.2.2 p3, protect_outgoing).
+  Json documents = Json::array();
+  for (const auto &change : changes) documents.push_back(std::get<0>(change));
+  event("configuration_notify", {{"subscriber", sub.subscriber},
+                                 {"dialog", dialog},
+                                 {"changes", changes.size()},
+                                 {"documents", documents},
+                                 {"identity_hiding", sub.identity_hiding},
+                                 {"terminated", terminated}});
 }
 
 } // namespace mcx

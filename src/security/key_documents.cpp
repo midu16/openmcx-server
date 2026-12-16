@@ -279,6 +279,7 @@ void gktp_extensions(xmlNode *node) {
     if (element->type != XML_ELEMENT_NODE) continue;
     bool known = named(element, "group", pocns) || named(element, "list-service", pocns) ||
                  named(element, "GKTPs", gktpns) || named(element, "GMK-GKTPs", gktpns) ||
+                 named(element, "MKFC-GKTPs", gktpns) || named(element, "on-network-regrouped-GKTPs", gktpns) ||
                  named(element, "GKTP", gktpns);
     require(known || (attr(element, "must-understand") != "true" && attr(element, "must-understand") != "1"),
             "unsupported mandatory GKTP extension");
@@ -726,22 +727,117 @@ KmsRedirect parse_krr(std::string_view xml) {
   return redirect;
 }
 
+namespace {
+//------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.8: the <GKTP>s of one parent: each has an "id" and an I_MESSAGE, and "id" and activation time
+// differ between them.
+void check_gktps(const std::vector<Gktp> &gktps) {
+  for (std::size_t index = 0; index < gktps.size(); index++) {
+    require(!gktps[index].id.empty() && !gktps[index].mikey.empty(), "GKTP without id or payload");
+    for (std::size_t other = 0; other < index; other++)
+      require(gktps[other].id != gktps[index].id && gktps[other].activation != gktps[index].activation,
+              "GKTPs of one parent with the same id or activation time");
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: the checks of a <GMK-GKTPs> or <MKFC-GKTPs>, and the number of its <GKTP>s.
+std::size_t check_set(const GktpSet &set) {
+  check_gktps(set.gktps);
+  std::size_t count = set.gktps.size();
+  for (std::size_t index = 0; index < set.regrouped.size(); index++) {
+    require(!set.regrouped[index].temporary_group.empty(), "on-network-regrouped-GKTPs without temporary group");
+    for (std::size_t other = 0; other < index; other++)
+      require(set.regrouped[other].temporary_group != set.regrouped[index].temporary_group,
+              "two on-network-regrouped-GKTPs for one temporary group");
+    check_gktps(set.regrouped[index].gktps);
+    count += set.regrouped[index].gktps.size();
+  }
+  return count;
+}
+
+//------------------------------------------------------------------------------
+// Helper: the <GKTP> elements.
+std::string gktps_xml(const std::vector<Gktp> &gktps) {
+  std::string out;
+  for (const auto &gktp : gktps) {
+    out += "<mgktp:GKTP id=\"" + escape(gktp.id) + "\"";
+    if (gktp.activation) out += " activationtime=\"" + date(gktp.activation) + "\"";
+    out += ">" + hex(gktp.mikey) + "</mgktp:GKTP>";
+  }
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.2: a <GMK-GKTPs> or <MKFC-GKTPs> element: its <GKTP>s, then its <on-network-regrouped-GKTPs>
+// (the sequence of singleTypeGKTPsType, clause 7.7.4.2).
+std::string set_xml(std::string_view name, const GktpSet &set) {
+  std::string out = "<mgktp:" + std::string(name) + ">" + gktps_xml(set.gktps);
+  for (const auto &regrouped : set.regrouped)
+    out += "<mgktp:on-network-regrouped-GKTPs temporary-MCPTT-group-ID=\"" + escape(regrouped.temporary_group) + "\">" +
+           gktps_xml(regrouped.gktps) + "</mgktp:on-network-regrouped-GKTPs>";
+  return out + "</mgktp:" + std::string(name) + ">";
+}
+
+//------------------------------------------------------------------------------
+// Helper: the <GKTP> children of an element (other children are left to gktp_extensions).
+std::vector<Gktp> read_gktps(xmlNode *parent) {
+  std::vector<Gktp> out;
+  for (auto *node = parent->children; node; node = node->next) {
+    if (!named(node, "GKTP", gktpns)) continue;
+    Gktp gktp{attr(node, "id"), {}, 0};
+    require(!gktp.id.empty(), "missing GKTP id");
+    gktp.mikey = unhex(content(node));
+    if (const auto activation = attr(node, "activationtime"); !activation.empty())
+      gktp.activation = timevalue(activation);
+    out.push_back(std::move(gktp));
+  }
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// Helper: a <GMK-GKTPs> or <MKFC-GKTPs> element read.
+GktpSet read_set(xmlNode *node) {
+  GktpSet set{read_gktps(node), {}};
+  for (auto *child = node->children; child; child = child->next) {
+    if (!named(child, "on-network-regrouped-GKTPs", gktpns)) continue;
+    const auto temporary = attr(child, "temporary-MCPTT-group-ID");
+    require(!temporary.empty(), "missing temporary-MCPTT-group-ID");
+    set.regrouped.push_back({temporary, read_gktps(child)});
+  }
+  return set;
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: an MCS GKTP document of a group with the given <GKTPs> content.
+std::string gktp_document_xml(std::string_view group, const GktpDocument &document) {
+  require(!group.empty(), "empty GKTP document");
+  std::size_t count = 0;
+  if (document.gmk) count += check_set(*document.gmk);
+  if (document.mkfc) count += check_set(*document.mkfc);
+  require(count > 0, "empty GKTP document");
+  std::string out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><group xmlns=\"" + std::string(pocns) +
+                    "\" xmlns:mgktp=\"" + gktpns + "\"><list-service uri=\"" + escape(group) + "\"><mgktp:GKTPs>";
+  if (document.gmk) out += set_xml("GMK-GKTPs", *document.gmk);
+  if (document.mkfc) out += set_xml("MKFC-GKTPs", *document.mkfc);
+  return out + "</mgktp:GKTPs></list-service></group>";
+}
+
 //------------------------------------------------------------------------------
 // TS 24.481 clauses 7.7.2 and 7.7.8: an MCS GKTP document with one <GKTP> of <GMK-GKTPs> (the MIKEY-SAKKE
 // I_MESSAGE carrying the GMK) and its activation time.
 std::string gktp_document_xml(std::string_view group, std::string_view id, std::span<const std::uint8_t> mikey,
                               std::uint64_t now) {
   require(!group.empty() && !id.empty() && !mikey.empty(), "empty GKTP document");
-  return "<?xml version=\"1.0\" encoding=\"UTF-8\"?><group xmlns=\"" + std::string(pocns) + "\" xmlns:mgktp=\"" +
-         gktpns + "\"><list-service uri=\"" + escape(group) + "\"><mgktp:GKTPs><mgktp:GMK-GKTPs><mgktp:GKTP id=\"" +
-         escape(id) + "\" activationtime=\"" + date(now) + "\">" + hex(mikey) +
-         "</mgktp:GKTP></mgktp:GMK-GKTPs></mgktp:GKTPs></list-service></group>";
+  GktpDocument document;
+  document.gmk = GktpSet{{Gktp{std::string(id), Bytes(mikey.begin(), mikey.end()), now}}, {}};
+  return gktp_document_xml(group, document);
 }
 
 //------------------------------------------------------------------------------
-// TS 24.481 clauses 7.7.2 and 7.7.8: the GMK GKTP of the MCS GKTP document of a group, whatever its activation time
-// (the GMS may send the next one ahead of a key change).
-Bytes parse_gktp_document(std::string_view xml, std::string_view group) {
+// TS 24.481 clauses 7.7.2 and 7.7.8: the <GKTPs> of the MCS GKTP document of a group.
+GktpDocument parse_gktp_document_all(std::string_view xml, std::string_view group) {
   auto doc = document(xml);
   auto *root = xmlDocGetRootElement(doc.get());
   gktp_extensions(root);
@@ -749,10 +845,23 @@ Bytes parse_gktp_document(std::string_view xml, std::string_view group) {
   auto *list = one(root, "list-service", pocns);
   require(attr(list, "uri") == group, "GKTP group mismatch");
   auto *all = one(list, "GKTPs", gktpns);
-  auto *gmks = one(all, "GMK-GKTPs", gktpns);
-  auto *gktp = one(gmks, "GKTP", gktpns);
-  require(!attr(gktp, "id").empty(), "missing GKTP id");
-  return unhex(content(gktp));
+  GktpDocument out;
+  if (auto *gmks = one(all, "GMK-GKTPs", gktpns, false)) out.gmk = read_set(gmks);
+  if (auto *mkfcs = one(all, "MKFC-GKTPs", gktpns, false)) out.mkfc = read_set(mkfcs);
+  if (out.gmk) check_set(*out.gmk);
+  if (out.mkfc) check_set(*out.mkfc);
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 and 7.7.8: the GMK GKTP of the MCS GKTP document of a group, whatever its activation time
+// (the GMS may send the next one ahead of a key change); of several, the one activated last.
+Bytes parse_gktp_document(std::string_view xml, std::string_view group) {
+  const auto all = parse_gktp_document_all(xml, group);
+  require(all.gmk && !all.gmk->gktps.empty(), "missing security XML element");
+  const auto newest = std::max_element(all.gmk->gktps.begin(), all.gmk->gktps.end(),
+                                       [](const Gktp &a, const Gktp &b) { return a.activation < b.activation; });
+  return newest->mikey;
 }
 
 //------------------------------------------------------------------------------

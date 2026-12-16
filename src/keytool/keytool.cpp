@@ -78,25 +78,40 @@ json kms_certcache(const json &request) {
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 5.7.2: writes the GKTP document ("gktp") carrying a GMK to a recipient, MIKEY-SAKKE encrypted to
-// the recipient under the Home KMS.
-json gktp_create(const json &request, const PublicParameters &pub, const IdentityKeys &identity,
-                 const KeyParameterWireProfile &profile, std::uint64_t now) {
-  json result;
+// TS 33.180 clause 5.7.2: one GKTP carrying the GMK of a group (the "group_id", "key_hex", "random_hex", "csb_id",
+// "valid_from" and "valid_to" of entry) to a recipient, MIKEY-SAKKE encrypted to the recipient under the Home KMS.
+Gktp gktp_of(const json &entry, const std::string &recipient, const PublicParameters &pub, const IdentityKeys &identity,
+             const KeyParameterWireProfile &profile, std::uint64_t now) {
   KeyMessage message;
-  const auto key = unhex(request.at("key_hex").get<std::string>());
-  const auto random = unhex(request.at("random_hex").get<std::string>());
+  const auto key = unhex(entry.at("key_hex").get<std::string>());
+  const auto random = unhex(entry.at("random_hex").get<std::string>());
   if (key.size() != 16 || random.size() != 16) throw std::invalid_argument("invalid group key material");
   std::copy(key.begin(), key.end(), message.key.begin());
   message.random.assign(random.begin(), random.end());
-  const auto recipient = request.at("recipient").get<std::string>();
-  const auto group = request.at("group_id").get<std::string>();
-  const auto id = request.at("csb_id").get<std::uint32_t>();
+  const auto group = entry.at("group_id").get<std::string>();
+  const auto id = entry.at("csb_id").get<std::uint32_t>();
   message.csb_id = mcx::derive_guk_id(key, id, recipient);
   message.ntp_seconds = now;
-  message.properties = KeyProperties{0, 1, request.at("valid_from"), request.at("valid_to"), "", {group}};
-  const auto mikey = create_mikey(pub, pub, identity, recipient, message, &profile);
-  result["document"] = gktp_document_xml(group, std::to_string(id), mikey, now);
+  message.properties = KeyProperties{0, 1, entry.at("valid_from"), entry.at("valid_to"), "", {group}};
+  return {std::to_string(id), create_mikey(pub, pub, identity, recipient, message, &profile), now};
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 5.7.2 and TS 24.481 clauses 7.7.2 and 7.7.8: writes the GKTP document ("gktp") of a group for a
+// recipient: the group's GMK in <GMK-GKTPs>, and the GMK of each temporary group the group is a constituent of
+// ("regrouped": TS 33.180 clause 7.3.3.2) in an <on-network-regrouped-GKTPs> naming it.
+json gktp_create(const json &request, const PublicParameters &pub, const IdentityKeys &identity,
+                 const KeyParameterWireProfile &profile, std::uint64_t now) {
+  json result;
+  const auto recipient = request.at("recipient").get<std::string>();
+  const auto group = request.at("group_id").get<std::string>();
+  GktpSet gmks{{gktp_of(request, recipient, pub, identity, profile, now)}, {}};
+  for (const auto &entry : request.value("regrouped", json::array()))
+    gmks.regrouped.push_back(
+        {entry.at("group_id").get<std::string>(), {gktp_of(entry, recipient, pub, identity, profile, now)}});
+  GktpDocument document;
+  document.gmk = std::move(gmks);
+  result["document"] = gktp_document_xml(group, document);
   return result;
 }
 

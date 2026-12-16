@@ -326,6 +326,12 @@ func (svc *service) serveGroupDocument(writer http.ResponseWriter, request *http
 	}
 	group, ok := svc.group(id)
 	if !ok {
+		// TS 24.481 clause 7.2.8: a stored document the GMS ignores (an unknown element whose "must-understand" is
+		// "true") is still served whole to the MCS servers, its owner and managers, which ignore it in turn.
+		if doc, stored := svc.documentOf(id); stored && withList && (server || svc.mayManage(claims.MCPTTID, doc)) {
+			writeDocument(writer, request, doc.XML, groupDocumentMIME)
+			return
+		}
 		writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
 		return
 	}

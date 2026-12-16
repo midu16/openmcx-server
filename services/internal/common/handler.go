@@ -183,6 +183,7 @@ func (svc *service) routes(mux *http.ServeMux) error {
 		if err := svc.checkGroupDocuments(); err != nil {
 			return err
 		}
+		svc.generateStartupGroupKeys()
 		svc.routesGMS(mux)
 		svc.routesGroupDocuments(mux)
 		svc.routesGroupProvisioning(mux)

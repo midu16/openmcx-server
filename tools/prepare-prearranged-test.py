@@ -1234,20 +1234,22 @@ def add_mcvideo_policy(fixture):
 
 
 # ------------------------------------------------------------------------------
-def add_group_subscription(fixture):
-    """The MCData server subscribes, as an MCS server, to the group documents it reads
+def add_group_subscription(fixture, role='mcdata-server', section='mcdata'):
+    """The MCData (or MCVideo) server subscribes, as an MCS server, to the group documents it reads
     (TS 24.481 clause 6.3.13.2.2) at the PSI of the GMS's subscription proxy function (step b),
     which the MCPTT servers provide (their mcptt.gms_subscription_psi when the lab names one apart,
-    else their MCPTT PSI) and which accept the MCData server's PSI."""
-    data_path = fixture / 'generated/mcdata-server.json'
+    else their MCPTT PSI) and which accept the server's PSI."""
+    data_path = fixture / f'generated/{role}.json'
+    if not data_path.exists() or not (fixture / 'generated/mcptt-server.json').exists():
+        return
     data = json.loads(data_path.read_text())
     for path in sorted((fixture / 'generated').glob('mcptt-*.json')):
         cfg = json.loads(path.read_text())
         servers = cfg['mcptt'].setdefault('mcs_servers', [])
-        if data['mcdata']['service_uri'] not in servers:
-            servers.append(data['mcdata']['service_uri'])
+        if data[section]['service_uri'] not in servers:
+            servers.append(data[section]['service_uri'])
         if path.name == 'mcptt-server.json':
-            data['mcdata']['group_subscription_uri'] = cfg['mcptt'].get(
+            data[section]['group_subscription_uri'] = cfg['mcptt'].get(
                 'gms_subscription_psi', cfg['mcptt']['service_uri']
             )
         path.write_text(json.dumps(cfg, indent=2) + '\n')
@@ -2850,6 +2852,14 @@ def main():
         '24.484 6.3.13.2.2 p1 d)): the CSK in an application/mikey body, the mcptt-info and resource-lists protected',
     )
     parser.add_argument(
+        '--gms-identity-hiding',
+        action='store_true',
+        help='With --protected: the clients\' group document and GKTP subscriptions with identity hiding '
+        '(gms.identity_hiding, TS 24.481 6.3.13.2.1 p2 d)): a CSK of each in an application/mikey body, the mcptt-info '
+        'and resource-lists protected; the clients log these CSKs to /tmp/csk.keylog (MCX_CSK_KEYLOGFILE, lab only) for '
+        'the probe that reads the capture',
+    )
+    parser.add_argument(
         '--protection-documents-only',
         action='store_true',
         help='Test aid: remove the local confidentiality_protection and integrity_protection switches from every '
@@ -3182,6 +3192,8 @@ def main():
         parser.error('--designated-group requires --priority')
     if args.cms_identity_hiding and not args.protected:
         parser.error('--cms-identity-hiding requires --protected (the CSK needs the KMS)')
+    if args.gms_identity_hiding and not args.protected:
+        parser.error('--gms-identity-hiding requires --protected (the CSK needs the KMS)')
     if (args.xml_protection or args.integrity_protection) and not args.protected:
         parser.error("--xml-protection and --integrity-protection require --protected")
     if args.xml_only and not (args.xml_protection or args.integrity_protection):
@@ -3539,6 +3551,7 @@ def main():
         add_functional_aliases(fixture, source)
     if args.mcvideo:
         add_mcvideo_policy(fixture)
+        add_group_subscription(fixture, 'mcvideo-server', 'mcvideo')
     if args.protected and not args.xml_only and (args.adhoc or args.mcvideo):
         add_adhoc_security(fixture)
     if args.mcdata:
@@ -3780,6 +3793,17 @@ def main():
                 environment.append('MCX_LOG=debug')
             else:
                 environment['MCX_LOG'] = 'debug'
+    if args.gms_identity_hiding:
+        # Lab only: the clients log their CSKs (MCX_CSK_KEYLOGFILE, those of the hidden subscriptions included) inside
+        # their containers, so that a probe can read the protected subscriptions it captures (gm_conformance.py).
+        for name, service in compose['services'].items():
+            if not name.startswith('client-'):
+                continue
+            environment = service.setdefault('environment', {})
+            if isinstance(environment, list):
+                environment.append('MCX_CSK_KEYLOGFILE=/tmp/csk.keylog')
+            else:
+                environment['MCX_CSK_KEYLOGFILE'] = '/tmp/csk.keylog'
     if args.no_client_certificates:
         # The access name of the clients, resolved in the lab network (tools/provision.py: "access_name").
         compose['services']['sip-core']['networks'] = {'mcx': {'aliases': ['sip-core.' + source['domain']]}}
@@ -3817,6 +3841,14 @@ def main():
             path = fixture / f'generated/{role}.json'
             cfg = json.loads(path.read_text())
             cfg.setdefault('cms', {})['identity_hiding'] = True
+            path.write_text(json.dumps(cfg, indent=2) + '\n')
+    if args.gms_identity_hiding:
+        # TS 24.481 clause 6.3.13.2.1 p2 d): "if identity hiding is required" (no configuration item says when: a client
+        # setting, gms.identity_hiding).
+        for role in ('client-a', 'client-b', 'client-c', 'client-d'):
+            path = fixture / f'generated/{role}.json'
+            cfg = json.loads(path.read_text())
+            cfg.setdefault('gms', {})['identity_hiding'] = True
             path.write_text(json.dumps(cfg, indent=2) + '\n')
     if args.group_keys_expires is not None:
         # The Expires of the clients' GKTP subscriptions (local policy, subscriptions.group_keys_expires_s): a short

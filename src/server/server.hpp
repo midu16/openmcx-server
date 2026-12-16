@@ -16,6 +16,7 @@
 // TS 24.484 V19.6.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), TS 24.545, TS 29.283, RFC 3891, RFC 5359, RFC 5874.
 #pragma once
 
+#include "group_session.hpp"
 #include "mcx/acknowledged_call.hpp"
 #include "mcx/adhoc_call.hpp"
 #include "mcx/admission.hpp"
@@ -36,9 +37,9 @@
 #include "mcx/non_controlling.hpp"
 #include "mcx/pre_established.hpp"
 #include "mcx/priority_receipt.hpp"
-#include "mcx/refer.hpp"
 #include "mcx/private_call.hpp"
 #include "mcx/protected_call.hpp"
+#include "mcx/refer.hpp"
 #include "mcx/runtime.hpp"
 #include "mcx/rx.hpp"
 #include "mcx/seal_location.hpp"
@@ -49,16 +50,16 @@
 #include "parts/alias_registry.hpp"
 #include "parts/common_services.hpp"
 #include "parts/counters.hpp"
-#include "parts/service_config_client.hpp"
+#include "parts/group_document_subscriber.hpp"
 #include "parts/location_service.hpp"
 #include "parts/message_parts.hpp"
 #include "parts/peer_registration.hpp"
 #include "parts/peers.hpp"
 #include "parts/program.hpp"
 #include "parts/served_users.hpp"
-#include "parts/subscription_protection.hpp"
+#include "parts/service_config_client.hpp"
 #include "parts/settings_subscriptions.hpp"
-#include "group_session.hpp"
+#include "parts/subscription_protection.hpp"
 #include "parts/task_queue.hpp"
 #include "pre_session_rules.hpp"
 #include "request_values.hpp"
@@ -413,6 +414,7 @@ protected:
   struct KeySubscription {
     std::string user, group, dialog;
     std::int64_t expires = 0;
+    // The identifier of the GKTP document content last notified ("document_id" of the GMS: its GMK and regrouped GMKs).
     std::uint32_t key_id = 0;
     std::uint64_t next_poll = 0;
     bool pending = false;
@@ -933,6 +935,21 @@ protected:
                                        service_config_ = std::move(values);
                                        signalling_protection_ = protection;
                                      }}};
+
+  // TS 24.481 clause 6.3.13.2.2: with <service>.group_subscription_uri (the PSI of the GMS subscription proxy function,
+  // which another server of this system may provide), the server subscribes to the documents of the groups it reads
+  // (group_profile), one subscription whose list changes by a re-SUBSCRIBE in its dialog
+  // (parts/group_document_subscriber.hpp). It reads each group document anew, so a change notified is reported only.
+  GroupDocumentSubscriber group_subscriber_{
+      cfg_.at(svc_.name).value("group_subscription_uri", std::string{}),
+      group_document_callbacks(
+          sip_, [this](std::function<void()> task) { schedule(std::move(task)); },
+          [](const std::string &kind, const Json &detail) { event(kind, detail); },
+          [](const std::string &group, bool removed) {
+            event("group_document_changed", {{"group", group}, {"removed", removed}});
+          })};
+  // TS 24.481 clause 6.3.13.2.2: whether an outgoing request is of that subscription (no client's key protects it).
+  bool own_group_subscription(const SipTransmission &transmission) const;
 
   // The call settings the service configuration document has (TS 24.484 clauses 8.4.2.7 and 9.4.2.7).
   Json call_settings() const { return service_config_.value("call_settings", Json::object()); }

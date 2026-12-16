@@ -671,6 +671,15 @@ LABS = [
         ['protected_regroup_scenario'],
         ['mcptt', 'regroup', 'protected'],
     ),
+    # TS 24.481 clauses 6.3.14 and 7.7.2 with TS 33.180 clause 7.3.3.2: temporary groups with protected media, keyed
+    # with their own GMK, which the constituent groups' GKTP documents carry while regrouped.
+    lab(
+        'regroup-protected-temporary',
+        'single',
+        ['--regroup'] + KEYS,
+        ['temporary_group_scenario'],
+        ['mcptt', 'regroup', 'protected'],
+    ),
     # TS 24.379 clauses 10.1.1.4.1.2 and 10.1.1.5, TS 24.380 clause 6.5: south controlled by mcptt-south, which is the
     # non-controlling function of south in the calls on temporary groups of north and south; combined and split. With
     # floor request queues: the active queue of a joined call moves to the controlling function (clause 6.5.2.3.3).

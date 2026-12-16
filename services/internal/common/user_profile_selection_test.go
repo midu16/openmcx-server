@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"reflect"
@@ -134,24 +133,52 @@ func TestSeveralUserProfiles(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.484 clause 6.3.13.3.2.2: the subscription function gets the entity tag of the further profile a subscription
-// names, and of the configured one for a name without a document.
+// TS 24.484 clause 6.3.13.3.2.2 step e with RFC 5875 and RFC 5874: the subscription function gets the entity tag of
+// each document a subscription names under that name: the configured profile and a further profile; a name of no
+// document is not found (nothing to report) until the document is created, and again once it is deleted. The
+// retrieval of the documents is the same.
 func TestFurtherProfileInSubscription(test *testing.T) {
-	run := newCMSTest(test, testConfig())
-	base := mcpttProfileAUID + "/users/" + alicePTT + "/"
-	second := strings.Replace(run.want(200, "GET", base+"mcptt-user-profile-1.xml", run.alice, "", ""),
-		`user-profile-index="1"`, `user-profile-index="2"`, 1)
-	run.want(201, "PUT", base+"mcptt-user-profile-2.xml", run.bob, second, userProfileMIME)
-	for name, want := range map[string]string{"mcptt-user-profile-2.xml": documentETag([]byte(second)), "mcptt-user-profile-5.xml": ""} {
-		request := httptest.NewRequest(http.MethodGet, "/internal/configuration-document?"+url.Values{"auid": {mcpttProfileAUID},
-			"xui": {alicePTT}, "document": {name}}.Encode(), nil)
-		asNetworkEntity(request, run.cfg.ServerClientID, run.cfg.ServerSecret, testServerIdentity)
+	for _, service := range []struct{ name, auid, id, mime string }{
+		{"mcptt", mcpttProfileAUID, alicePTT, userProfileMIME},
+		{"mcvideo", mcvideoProfileAUID, aliceVideo, mcvideoProfileMIME},
+		{"mcdata", mcdataProfileAUID, aliceData, mcdataProfileMIME},
+	} {
+		test.Run(service.name, func(test *testing.T) {
+			run := newCMSTest(test, mcvideoConfig(mcdataLocationConfig(testConfig())))
+			name := func(index string) string { return service.name + "-user-profile-" + index + ".xml" }
+			path := func(index string) string { return service.auid + "/users/" + service.id + "/" + name(index) }
+			tag := func(index string, code int, want string) {
+				test.Helper()
+				rr := httptest.NewRecorder()
+				run.cms.ServeHTTP(rr, internalRequest(run.cfg, "/internal/configuration-document?"+url.Values{
+					"auid": {service.auid}, "xui": {service.id}, "document": {name(index)}, "reader": {alicePTT}}.Encode()))
+				reply := map[string]string{}
+				_ = json.Unmarshal(rr.Body.Bytes(), &reply)
+				if rr.Code != code || code == 200 && (reply["document"] != name(index) || reply["document_etag"] != want) {
+					test.Fatalf("%s: %d %s, want %d %s", name(index), rr.Code, rr.Body.String(), code, want)
+				}
+			}
+			configured := run.want(200, "GET", path("1"), run.alice, "", "")
+			tag("1", 200, documentETag([]byte(configured)))
+			// No document of this name: neither read nor reported.
+			run.want(404, "GET", path("5"), run.alice, "", "")
+			tag("5", 404, "")
+			further := strings.Replace(configured, `user-profile-index="1"`, `user-profile-index="5"`, 1)
+			run.want(201, "PUT", path("5"), run.bob, further, service.mime)
+			tag("5", 200, documentETag([]byte(further)))
+			tag("1", 200, documentETag([]byte(run.want(200, "GET", path("1"), run.alice, "", "")))) // as read
+			run.want(200, "DELETE", path("5"), run.bob, "", "")
+			tag("5", 404, "")
+		})
+	}
+	// The location user configuration document of another index is not found either.
+	run := newCMSTest(test, mcdataLocationConfig(testConfig()))
+	for document, code := range map[string]int{"location-user-config-1.xml": 200, "location-user-config-7.xml": 404} {
 		rr := httptest.NewRecorder()
-		run.cms.ServeHTTP(rr, request)
-		body := rr.Body.String()
-		if rr.Code != 200 || want != "" && !strings.Contains(body, strings.Trim(want, `"`)) ||
-			want == "" && !strings.Contains(body, "mcptt-user-profile-1.xml") {
-			test.Fatalf("%s: %d %s", name, rr.Code, body)
+		run.cms.ServeHTTP(rr, internalRequest(run.cfg, "/internal/configuration-document?"+url.Values{
+			"auid": {locationConfigAUID}, "xui": {alicePTT}, "document": {document}, "reader": {alicePTT}}.Encode()))
+		if rr.Code != code || code == 200 && !strings.Contains(rr.Body.String(), document) {
+			test.Fatalf("%s: %d %s", document, rr.Code, rr.Body.String())
 		}
 	}
 }

@@ -19,6 +19,21 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.13.3.2.2 p3 with TS 24.379 clause 6.6.2.3.4: the signalling profile and the xcap-diff selectors.
+const xmlsec::Profile &subscription_profile(std::string_view info_prefix) {
+  const auto with_selectors = [](std::string_view prefix) {
+    auto out = xmlsec::signalling_profile(prefix);
+    out.uri_attributes.insert({{"document", "sel"}, {"element", "sel"}});
+    return out;
+  };
+  static const auto mcptt = with_selectors("mcptt");
+  static const auto mcvideo = with_selectors("mcvideo");
+  if (info_prefix == "mcptt") return mcptt;
+  if (info_prefix == "mcvideo") return mcvideo;
+  throw std::invalid_argument("no subscription protection profile for this service");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.3.2.2 steps a) and b): "the CSK is received in an application/mikey MIME body of the initial
 // SIP SUBSCRIBE request" (TS 24.379 clause 7.2.2 step 3 for its coding: the MIKEY-SAKKE I_MESSAGE of TS 33.180 clause
 // 5.4). A CSK-ID already held for the dialog (KeyClient::key_id, read before the I_MESSAGE is opened) is the same

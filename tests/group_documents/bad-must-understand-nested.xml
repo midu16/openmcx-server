@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.481 clause 7.2.8: also inside an entry, with the OMA XDM extensions attribute and the xs:boolean "1". -->
+<group xmlns="urn:oma:xml:poc:list-service" xmlns:oxe="urn:oma:xml:xdm:extensions">
+  <list-service uri="sip:team@mcx.test">
+    <list><entry uri="sip:alice@mcx.test"><x:new xmlns:x="urn:example:new" oxe:must-understand="1"/></entry></list>
+  </list-service>
+</group>

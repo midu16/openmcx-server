@@ -273,6 +273,51 @@ void service_parts(Json &group, xmlNode *list_service, const std::vector<xmlNode
 }
 
 //------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: whether an element is of a namespace clause 7.2.2 specifies for an MCS group document (those
+// of the schemas of clause 7.2.4 and the ones they import), or this project's configuration element, understood.
+bool specified(const xmlNode *node) {
+  static constexpr const char *namespaces[] = {poc_ns,
+                                               mcpttgi_ns,
+                                               common_policy_ns,
+                                               "urn:oma:xml:xdm:common-policy",
+                                               xdm_extensions_ns,
+                                               resource_lists_ns,
+                                               "urn:oma:xml:xdm:resource-list:oma-uriusage",
+                                               configuration_ns};
+  if (!node->ns) return false;
+  for (const auto *ns : namespaces)
+    if (xmlStrEqual(node->ns->href, BAD_CAST ns)) return true;
+  return false;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: a group document with an element not specified in clause 7.2.2 whose "must-understand"
+// attribute is "true" (xs:boolean: also "1") is ignored: it is refused here, so the server has no such group.
+void must_understand(xmlNode *node) {
+  for (auto element = node; element; element = element->next) {
+    if (element->type != XML_ELEMENT_NODE) continue;
+    if (!specified(element)) {
+      const auto mandatory = trim(attr(element, "must-understand"));
+      if (mandatory == "true" || mandatory == "1")
+        invalid("a group document with an unknown element whose \"must-understand\" is \"true\" is ignored "
+                "(TS 24.481 clause 7.2.8)");
+    }
+    if (element->children) must_understand(element->children);
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8 with RFC 4745 section 7: whether a rule's <conditions> hold only conditions this server
+// knows (<is-list-member>, <identity>); an unknown one evaluates to FALSE, so the rule does not apply.
+bool known_conditions(xmlNode *conditions) {
+  for (auto node = conditions->children; node; node = node->next)
+    if (node->type == XML_ELEMENT_NODE && !is(node, "is-list-member", poc_ns) &&
+        !is(node, "identity", common_policy_ns))
+      return false;
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.12.1 (RFC 4745): the rules: the actions of an <is-list-member> rule are settings for every
 // member, those of an <identity> rule lists of the members it names.
 void rules(Json &group, xmlNode *ruleset) {
@@ -291,7 +336,7 @@ void rules(Json &group, xmlNode *ruleset) {
   for (auto rule : children(ruleset, "rule", common_policy_ns)) {
     const auto conditions = child(rule, "conditions", common_policy_ns);
     const auto granted = child(rule, "actions", common_policy_ns);
-    if (!conditions || !granted) continue;
+    if (!conditions || !granted || !known_conditions(conditions)) continue;
     const bool every = child(conditions, "is-list-member", poc_ns) != nullptr;
     std::vector<std::string> named;
     if (!every)
@@ -375,6 +420,7 @@ Json parse_group_document(std::string_view xml) {
   auto doc = document(xml, max_group_document);
   auto root = xmlDocGetRootElement(doc.get());
   if (!is(root, "group", poc_ns)) invalid("not a group document");
+  must_understand(root);
   const auto list_service = child(root, "list-service", poc_ns);
   Json group{{"id", list_service ? attr(list_service, "uri") : std::string{}}};
   if (group["id"].get_ref<const std::string &>().empty()) invalid("group document without a list-service uri");

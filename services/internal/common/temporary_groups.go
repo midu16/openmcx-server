@@ -345,6 +345,9 @@ func (svc *service) createTemporaryGroup(writer http.ResponseWriter, request *ht
 		fail(http.StatusInternalServerError, "storage_unavailable")
 		return
 	}
+	// TS 33.180 clause 7.3.3.2 and TS 24.481 clause 7.7.11 c): the GMS creates the GMK of the temporary group as it is
+	// formed.
+	svc.generateGroupKey(group.ID)
 	etag := documentETag(document)
 	result["status"] = http.StatusOK
 	writer.Header().Set("ETag", etag)

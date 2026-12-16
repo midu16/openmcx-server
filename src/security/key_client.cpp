@@ -778,12 +778,41 @@ std::pair<keying::KeyMessage, std::string> KeyClient::accept_pck(std::string_vie
 // 5.2.3, annex F.1.3), and that salt is removed again.
 keying::KeyMessage KeyClient::open_group(std::string_view gms, std::string_view group, std::string_view xml) {
   require(!group.empty(), "missing group identity");
+  return open_group_message(gms, group, keying::parse_gktp_document(xml, group));
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 annex H.2: an MKFC from the GMS, distributed as a GMK with a zero user salt.
+keying::KeyMessage KeyClient::open_mkfc(std::string_view gms, std::string_view group,
+                                        std::span<const std::uint8_t> message) {
+  require(!group.empty(), "missing group identity");
+  std::lock_guard lock(impl_->mutex);
+  auto now = now_ntp();
+  impl_->ensure_provisioned(now);
+  now = now_ntp();
+  auto key = keying::open_mikey(impl_->parameters, impl_->lookup(), impl_->identity, gms, message, now, impl_->skew,
+                                &impl_->profile);
+  require((key.csb_id >> 28) == 4 && key.properties && key.properties->type == 4, "received key is not an MKFC");
+  const auto &properties = *key.properties;
+  require((properties.status & 1) != 0, "key revoked");
+  require(!properties.expiry_unix_seconds || now - ntp_epoch < properties.expiry_unix_seconds, "key expired");
+  require(properties.groups.empty() ||
+              std::find(properties.groups.begin(), properties.groups.end(), group) != properties.groups.end(),
+          "key not authorized for group");
+  impl_->check_random(key, gms);
+  return key;
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clauses 5.7.2 and 7.3.3.2: one GMK I_MESSAGE of a GKTP document, as open_group.
+keying::KeyMessage KeyClient::open_group_message(std::string_view gms, std::string_view group,
+                                                 std::span<const std::uint8_t> message) {
+  require(!group.empty(), "missing group identity");
   std::lock_guard lock(impl_->mutex);
   auto now = now_ntp();
   impl_->ensure_provisioned(now);
   now = now_ntp();
 
-  const auto message = keying::parse_gktp_document(xml, group);
   auto key = keying::open_mikey(impl_->parameters, impl_->lookup(), impl_->identity, gms, message, now, impl_->skew,
                                 &impl_->profile);
   require((key.csb_id >> 28) == 0 && key.properties && key.properties->type == 0, "received key is not a GMK");

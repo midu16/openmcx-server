@@ -128,7 +128,10 @@ flowchart LR
   interface and compare entity tags (`McServer::docsub_tick`, `src/server/group_documents.cpp`,
   `src/server/configuration.cpp`); the MCPTT server is the SIP front (subscription proxy function) of the GMS and CMS
   for the clients' `xcap-diff` subscriptions, and for the MCS servers' subscriptions to group documents (TS 24.481
-  clause 6.3.13.2.2) and to their service configuration documents (TS 24.484 clause 6.3.13.3.2.4).
+  clause 6.3.13.2.2) and to their service configuration documents (TS 24.484 clause 6.3.13.3.2.4). The MCData and
+  MCVideo servers (`<service>.group_subscription_uri`, the PSI of that function) each keep one group document
+  subscription whose list grows as they read groups and shrinks when a document is removed, changed and refreshed by
+  a re-SUBSCRIBE in its dialog (`GroupDocumentSubscriber`, `src/server/parts/group_document_subscriber.cpp`).
 
 ## 2. Source tree
 

@@ -134,7 +134,8 @@ SipResponse DataServer::dispatch(const SipMessage &request) {
     // A request of the controlling function within a communication passed on from a pre-established session.
     if (auto relayed = pre_relay_in_dialog(request)) return *relayed;
     if (request.method == "NOTIFY" && get_header(request.headers, "Event") == "xcap-diff") {
-      if (auto notified = group_documents_notified(request)) return *notified;
+      // TS 24.481 clause 6.3.13.2.2: a NOTIFY of the subscription to group documents.
+      if (auto notified = group_subscriber_.notified(request)) return *notified;
       // TS 24.484 clause 6.3.13.2.3: a NOTIFY of the subscription to the MCData service configuration document.
       if (auto notified = service_config_client_.notified(request)) return *notified;
     }

@@ -117,6 +117,82 @@ int main() {
       extended.insert(extended.find("<mgktp:GKTPs") + 12, " other=\"2\"");
       check(parse_gktp_document(extended, "sip:g@example.org") == mikey, "unknown GKTP attribute not ignored");
     }
+    {
+      // TS 24.481 clause 7.7.2 p5 a), b), p6 a), b), p8 a), b), p10 a), b) and clause 7.7.8: <GKTPs> with zero or one
+      // <GMK-GKTPs> and <MKFC-GKTPs>, each with <GKTP>s and <on-network-regrouped-GKTPs> (whose
+      // "temporary-MCPTT-group-ID" names the temporary group) in that order; written and read back.
+      const Bytes regrouped_gmk{9, 8, 7}, mkfc{4, 4, 4}, regrouped_mkfc{5, 5}, next{1, 1};
+      GktpDocument written;
+      written.gmk = GktpSet{{Gktp{"g1", mikey, now}, Gktp{"g2", next, now + 60}},
+                            {RegroupedGktps{"sip:t@example.org", {Gktp{"t1", regrouped_gmk, now}}}}};
+      written.mkfc =
+          GktpSet{{Gktp{"m1", mkfc, now}}, {RegroupedGktps{"sip:t@example.org", {Gktp{"tm1", regrouped_mkfc, now}}}}};
+      const auto xml = gktp_document_xml("sip:g@example.org", written);
+      const auto gmks = xml.find("<mgktp:GMK-GKTPs>"), mkfcs = xml.find("<mgktp:MKFC-GKTPs>");
+      check(gmks != std::string::npos && mkfcs > gmks &&
+                xml.find("<mgktp:on-network-regrouped-GKTPs temporary-MCPTT-group-ID=\"sip:t@example.org\">", gmks) <
+                    mkfcs &&
+                xml.find("<mgktp:on-network-regrouped-GKTPs", gmks) > xml.find("id=\"g2\"") &&
+                xml.find("<mgktp:on-network-regrouped-GKTPs", mkfcs) != std::string::npos,
+            "GMK-GKTPs then MKFC-GKTPs, each with GKTP then on-network-regrouped-GKTPs");
+      const auto read = parse_gktp_document_all(xml, "sip:g@example.org");
+      check(read.gmk && read.mkfc && read.gmk->gktps.size() == 2 && read.gmk->gktps[1].mikey == next &&
+                read.gmk->gktps[1].activation == now + 60 && read.gmk->regrouped.size() == 1 &&
+                read.gmk->regrouped[0].temporary_group == "sip:t@example.org" &&
+                read.gmk->regrouped[0].gktps[0].mikey == regrouped_gmk && read.mkfc->gktps[0].mikey == mkfc &&
+                read.mkfc->regrouped[0].gktps[0].mikey == regrouped_mkfc &&
+                read.mkfc->regrouped[0].gktps[0].id == "tm1",
+            "GKTP document with regrouped GKTPs and MKFC-GKTPs read back");
+      // The group's own GMK: of two GKTPs (a key change transition), the one activated last.
+      check(parse_gktp_document(xml, "sip:g@example.org") == next, "the newest own GMK GKTP");
+      // Only MKFCs: no GMK of the group.
+      GktpDocument only_mkfc;
+      only_mkfc.mkfc = written.mkfc;
+      const auto mkfc_xml = gktp_document_xml("sip:g@example.org", only_mkfc);
+      check(!parse_gktp_document_all(mkfc_xml, "sip:g@example.org").gmk, "MKFC-GKTPs without GMK-GKTPs");
+      rejects([&] { parse_gktp_document(mkfc_xml, "sip:g@example.org"); });
+      // Clause 7.7.8: "id" unique and activation times different within one parent; a regrouped GKTPs element names
+      // its temporary group, once per parent.
+      auto same = written;
+      same.gmk->gktps[1].id = "g1";
+      rejects([&] { gktp_document_xml("sip:g@example.org", same); });
+      same = written;
+      same.gmk->gktps[1].activation = now;
+      rejects([&] { gktp_document_xml("sip:g@example.org", same); });
+      same = written;
+      same.gmk->regrouped.push_back(same.gmk->regrouped[0]);
+      rejects([&] { gktp_document_xml("sip:g@example.org", same); });
+      same = written;
+      same.gmk->regrouped[0].temporary_group.clear();
+      rejects([&] { gktp_document_xml("sip:g@example.org", same); });
+      rejects([&] { gktp_document_xml("sip:g@example.org", GktpDocument{}); });
+      // The same id in different parents is allowed (clause 7.7.8: "within the same parent element").
+      same = written;
+      same.gmk->regrouped[0].gktps[0].id = "g1";
+      check(parse_gktp_document_all(gktp_document_xml("sip:g@example.org", same), "sip:g@example.org")
+                    .gmk->regrouped.size() == 1,
+            "the same GKTP id in another parent");
+      auto unnamed = xml;
+      const std::string attribute = " temporary-MCPTT-group-ID=\"sip:t@example.org\"";
+      unnamed.replace(unnamed.find(attribute), attribute.size(), "");
+      rejects([&] { parse_gktp_document_all(unnamed, "sip:g@example.org"); });
+      // Clause 7.7.8 p1, p2: within the new elements, an unknown must-understand element makes the document ignored;
+      // another one is ignored.
+      auto extended = xml;
+      extended.insert(extended.find("<mgktp:GKTP id=\"tm1\""),
+                      "<x:new xmlns:x=\"urn:example:new\" must-understand=\"true\"/>");
+      rejects([&] { parse_gktp_document_all(extended, "sip:g@example.org"); });
+      extended = xml;
+      extended.insert(extended.find("<mgktp:GKTP id=\"tm1\""), "<x:new xmlns:x=\"urn:example:new\"/>");
+      check(parse_gktp_document_all(extended, "sip:g@example.org").mkfc->regrouped[0].gktps.size() == 1,
+            "unknown element in on-network-regrouped-GKTPs ignored");
+      // The xcap-diff of a NOTIFY carries the new elements through.
+      const auto diff = gktp_xcap_diff(xml, "sip:g@example.org", "https://gms.example.org/xcap-root/");
+      const auto back = parse_gktp_document_all(
+          parse_gktp_xcap_diff(diff, "sip:g@example.org", "https://gms.example.org/xcap-root/"), "sip:g@example.org");
+      check(back.gmk && back.mkfc && back.gmk->regrouped.size() == 1 && back.mkfc->regrouped.size() == 1,
+            "regrouped GKTPs and MKFC-GKTPs through the xcap-diff");
+    }
     check(gktp_selector("sip:g@example.org").find("org.3gpp.MCPTT-GKTP/global/byGroupID/sip:g@example.org/~~/") ==
               0,
           "standard GKTP selector");

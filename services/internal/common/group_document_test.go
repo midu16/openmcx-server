@@ -411,3 +411,61 @@ func TestGroupDocumentServiceMembers(test *testing.T) {
 		test.Errorf("unsupported MCData, protected group: %s", raw)
 	}
 }
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8 (gaps GM4, GM5): a document with an unknown element whose "must-understand" is "true" is
+// stored and served whole to the owner and the MCS servers, but ignored where it is used: the GMS has no such group
+// and a member reads nothing; an unknown condition of a rule evaluates to FALSE (RFC 4745 section 7), so a member does
+// not get the other members; an unknown element without "must-understand" "true" outside <conditions> is ignored.
+func TestGroupDocumentUnknownElements(test *testing.T) {
+	cfg, key := testConfig(), testKey(test)
+	cfg.Users[0].GroupManagement = &GroupManagementPolicy{Create: true}
+	handler := roleHandler(test, RoleGMS, cfg, key, test.TempDir())
+	send := func(user, method, path, body string) *httptest.ResponseRecorder {
+		request := bearerRequest(method, path, tokenFor(test, cfg, key, user, testNow, cfg.ServerClientID), strings.NewReader(body))
+		request.Header.Set("Content-Type", groupDocumentMIME)
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, request)
+		return rr
+	}
+	document := func(name, conditions, extra string) string {
+		return `<group xmlns="urn:oma:xml:poc:list-service" xmlns:cp="urn:ietf:params:xml:ns:common-policy" ` +
+			`xmlns:gi="urn:3gpp:ns:mcpttGroupInfo:1.0" xmlns:x="urn:example:new"><list-service uri="sip:` + name + `@mcx.test">` +
+			`<list><entry uri="sip:alice@mcx.test"/><entry uri="sip:bob@mcx.test"/></list><cp:ruleset><cp:rule id="m">` +
+			`<cp:conditions><is-list-member/>` + conditions + `</cp:conditions><cp:actions><gi:on-network-allow-getting-member-list>` +
+			`true</gi:on-network-allow-getting-member-list></cp:actions></cp:rule></cp:ruleset>` + extra + `</list-service></group>`
+	}
+	users := groupsAUID + "/users/" + url.PathEscape("sip:alice@mcx.test") + "/"
+	for _, testCase := range []struct {
+		name, conditions, extra string
+		ignored, others         bool
+	}{
+		{"known", "", `<x:new must-understand="false">1</x:new>`, false, true},
+		{"mandatory", "", `<x:new must-understand="true">1</x:new>`, true, false},
+		{"condition", "<x:unknown/>", "", false, false},
+	} {
+		raw := document(testCase.name, testCase.conditions, testCase.extra)
+		if rr := send("alice", http.MethodPut, users+testCase.name, raw); rr.Code != http.StatusCreated {
+			test.Fatalf("%s: stored %d %s", testCase.name, rr.Code, rr.Body.String())
+		}
+		id := "sip:" + testCase.name + "@mcx.test"
+		server, rr := groupAsServer(handler, cfg, id)
+		if rr.Code != http.StatusOK && !testCase.ignored {
+			test.Errorf("%s: the MCS server read %d", testCase.name, rr.Code)
+		}
+		if testCase.ignored && (!strings.Contains(rr.Body.String(), "must-understand") || server.ID != "") {
+			test.Errorf("%s: the MCS server gets the stored document and ignores it: %d %s", testCase.name, rr.Code, rr.Body.String())
+		}
+		if owner := send("alice", http.MethodGet, users+testCase.name, ""); owner.Code != http.StatusOK || owner.Body.String() != raw {
+			test.Errorf("%s: the owner reads %d %s", testCase.name, owner.Code, owner.Body.String())
+		}
+		member := send("bob", http.MethodGet, groupPath(id), "")
+		switch {
+		case testCase.ignored && member.Code != http.StatusNotFound:
+			test.Errorf("%s: a member of an ignored document reads %d %s", testCase.name, member.Code, member.Body.String())
+		case !testCase.ignored && (member.Code != http.StatusOK || strings.Contains(member.Body.String(), "sip:alice@") != testCase.others):
+			test.Errorf("%s: bob reads %d, alice listed %v (want %v)", testCase.name, member.Code,
+				strings.Contains(member.Body.String(), "sip:alice@"), testCase.others)
+		}
+	}
+}

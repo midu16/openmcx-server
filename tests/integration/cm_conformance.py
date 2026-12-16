@@ -105,9 +105,28 @@ def entries(text):
         return []
 
 
+# TS 24.379 clause 6.6.2.3.4: a URI encrypted in place, sip:<cipher>;iv=<iv>;key-id=<XPK-ID>;alg=128-aes-gcm@<domain>.
+ENCRYPTED_URI = re.compile(
+    r"sip:[^;\s\"]+;iv=[^;\s\"]+;key-id=([^;\s\"]+);alg=128-aes-gcm@mc1-encryption\.3gppnetwork\.org"
+)
+DIFF = "application/xcap-diff+xml"
+
+
 def selected(message):
-    """The documents a xcap-diff NOTIFY names: sel."""
-    return re.findall(r'<document sel="([^"]+)"', message["body"])
+    """The documents a xcap-diff NOTIFY names in the clear: sel (with identity hiding they are encrypted:
+    hidden_selectors)."""
+    return [s for s in re.findall(r'<document sel="([^"]+)"', message["body"]) if not ENCRYPTED_URI.fullmatch(s)]
+
+
+def selectors(message):
+    """The "sel" attributes of the <document> and <element> elements of a NOTIFY's xcap-diff body, as on the wire."""
+    text = dict(parts(message)).get(DIFF, "")
+    return re.findall(r'<(?:\w+:)?(?:document|element)\b[^>]*?\ssel="([^"]+)"', text)
+
+
+def hidden_selectors(message):
+    """The selectors of a NOTIFY encrypted as URIs (TS 24.379 clause 6.6.2.3.4)."""
+    return [s for s in selectors(message) if ENCRYPTED_URI.fullmatch(s)]
 
 
 MIKEY, SIGNED = "application/mikey", "application/vnd.3gpp.mcptt-signed+xml"
@@ -336,12 +355,91 @@ class Run:
             raise RuntimeError("cm_sip: " + (done.stderr or done.stdout)[-1500:])
         self.crafted = json.loads(done.stdout.strip().splitlines()[-1])
         self.support, self.mcptt_profile = support, mcptt_profile
+        # A subscription of client-c to its MCPTT user profile 9, which does not exist; client-a creates it while the
+        # subscription runs, then deletes it (RFC 5875, RFC 5874).
+        absent = profile.replace("-profile-1.xml", "-profile-9.xml")
+        self.delete(absent)  # none left from an earlier run
+        job = dict(
+            job,
+            steps=[
+                dict(
+                    name="absent",
+                    uri=psi,
+                    entries=[absent[absent.index("org.3gpp.") :]],
+                    wait=32,
+                )
+            ],
+        )
+        probe = subprocess.Popen(self.cli + ['exec', '-T', 'client-c', 'python3', '-c', SIP_SCRIPT, '/config/client-c.json'],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)  # fmt: skip
+        probe.stdin.write(json.dumps(job))
+        probe.stdin.close()
+        time.sleep(14)
+        self.marks["absent_created_at"] = time.time()
+        body = original.replace('user-profile-index="1"', 'user-profile-index="9"', 1)
+        self.marks["absent_created"] = self.put(absent, body, mime)["status"]
+        time.sleep(11)
+        self.marks["absent_deleted_at"] = time.time()
+        self.marks["absent_deleted"] = self.delete(absent)["status"]
+        probe.wait(timeout=120)
+        out, err = probe.stdout.read(), probe.stderr.read()
+        if probe.returncode:
+            raise RuntimeError("cm_sip: " + (err or out)[-1500:])
+        self.absent = (
+            absent[absent.index("org.3gpp.") :],
+            json.loads(out.strip().splitlines()[-1])["results"][0],
+        )
         time.sleep(5)
         if self.args.long:
             # The MCS servers refresh at 80 % of the 3600 s granted (service_config_client.cpp).
             time.sleep(max(0, self.marks["start"] + 0.8 * 3600 + 90 - time.time()))
         self.stop_capture()
         self.messages = timed_messages(self.pcap)
+
+    # ------------------------------------------------------------------------------
+    def notify_events(self):
+        """The CMS's configuration_notify events (the MCPTT server's log) by dialog, in log order: the documents each
+        NOTIFY names in the clear, which with identity hiding are encrypted on the wire."""
+        if getattr(self, "_notified", None) is None:
+            done = subprocess.run(self.cli + ["logs", "--no-color", "--no-log-prefix", "mcptt-server"],
+                                  capture_output=True, text=True, timeout=120)  # fmt: skip
+            self._notified = {}
+            for line in done.stdout.splitlines():
+                start = line.find('{"')
+                try:
+                    entry = json.loads(line[start:]) if start >= 0 else {}
+                except json.JSONDecodeError:
+                    continue
+                if entry.get("event") == "configuration_notify" and "dialog" in entry:
+                    self._notified.setdefault(entry["dialog"], []).append(entry.get("documents") or [])
+        return self._notified
+
+    def named(self, message):
+        """The documents a NOTIFY names: its selectors in the clear; for one whose selectors are encrypted (identity
+        hiding), those the CMS logged for it (the n-th NOTIFY of the dialog is its n-th event; all of the dialog's when
+        the counts differ)."""
+        if not hidden_selectors(message):
+            return selected(message)
+        # Each NOTIFY once (the capture at the SIP core holds it on both legs, the same CSeq), in CSeq order; the
+        # capture ends before the CMS's last events, so the n-th NOTIFY is the n-th event while there are as many.
+        dialog = sorted({int(m["headers"]["cseq"][0].split()[0]) for m in self.messages if m["request"]
+                         and m["method"] == "NOTIFY" and m["call_id"] == message["call_id"]})  # fmt: skip
+        events = self.notify_events().get(message["call_id"], [])
+        if dialog and len(events) >= len(dialog):
+            return list(events[dialog.index(int(message["headers"]["cseq"][0].split()[0]))])
+        return sorted({d for e in events for d in e})
+
+    def held(self, user, document, until):
+        """Whether the client of user holds the document (relative to the XCAP root) unchanged at time until: its last GET
+        of it before then answered 200, and no PUT, PATCH or DELETE of it reached the CMS since."""
+        path = lambda e: urllib.parse.unquote(e["path"]).split("?")[0]
+        reads = [e for e in self.requests("http-proxy") if e["method"] == "GET" and e["time"] < until
+                 and e["claims"].get("mcptt_id", "").startswith(f"sip:{user}.") and path(e).endswith("/" + document)]  # fmt: skip
+        if not reads or reads[-1]["status"] != 200:
+            return False
+        writes = [e for name in ("http-proxy", "cms") for e in self.requests(name) if e["method"] in ("PUT", "PATCH", "DELETE")
+                  and reads[-1]["time"] <= e["time"] < until and path(e).endswith("/" + document)]  # fmt: skip
+        return not writes
 
     # ------------------------------------------------------------------------------
     def requests(self, name):
@@ -505,7 +603,7 @@ class Run:
         # The NOTIFY of a change, then the client's GET of the document.
         step = "a change of client-c's user profile"
         notified = [m for m in self.messages if m['request'] and m['method'] == 'NOTIFY' and m['time'] > self.marks['change'] and m['time'] < self.marks['change'] + 15
-                    and any('client-c.mcptt' in s and 'user-profile' in s for s in selected(m))]  # fmt: skip
+                    and any('client-c.mcptt' in s and 'user-profile' in s for s in self.named(m))]  # fmt: skip
         ok_answers = [
             r for m in notified for r in self.responses(m) if r["status"] == 200
         ]
@@ -519,6 +617,33 @@ class Run:
             bool(ok_answers) and later,
             "a 200, then a GET",
             f"NOTIFYs {len(notified)}, 200 {len(ok_answers)}, GETs after {len(gets)}",
+        )
+        # RFC 5875 (RFC 5874 section 4): the NOTIFY names the documents that changed, here client-c's user profile alone;
+        # the client reads those, not the other documents of its subscription. Its GETs from that NOTIFY to the next one
+        # of the dialog (or to the profile's restore).
+        first = notified[0] if notified else None
+        named, others, read, unnamed = [], [], [], []
+        if first:
+            # The next NOTIFY: another CSeq (the capture holds each one on both legs of the SIP core).
+            later_notifies = [m["time"] for m in self.messages if m["request"] and m["method"] == "NOTIFY"
+                              and m["call_id"] == first["call_id"] and m["time"] > first["time"]
+                              and m["headers"]["cseq"][0] != first["headers"]["cseq"][0]]  # fmt: skip
+            end = min(later_notifies + [self.marks["change"] + 15])
+            named = sorted({urllib.parse.unquote(d) for d in self.named(first)})
+            subscribed = (self.status("client-c").get("configuration") or {}).get("subscribed_documents") or []
+            others = sorted({urllib.parse.unquote(d) for d in subscribed} - set(named))
+            read = sorted({urllib.parse.unquote(e["path"]).split("?")[0].split("/xcap-root/", 1)[-1]
+                           for e in self.requests("http-proxy") if e["method"] == "GET" and first["time"] <= e["time"] < end
+                           and e["claims"].get("mcptt_id", "").startswith("sip:client-c.") and "//cms:" in e["path"]})  # fmt: skip
+            unnamed = [d for d in others if d in read]
+        check(
+            step,
+            "the client handles the NOTIFY by RFC 5875: it retrieves the documents the NOTIFY names and not the other "
+            "documents of its subscription",
+            req("6.3.13.2.2/p2/2)"),
+            bool(named) and bool(others) and all(d in read for d in named) and not unnamed,
+            "the named documents read, no other",
+            f"named {named}; read {read}; read though not named {unnamed}",
         )
         # The second profile: the modified list.
         step = "client-c selects its second user profile and goes back"
@@ -686,13 +811,13 @@ class Run:
         subscriber = lambda m: re.search(r"sip:([^@>;]+)@", m["headers"]["from"][0])[1]
         own = [m for m in hiding if any(r["status"] == 200 for r in self.responses(m))
                and any("/users/" in s and f"{subscriber(m)}.mcptt" in s for n in notifies if n["call_id"] == m["call_id"]
-                       for s in selected(n))]  # fmt: skip
+                       for s in self.named(n))]  # fmt: skip
         server(step, "<EncryptedData> in the mcptt-info and the CSK in application/mikey: the CMS decrypts the mcptt-info "
                "(it identifies the subscriber from the access token: 200, and the NOTIFY names that user's documents)",
                req("6.3.13.3.2.2/p2/a)"), bool(hiding) and len(own) == len(hiding), "every one",
                f"{len(own)}/{len(hiding)}")  # fmt: skip
-        listed = [m for m in own if any("user-profile" in s for n in notifies if n["call_id"] == m["call_id"] for s in selected(n))
-                  and any("service-config" in s for n in notifies if n["call_id"] == m["call_id"] for s in selected(n))]  # fmt: skip
+        listed = [m for m in own if any("user-profile" in s for n in notifies if n["call_id"] == m["call_id"] for s in self.named(n))
+                  and any("service-config" in s for n in notifies if n["call_id"] == m["call_id"] for s in self.named(n))]  # fmt: skip
         server(step, "<EncryptedData> in the resource-lists and the CSK in application/mikey: the CMS decrypts the "
                "resource-lists (the NOTIFY names the documents the encrypted <entry> elements list)",
                req("6.3.13.3.2.2/p2/b)"), bool(hiding) and len(listed) == len(hiding), "every one",
@@ -704,6 +829,52 @@ class Run:
                req("6.3.13.3.2.2/p3"), bool(notifies) and not clear, "every NOTIFY",
                f"{len(notifies) - len(clear)}/{len(notifies)} signed under the subscription's CSK; not {clear[:3]}; "
                f"e.g. KeyName {sorted('%08x' % k for k in key_names(sample))}")  # fmt: skip
+        # p3 with TS 24.379 clause 6.6.2.3.4: the selectors of the xcap-diff body (they name the MCPTT ID and the
+        # documents) encrypted as URIs under the CSK, none in the clear.
+        naming = [m for m in notifies if selectors(m)]
+        exposed = []
+        for m in naming:
+            user = re.search(r"sip:([^@>;]+)@", m["headers"]["to"][0])[1]
+            sels, text = selectors(m), dict(parts(m)).get(DIFF, "")
+            ids = {k for s in sels if (found := ENCRYPTED_URI.fullmatch(s)) for k in key_names(f";key-id={found[1]}")}
+            in_clear = user.split(".")[0] in text or "/users/" in text
+            if len(hidden_selectors(m)) != len(sels) or ids != {csks[m["call_id"]]} or in_clear:
+                exposed.append(m["call_id"][:12])
+        sel = next((hidden_selectors(m)[0] for m in naming if hidden_selectors(m)), "")
+        server(step, "the xcap-diff body of every NOTIFY of these subscriptions under the CSK received: each \"sel\" (the "
+               "MCPTT ID and the document path) encrypted as a URI (TS 24.379 clause 6.6.2.3.4, KeyName the CSK-ID), no "
+               "MC service ID in the clear",
+               req("6.3.13.3.2.2/p3"), bool(naming) and not exposed, "every NOTIFY naming documents",
+               f"{len(naming) - len(exposed)}/{len(naming)} encrypted; in the clear {exposed[:3]}; e.g. sel=\"{sel[:40]}…{sel[-50:]}\"")  # fmt: skip
+        # p2 1) on those NOTIFYs: decrypted (TS 24.379 clause 6.6.2.4.3), answered 200, and the documents the CMS named
+        # (its MCPTT user profile and service configuration, in the first NOTIFY of the dialog: the full state) read.
+        hidden_notifies = [m for m in naming if hidden_selectors(m)]
+        refused = [m["call_id"][:12] for m in hidden_notifies if not any(r["status"] == 200 for r in self.responses(m))]
+        fetched, missing = [], []
+        for call in csks:
+            first_notify = next((m for m in hidden_notifies if m["call_id"] == call), None)
+            if first_notify is None:
+                continue
+            user = re.search(r"sip:([^@>;]+)@", first_notify["headers"]["to"][0])[1]
+            wanted = [urllib.parse.unquote(d) for d in self.named(first_notify)
+                      if "mcptt.user-profile" in d or "mcptt.service-config" in d]  # fmt: skip
+            paths = [urllib.parse.unquote(e["path"]) for e in self.requests("http-proxy") if e["method"] == "GET"
+                     and e["time"] >= first_notify["time"] and e["claims"].get("mcptt_id", "").startswith(f"sip:{user}.")]  # fmt: skip
+            lacking = [d for d in wanted if not any(p.split("?")[0].endswith("/" + d) for p in paths)]
+            # RFC 5874 section 4: a document the client read before the NOTIFY, not written since (no PUT or DELETE at
+            # the CMS), is held with the entity tag the NOTIFY names: it need not be read again.
+            held = [d for d in lacking if self.held(user, d, first_notify["time"])]
+            lacking = [d for d in lacking if d not in held]
+            (missing if lacking or not wanted else fetched).append(f"{user}" + (f": {lacking[:2]}" if lacking else "")
+                                                                   + (" (held: " + ", ".join(d.split("/")[0] for d in held) + ")" if held else ""))
+        client(step, "the CMC decrypts the NOTIFY's encrypted selectors under the CSK (TS 24.379 procedures for MC client) "
+               "and handles it by RFC 5875: answers 200 and retrieves the MCPTT user profile and service configuration "
+               "the CMS named (RFC 5874: unless it holds the document unchanged)",
+               req("6.3.13.2.2/p2/1)", "6.3.13.2.2/p2/2)"),
+               bool(hidden_notifies) and not refused and not missing and len(fetched) >= len(CLIENTS),
+               "every NOTIFY 200, each client reads the documents named",
+               f"NOTIFYs with encrypted selectors {len(hidden_notifies)}, not 200 {refused[:3]}; read {sorted(fetched)}; "
+               f"not read {missing[:3]}")  # fmt: skip
         # Those that reached the CMS: not the ones the SIP core challenged (401/407, sent again with credentials).
         reached = [m for m in resubs if any(r["status"] not in (401, 407) for r in self.responses(m))]
         accepted = [m for m in reached if any(r["status"] == 200 for r in self.responses(m))]
@@ -937,10 +1108,70 @@ class Run:
             "the added profile notified",
             f"{more.get('status')}; {later}",
         )
+        step = "client-c subscribes to its MCPTT user profile 9, which client-a creates and deletes meanwhile"
+        absent, sub = self.absent
+        # Each NOTIFY once (the capture at the SIP core has it on both legs).
+        dialog = sorted({m["headers"]["cseq"][0]: m for m in sorted(notifies(sub.get("call_id")), key=lambda m: -m["time"])}.values(),
+                        key=lambda m: m["time"])  # fmt: skip
+        documents = lambda m: re.findall(r"<document\s[^>]*>", m["body"])
+        attr = lambda d, a: (re.search(rf'{a}="([^"]*)"', d) or [None, None])[1]
+        created, deleted = (
+            self.marks["absent_created_at"],
+            self.marks["absent_deleted_at"],
+        )
+        before = [
+            attr(d, "sel") for m in dialog if m["time"] < created for d in documents(m)
+        ]
+        made = [
+            d for m in dialog if created <= m["time"] < deleted for d in documents(m)
+        ]
+        gone = [d for m in dialog if m["time"] >= deleted for d in documents(m)]
+        timely = (
+            sub.get("status") == 200
+            and sub.get("sent", 1e12) < created
+            and bool(dialog)
+            and dialog[0]["time"] < created
+        )
+        check(
+            step,
+            "a document that does not exist is not reported (RFC 5875, RFC 5874): no NOTIFY names it or another document in its place",
+            req("6.3.13.3.2.2/p2/e)"),
+            timely and not before,
+            "200, the initial NOTIFY before the document is created naming no document",
+            f"{sub.get('status')}; {len(dialog)} NOTIFYs; before the creation {before}",
+        )
+        check(
+            step,
+            'once created, the document is reported by its XCAP URI with a "new-etag" and no "previous-etag" (RFC 5875)',
+            req("6.3.13.3.2.2/p2/e)"),
+            timely
+            and self.marks.get("absent_created") == 201
+            and len(made) == 1
+            and attr(made[0], "sel") == absent
+            and attr(made[0], "new-etag")
+            and attr(made[0], "previous-etag") is None,
+            f'201; one <document sel="{absent}" new-etag=...>',
+            f"{self.marks.get('absent_created')}; {made}",
+        )
+        check(
+            step,
+            'once deleted, it is reported with a "previous-etag" and no "new-etag" (RFC 5875, RFC 5874)',
+            req("6.3.13.3.2.2/p2/e)"),
+            timely
+            and self.marks.get("absent_deleted") == 200
+            and len(gone) == 1
+            and attr(gone[0], "sel") == absent
+            and attr(gone[0], "previous-etag")
+            == (attr(made[0], "new-etag") if made else "")
+            and attr(gone[0], "new-etag") is None,
+            "200; the previous-etag of the creation, no new-etag",
+            f"{self.marks.get('absent_deleted')}; {gone}",
+        )
         step = "the clients' subscriptions"
         clients = [m for m in self.messages if m['request'] and m['method'] == 'NOTIFY' and m['time'] > self.marks['start'] and 'cm-' not in m['call_id']
-                   and re.search(r'sip:client-|sip:alice|sip:bob', m['headers']['to'][0]) and selected(m)]  # fmt: skip
-        rooted = [m for m in clients if all(re.match(r'org\.(3gpp|openmobilealliance)\.[A-Za-z0-9.-]+/(users|global)/', s) for s in selected(m))
+                   and re.search(r'sip:client-|sip:alice|sip:bob', m['headers']['to'][0]) and self.named(m)]  # fmt: skip
+        # With identity hiding the selectors are encrypted on the wire (CM.9 checks it): the ones the CMS logged.
+        rooted = [m for m in clients if all(re.match(r'org\.(3gpp|openmobilealliance)\.[A-Za-z0-9.-]+/(users|global)/', s) for s in self.named(m))
                   and 'xcap-root="' in m['body']]  # fmt: skip
         check(
             step,
@@ -1650,6 +1881,11 @@ class Run:
         step = "the MCS servers refresh their subscriptions (re-SUBSCRIBE)"
         resubs = [m for m in self.messages if m['request'] and m['method'] == 'SUBSCRIBE' and 'tag=' in m['headers']['to'][0] and (m['headers']['event'] or [''])[0] == 'xcap-diff'
                   and re.search(r'sip:(mcvideo|mcdata)@', (m['headers']['p-asserted-identity'] or m['headers']['from'])[0])]  # fmt: skip
+        # Only the dialogs of the service configuration subscriptions: the MCS servers also refresh their group document
+        # subscription (TS 24.481 6.3.13.2.2), which is not judged here.
+        config_dialogs = {m['call_id'] for m in self.messages if m['request'] and m['method'] == 'SUBSCRIBE'
+                          and 'tag=' not in m['headers']['to'][0] and re.search(r';auid=org\.3gpp\.mc[a-z]+\.service-config', m['target'])}  # fmt: skip
+        resubs = [m for m in resubs if m['call_id'] in config_dialogs]
         if not self.args.long:
             for ref in (
                 "6.3.13.2.3/p3",

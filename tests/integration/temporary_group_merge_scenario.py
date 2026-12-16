@@ -879,12 +879,16 @@ def main():
                 ),
                 20,
             )
-            check(
+            # The event logs may lag the status files the wait above read: wait for them too.
+            wait(
                 f'TM-07 the INVITE to mcptt-south carried the {kind} state; south\'s own state is not changed',
-                events(controller, ['non_controlling_invited'])[-1].get('priority') == kind
-                and events('mcptt-south', ['non_controlling_call_created'])[-1].get('priority') == kind
-                and ((status('mcptt-south').get('group_priority') or {}).get(south) or {}).get('priority', 'normal')
-                == 'normal',
+                lambda: (
+                    (events(controller, ['non_controlling_invited']) or [{}])[-1].get('priority') == kind
+                    and (events('mcptt-south', ['non_controlling_call_created']) or [{}])[-1].get('priority') == kind
+                    and ((status('mcptt-south').get('group_priority') or {}).get(south) or {}).get('priority', 'normal')
+                    == 'normal'
+                ),
+                10,
             )
             if kind == 'imminent':
                 command('client-a', 'imminent off')

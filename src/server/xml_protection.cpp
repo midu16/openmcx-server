@@ -238,6 +238,7 @@ std::optional<xmlsec::Key> McServer::peer_xml_key(const std::string &peer, bool 
 // protection is not known then), is not sent: never in the clear instead. The SIP engine's local error path applies
 // (the request is not sent, a response is not given).
 std::vector<BodyPart> McServer::protect_outgoing(const SipTransmission &transmission, std::vector<BodyPart> parts) {
+  if (own_group_subscription(transmission)) return parts;
   // The requests and responses of a client's configuration management, group document or GKTP subscription follow
   // that subscription's security context, not the service configuration document (subscription_protection).
   if (const auto hiding = subscription_protection(transmission.call_id)) {
@@ -280,6 +281,17 @@ std::vector<BodyPart> McServer::protect_outgoing(const SipTransmission &transmis
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 6.6.1.1 (TS 24.281 likewise) protects the XML bodies between the MC server and its clients and
+// between MC servers. This server's own subscription to group documents is the MCS server procedure of TS 24.481
+// clause 6.3.13.2.2, sent to the PSI of the GMS subscription proxy function (step b), not to a client: no client's
+// CSK applies to it. Its initial SUBSCRIBE goes to that PSI, its re-SUBSCRIBEs in its dialog.
+bool McServer::own_group_subscription(const SipTransmission &transmission) const {
+  if (transmission.response || transmission.method != "SUBSCRIBE" || !group_subscriber_.enabled()) return false;
+  return transmission.request_uri == group_subscriber_.psi() ||
+         (!group_subscriber_.dialog().empty() && transmission.call_id == group_subscriber_.dialog());
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.3.2.2 and TS 24.481 clause 6.3.13.3.2.2: whether the initial SUBSCRIBE of a configuration
 // management, group document or GKTP subscription carried "the CSK [...] in an application/mikey MIME body"
 // (identity hiding, TS 24.484 clause 6.3.13.2.2 step d, TS 24.481 clause 6.3.13.2.1 step d).
@@ -313,10 +325,12 @@ std::optional<bool> McServer::subscription_protection(const std::string &dialog)
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 4.8 and clause 6.6.3.1: what the MCPTT server protects, for the subscriptions with identity hiding.
+// TS 24.379 clause 4.8 and clause 6.6.3.1: what the MCPTT server protects, for the subscriptions with identity hiding;
+// with TS 24.484 clause 6.3.13.3.2.2 p3 (TS 24.481 likewise) the selectors of the NOTIFY's xcap-diff document too
+// (subscription_profile).
 SubscriptionProtectionRules McServer::subscription_rules() const {
-  return {[this](const std::string &type) { return mcptt_xml_part(type); }, &mcptt_xml_profile(), signed_mime,
-          signed_ns};
+  return {[this](const std::string &type) { return mcptt_xml_part(type) || type == xcap_diff_mime; },
+          &subscription_profile(svc_.info_prefix), signed_mime, signed_ns};
 }
 
 //------------------------------------------------------------------------------
