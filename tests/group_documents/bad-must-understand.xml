@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TS 24.481 clause 7.2.8: an element not specified in clause 7.2.2 whose "must-understand" is "true": the group
+     document is ignored. -->
+<group xmlns="urn:oma:xml:poc:list-service" xmlns:gi="urn:3gpp:ns:mcpttGroupInfo:1.0">
+  <list-service uri="sip:team@mcx.test">
+    <list><entry uri="sip:alice@mcx.test"/></list>
+    <gi:protect-media>false</gi:protect-media>
+    <x:new xmlns:x="urn:example:new" must-understand="true">1</x:new>
+  </list-service>
+</group>

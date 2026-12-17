@@ -211,6 +211,10 @@ def main():
         # then ends it.
         command('client-b', 'mcvideo-imminent on')
         wait('MV-EM-04 every member in imminent peril', lambda: all(priority(role) == 'imminent' for role in ROLES))
+        command('client-b', 'mcvideo-transmit')
+        wait('MV-EM-04 client-a decodes client-b', lambda: status('client-a').get('mcvideo_frames_received', 0) >= 15)
+        command('client-b', 'mcvideo-end')
+        wait('MV-EM-04 client-b stops', lambda: status('client-b').get('mcvideo_transmitting') is False)
         command('client-b', 'mcvideo-imminent off')
         wait('MV-EM-04 every member back to normal', lambda: all(priority(role) == 'normal' for role in ROLES))
         # MV-EM-05 TS 24.281 clause 4.6.1: an emergency pre-empts a normal transmission. client-c

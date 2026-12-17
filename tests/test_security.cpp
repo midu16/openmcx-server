@@ -86,7 +86,8 @@ int main() {
               hex("b28a66353a8d9ecbf106d753438f54541c95f2d87731d7efa53108d9"),
           "PCK receiver key/salt known answer");
     check(initiator.mki == hex("10000001") && initiator.media && !initiator.transmit_roc, "PCK profile");
-    // TS 33.180 clause 7.4.1: the PCK-ID has the purpose tag '1'; another key identifier is refused.
+    // TS 33.180 clause 7.4.1: the PCK-ID has the purpose tag '1'; another key identifier is refused (the tag, the most
+    // significant four bits, tells the key's use: TS 33.180 annex G p1).
     rejects([&] { mcx::derive_private_security(key, random, 0x20000001, true); });
     // TS 33.180 table E.1.3-1, independently calculated as above: MCVideo uses CS-ID 5
     // for the group call, 2 and 3 for the private call, and 8 for CSK SRTCP.
@@ -155,7 +156,8 @@ int main() {
     rejects([&] { frx.unprotect_rtcp(secured); });
     rejects([&] { frx.unprotect_rtcp(rtcp); });
     rejects([&] { ftx.protect_rtp(rtp); }); // CSK cannot protect SRTP (TS 33.180 annex E.4.2).
-    // Sequence wrap and late entry use the authenticated transmitted ROC (TS 33.180 clause 7.5.2, RFC 4771).
+    // TS 33.180 clause 7.5.2 step 1: the receiver takes the ROC that the packet carries (RFC 4771), at a sequence wrap
+    // and at a late entry.
     mcx::SecureStream wrap_tx(group, 0x12345678), wrap_rx(group, 0x12345678), late_rx(group, 0x12345678);
     auto before = rtp;
     before[2] = 0xff;

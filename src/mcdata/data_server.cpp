@@ -25,11 +25,7 @@ void DataServer::tick() {
   affiliation_subscription_tick(now);
   gdd_tick(now);     // TS 24.282 clause 8.3.3.10
   conference_tick(); // TS 24.282 clause 25.4.2
-  for (auto &[group, sub] : group_subscriptions_)
-    if (sub.active && now >= sub.refresh) {
-      sub.refresh = now + 3000000;
-      pending_.push_back([this, group] { subscribe_group_document(group); });
-    }
+  group_subscriber_.tick(now); // TS 24.481 clause 6.3.13.2.2
   for (auto &[message, sent] : dispatched_)
     if (sent.tdc1 && (sent.tdc1 <= now || sent.deadline <= now)) send_aggregate(message, sent); // TDC1 expiry
   std::erase_if(dispatched_, [now](const auto &entry) { return entry.second.deadline <= now; });
@@ -128,10 +124,8 @@ void DataServer::save_status() {
       status_["affiliation_subscription_relays"].push_back(
           {{"target", relay->target}, {"subscriber", relay->originator}, {"server", relay->peer}});
   status_["counters"] = counters_.json();
-  Json subscriptions = Json::object();
-  for (const auto &[group, sub] : group_subscriptions_) subscriptions[group] = sub.active;
   status_["group_documents"] = {
-      {"subscriptions", subscriptions}, {"kept", group_cache_.size()}, {"counters", group_docs_}};
+      {"subscription", group_subscriber_.status()}, {"kept", group_cache_.size()}, {"counters", group_docs_}};
   status_["location"] = location_.status();
   status_["seal"] = seal_status_;
   status_["msgstore"] = {{"counters", msgstore_counters_.json()}, {"users", storage_.size()}};
@@ -253,7 +247,9 @@ void DataServer::status_procedures() {
 //------------------------------------------------------------------------------
 // Helper: construct the server from its configuration: the SIP stack.
 DataServer::DataServer(Json cfg, bool disable_tls)
-    : cfg_(std::move(cfg)), http_(cfg_.at("tls").at("ca_file")), tokens_(cfg_.at("tls").at("ca_file"), cfg_.value("common", Json::object())),
+    : cfg_(std::move(cfg)), http_(cfg_.at("tls").at("ca_file")),
+      tokens_(cfg_.at("tls").at("ca_file"), cfg_.value("common", Json::object()),
+              cfg_.at("mcdata").at("service_uri").get<std::string>()),
       control_(cfg_.at("control_fifo")),
       sip_(
           [&] {
@@ -285,6 +281,9 @@ DataServer::DataServer(Json cfg, bool disable_tls)
       core_address_(resolve_ipv4(cfg_.at("trusted_core"))) {
   service_uri_ = cfg_.at("mcdata").at("service_uri").get<std::string>();
   session_service_ = service_uri_;
+  // TS 33.180 clause 8.6.1.2: MCData-8, to the message store, is a direct connection.
+  network_entity(http_, cfg_.value("common", Json::object()), service_uri_,
+                 {cfg_.value("msgstore", Json::object()).value("uri", std::string{})});
   // TS 23.282 clause 6.4.3.1.2: the participating and controlling functions together or apart (split.cpp), with the
   // other MCData servers of the system and the SPKs provisioned with them (configured_peer, as the MCPTT server's;
   // TS 33.180 clause 5.5).

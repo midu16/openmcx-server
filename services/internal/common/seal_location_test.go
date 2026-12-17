@@ -50,7 +50,7 @@ func TestSealLocationManagement(test *testing.T) {
 			httpRequest.Header.Set("Authorization", "Bearer "+token)
 		}
 		if internal != nil {
-			httpRequest.SetBasicAuth(internal.ServerClientID, internal.ServerSecret)
+			asNetworkEntity(httpRequest, internal.ServerClientID, internal.ServerSecret, testServerIdentity)
 		}
 		if body != "" {
 			httpRequest.Header.Set("Content-Type", sealLocationMIME)

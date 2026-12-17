@@ -22,12 +22,26 @@ x-logging: &logging
     max-file: "3"
 
 services:
+  # The CRL distribution point that every certificate names (TS 33.310 clauses 6.1.3a and 7.1): the CA's CRL over plain HTTP.
+  crl:
+    logging: *logging
+    <<: *app
+    entrypoint: [python3, -u, -m, http.server, '8080', --directory, /crl]
+    command: []
+    volumes:
+      - ../../config/generated/crl-point:/crl:ro
+    healthcheck:
+      <<: *health
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, 'http://127.0.0.1:8080/lab.crl']
   http-proxy:
     logging: *logging
     <<: *app
     entrypoint: [/usr/local/bin/mcx-http-proxy]
-    command: [--config, /config/http-proxy.json, --tls-cert, /config/tls/http-proxy.crt, --tls-key, /config/tls/http-proxy.key, --ca-file, /config/tls/ca.crt]
+    # TS 24.482 annex A.2.2.2 (the UEs) on 8443, annex A.2.2.3 (the trusted entities: the MC servers, the MCData content
+    # server and message store) on 9443.
+    command: [--config, /config/http-proxy.json, --tls-cert, /config/tls/http-proxy.crt, --tls-key, /config/tls/http-proxy.key, --ca-file, /config/tls/ca.crt, --trusted-listen, ':9443']
     depends_on:
+      crl: {condition: service_healthy}
       gms: {condition: service_healthy}
       cms: {condition: service_healthy}
       lms: {condition: service_healthy}
@@ -65,6 +79,7 @@ services:
     logging: *logging
     image: openmcx-kamailio:6.1.4-14
     depends_on:
+      crl: {condition: service_healthy}
       sip-db: {condition: service_healthy}
     volumes:
       - ../../config/generated/kamailio.cfg:/config/kamailio.cfg:ro
@@ -213,6 +228,7 @@ services:
       idms: {condition: service_healthy}
       gms: {condition: service_healthy}
       cms: {condition: service_healthy}
+      http-proxy: {condition: service_healthy}
       mcx-user-db: {condition: service_healthy}
     volumes:
       - ../../artifacts:/artifacts
@@ -237,6 +253,7 @@ services:
       idms: {condition: service_healthy}
       gms: {condition: service_healthy}
       cms: {condition: service_healthy}
+      http-proxy: {condition: service_healthy}
     volumes:
       - ../../artifacts:/artifacts
       - ../../config/generated/mcvideo-server.json:/config/mcvideo-server.json:ro
@@ -256,6 +273,7 @@ services:
       idms: {condition: service_healthy}
       gms: {condition: service_healthy}
       cms: {condition: service_healthy}
+      http-proxy: {condition: service_healthy}
       content-server: {condition: service_healthy}
     volumes:
       - ../../artifacts:/artifacts

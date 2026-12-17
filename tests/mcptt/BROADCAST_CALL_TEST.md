@@ -47,7 +47,8 @@ option also adds a group-broadcast group (initiator client-a; its subordinates a
 user-broadcast group (client-b, client-c, client-d), an emergency policy for client-c on the second group, client-d as
 overrider, and lets client-a and client-b raise and cancel emergency and imminent peril on the first group.
 
-The protected hierarchy calls (PB-01 to PB-05) run in the `broadcast-protected` lab (`--broadcast --protected`):
+The protected hierarchy calls (PB-01 to PB-05) run in the `broadcast-protected` lab (`--broadcast --protected`), and
+in `broadcast-xml` with XML confidentiality protection as well:
 
 ```bash
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =broadcast-protected --transport both

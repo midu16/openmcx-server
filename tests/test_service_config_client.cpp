@@ -146,6 +146,113 @@ void CallSettings() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 8.4.2.7 p6 13), 21), 27) and 29) and clause 9.4.2.7 p6 18)i): the floor control server applies the
+// <fc-timers-counters> of the MCPTT document and the T4 and C4 of the MCVideo document (TS 24.380 clauses 6.3.4.5.5,
+// 6.3.4.4.9 and 6.3.4.3.4, TS 24.581 clause 11.1.3): document, values, arbitration options, then the arbitrator's timing.
+void FloorTimersApplied() {
+  const auto mcptt = service_config_values(
+      document("mcptt", "<transmit-time><time-limit>PT1S</time-limit></transmit-time><floor-control-queue><depth>4"
+                        "</depth></floor-control-queue><fc-timers-counters><T3-stop-talking-grace>PT0.5S"
+                        "</T3-stop-talking-grace><T7-floor-idle>PT0.1S</T7-floor-idle><T20-floor-granted>PT0.1S"
+                        "</T20-floor-granted><C7-floor-idle>2</C7-floor-idle><C20-floor-granted>2</C20-floor-granted>"
+                        "</fc-timers-counters>" +
+                            priorities()),
+      mcptt_service);
+  const auto options = floor_arbitrator_options("mcptt", Json::object(), mcptt);
+  assert(options.revoke_grace_ms == 500 && options.grant_retry_ms == 100 && options.max_grant_transmissions == 2);
+  assert(options.idle_retry_ms == 100 && options.max_idle_transmissions == 2);
+  // T3 (8.4.2.7 p6 13)): the queued request is granted when the grace after the Floor Revoke ends.
+  {
+    FloorArbitrator floor({"a", "b"}, options);
+    (void)floor.request("a", 0, 3);
+    floor.media_received("a", 0);
+    (void)floor.request("b", 10, 3, true);
+    assert(floor.tick(1000)[0].kind == FloorNoticeKind::Revoke);
+    assert(floor.tick(1499).empty());
+    const auto granted = floor.tick(1500);
+    assert(!granted.empty() && granted[0].kind == FloorNoticeKind::Granted && granted[0].recipient == "b");
+    assert(floor.owner() == "b");
+  }
+  // T20 and C20 (8.4.2.7 p6 21) and 29)): the Floor Granted to a queued participant is sent twice, T20 apart.
+  {
+    FloorArbitrator floor({"a", "b"}, options);
+    (void)floor.request("a", 0);
+    (void)floor.request("b", 1, 3, true);
+    (void)floor.release("a", 10);
+    assert(floor.tick(109).empty());
+    const auto again = floor.tick(110);
+    assert(again.size() == 1 && again[0].kind == FloorNoticeKind::Granted);
+    assert(floor.tick(210).empty() && floor.tick(310).empty());
+  }
+  // C7 (8.4.2.7 p6 27)): the Floor Idle is sent C7 times in all, T7 apart.
+  {
+    FloorArbitrator floor({"a", "b"}, options);
+    floor.start_idle(0);
+    assert(floor.tick(100).size() == 2);
+    assert(floor.tick(200).empty() && floor.tick(300).empty());
+  }
+  // Without the timers: the defaults of TS 24.380 (T3 3 s, T20 1 s, C20 3, C7 10).
+  const auto bare = floor_arbitrator_options(
+      "mcptt", Json::object(),
+      service_config_values(document("mcptt", "<fc-timers-counters/>" + priorities()), mcptt_service));
+  assert(bare.revoke_grace_ms == 3000 && bare.grant_retry_ms == 1000 && bare.max_grant_transmissions == 3);
+  assert(bare.max_idle_transmissions == 10);
+
+  // MCVideo T4 and C4 (9.4.2.7 p6 18)i)): the Transmission Granted is sent C4 times, T4 apart.
+  const auto video = service_config_values(
+      document("mcvideo", priorities() +
+                              "<anyExt><tc-timers-counters-R14><T4-transmission-granted>PT0.1S"
+                              "</T4-transmission-granted><C4-transmission-granted>2</C4-transmission-granted>"
+                              "</tc-timers-counters-R14></anyExt>"),
+      mcvideo_service);
+  const auto transmission = floor_arbitrator_options("mcvideo", Json{{"floor_queue", true}}, video);
+  assert(transmission.grant_retry_ms == 100 && transmission.max_grant_transmissions == 2);
+  {
+    FloorArbitrator floor({"a", "b"}, transmission);
+    (void)floor.request("a", 0);
+    (void)floor.request("b", 1, 3, true);
+    (void)floor.release("a", 10);
+    assert(floor.tick(110).size() == 1 && floor.tick(210).empty());
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.484 clause 8.4.2.7 p6 18) to 20) and 28): the MBMS conversations take T15, T16, T17 and C17 from the
+// <fc-timers-counters> of the MCPTT document (TS 24.380 clause 10.2), and MCVideo T300, T301 and T303 from its
+// <tc-timers-counters-R15> (clause 9.4.2.3); a new document gives new values, one without them the defaults.
+void MbmsTimersApplied() {
+  const auto mcptt = [](const std::string &c17) {
+    return service_config_values(
+        document("mcptt", "<fc-timers-counters><T15-conversation>PT10S</T15-conversation><T16-map-group-to-bearer>"
+                          "PT0.25S</T16-map-group-to-bearer><T17-unmap-group-to-bearer>PT0.3S"
+                          "</T17-unmap-group-to-bearer><C17-unmap-group-to-bearer>" +
+                              c17 + "</C17-unmap-group-to-bearer></fc-timers-counters>" + priorities()),
+        mcptt_service);
+  };
+  const auto timers = mbms_timers("mcptt", mcptt("5"));
+  assert(timers.t15 == 10000 && timers.t16 == 250 && timers.t17 == 300 && timers.c17 == 5);
+  // A changed document: the new C17 (the server reads the timers from its current values, McServer::mbms_timers).
+  assert(mbms_timers("mcptt", mcptt("1")).c17 == 1);
+  // Without the elements, or zero: the defaults of TS 24.380 (T15 30 s, T16 500 ms, T17 200 ms, C17 3).
+  const auto bare = mbms_timers(
+      "mcptt", service_config_values(document("mcptt", "<fc-timers-counters/>" + priorities()), mcptt_service));
+  assert(bare.t15 == 30000 && bare.t16 == 500 && bare.t17 == 200 && bare.c17 == 3);
+  assert(mbms_timers("mcptt", mcptt("0")).c17 == 3);
+  assert(mbms_timers("mcptt", Json::object()).c17 == 3);
+  const auto video = mbms_timers(
+      "mcvideo",
+      service_config_values(document("mcvideo", priorities() +
+                                                    "<anyExt><tc-timers-counters-R15><T300-transmission>PT20S"
+                                                    "</T300-transmission><T301-map-group-to-bearer>PT0.4S"
+                                                    "</T301-map-group-to-bearer><T303-unmap-group-to-bearer>PT0.1S"
+                                                    "</T303-unmap-group-to-bearer></tc-timers-counters-R15></anyExt>"),
+                            mcvideo_service));
+  assert(video.t15 == 20000 && video.t16 == 400 && video.t17 == 100 && video.c17 == 3);
+  // The MCVideo document's values are not the MCPTT ones: an MCPTT document leaves MCVideo at the defaults.
+  assert(mbms_timers("mcvideo", mcptt("5")).c17 == 3 && mbms_timers("mcvideo", mcptt("5")).t15 == 30000);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clauses 8.4.2.1, 9.4.2.1 and 10.4.2.1: <on-network> is optional, and so is the <anyExt> with the MCData
 // resource priorities: such a document is read, with the default values and no resource priorities.
 void DocumentsWithoutOptionalParts() {
@@ -214,6 +321,10 @@ void SubscriptionRequestUri() {
   assert(!request_uri_auid("sip:mcptt@example.org;xauid=org.3gpp.mcptt.service-config"));
   assert(request_uri_base("sip:mcptt@example.org?a=b") == "sip:mcptt@example.org");
   assert(service_config_auid(mcdata_service) == "org.3gpp.mcdata.service-config");
+  // Clause 6.3.13.2.3 p3 a): the CMS's Contact in that dialog, the re-SUBSCRIBE's Request-URI, is the same URI.
+  assert(config_subscription_contact("sip:mcptt@example.org", "org.3gpp.mcvideo.service-config") == uri);
+  assert(config_subscription_contact("sip:mcptt@example.org;transport=tls", "org.3gpp.mcdata.service-config") ==
+         service_config_subscription_uri("sip:mcptt@example.org", mcdata_service));
 }
 
 //------------------------------------------------------------------------------
@@ -317,6 +428,8 @@ int main() {
   McpttDocumentValues();
   VideoAndDataDocumentValues();
   CallSettings();
+  FloorTimersApplied();
+  MbmsTimersApplied();
   UeConfigurationDocument();
   DocumentsWithoutOptionalParts();
   InvalidDocumentsRefused();

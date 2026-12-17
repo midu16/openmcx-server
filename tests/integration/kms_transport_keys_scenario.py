@@ -12,7 +12,9 @@ client-d hold none:
   TK-02 the KMS verified a signed KMS Initialize and KeyProvision request of each of them and answered each with a
         protected response (signed under the InK, else the TrK, its key set wrapped under the TrK), and refused none;
   TK-03 client-c and client-d are authorised over the TLS profile: no signed request, no protected response;
-  TK-04 the status of client-a shows a TrK and an InK, that of client-b a TrK only.
+  TK-04 the status of client-a shows a TrK and an InK, that of client-b a TrK only;
+  TK-05 prepared with --kms-via-proxy: the KMS requests of client-a and client-b pass the HTTP proxy, each answered with
+        a protected response, and those of the clients without a TrK do not.
 The protected group call of prearranged_scenario then uses the keys.
 
 Specifications: TS 33.180 V19.4.0 (Rel-19) clause 5.3.2, annexes D.2.2, D.3.1 and D.3.3.2.
@@ -20,9 +22,11 @@ Specifications: TS 33.180 V19.4.0 (Rel-19) clause 5.3.2, annexes D.2.2, D.3.1 an
 
 import argparse
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 CLIENTS = ['client-a', 'client-b', 'client-c', 'client-d']
@@ -31,7 +35,7 @@ PROTECTED = {'client-a': {'trk': True, 'ink': True}, 'client-b': {'trk': True, '
 
 # ------------------------------------------------------------------------------
 def main():
-    """Run the checks TK-01 to TK-04 and write kms-transport-keys.json."""
+    """Run the checks TK-01 to TK-05 and write kms-transport-keys.json."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compose', type=Path, required=True)
     parser.add_argument('--artifacts', type=Path, required=True)
@@ -122,6 +126,21 @@ def main():
                 raise AssertionError(f'TK-04 {role} status shows {shown}, expected {expected}')
         checks.append('TK-04 the status shows the configured TrK and InK')
         print(checks[-1], flush=True)
+        # TK-05 clause 5.3.2: with security.kms_via_proxy the requests pass the HTTP proxy, the keys under the TrK.
+        through = [r for r in CLIENTS if json.loads((generated / f'{r}.json').read_text())['security'].get('kms_via_proxy')]
+        if through:
+            run = subprocess.run(cli + ['logs', '--no-color', 'http-proxy'], capture_output=True, text=True, timeout=60)
+            # The clients' listener only ([http-proxy]); the MC servers' requests pass the one for trusted entities.
+            asked = re.findall(r'\[http-proxy\] HTTP POST https://kms:8443/keymanagement/identity/v1/(\S+) \| (\d+) \|', run.stdout)
+            observations['kms_via_proxy'] = dict(clients=through, requests=asked)
+            named = {role: sum(users[role] in unquote(path) and status == '200' for path, status in asked) for role in CLIENTS}
+            if set(through) != set(PROTECTED) or any((count > 0) != (role in through) for role, count in named.items()):
+                raise AssertionError(f'TK-05 KeyProvision requests in the proxy by client: {named}')
+            answered = sum(e['event'] == 'kms_protected_response' for e in events)
+            if answered < len(asked) or any(status != '200' for _, status in asked):
+                raise AssertionError(f'TK-05 {len(asked)} requests through the proxy, {answered} protected answers: {asked}')
+            checks.append('TK-05 the KMS requests through the HTTP proxy are signed and answered under the TrK')
+            print(checks[-1], flush=True)
         observations['clients'] = snapshot()
         result['passed'] = True
     except Exception as error:

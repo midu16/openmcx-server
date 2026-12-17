@@ -165,6 +165,7 @@ struct KeyClient::Impl {
   struct CurrentGroup {
     std::uint32_t id;
     std::uint64_t activation;
+    bool forgotten = false; // forget_group: its GMK may be given again
   };
 
   std::map<std::string, CurrentGroup> current_groups;
@@ -308,18 +309,22 @@ struct KeyClient::Impl {
     provisioned = true;
     // TS 33.180 clause 5.2.8.1.1 ("The partner (external) security domains (KMS URIs) and certificates are typically
     // provisioned to the UE by the user's Home KMS") and annex D.2.5: the KmsCertCache. Without it (a KMS without
-    // External KMSs may not serve it) only the Home KMS is known.
+    // External KMSs may not serve it) only the Home KMS is known. The request names no identity, as the init request:
+    // the KMS answers for the token's user, and annex D.2.2 has it check the signature "based on the UserUri and the
+    // InK or TrK", so both are the account's.
     try {
-      const auto cache =
-          fetch("certcache", protected_exchange ? keying::kms_request_xml(account_uri, kms_id, request_uri("certcache"),
-                                                                          now_ntp(), keys)
+      const auto cache = fetch("certcache", transport::integrity_xpk(account_keys).has_value()
+                                                ? keying::kms_request_xml(account_uri, kms_id, request_uri("certcache"),
+                                                                          now_ntp(), account_keys)
                                                 : std::string());
-      auto found = keying::parse_kms_certcache(cache, account_uri, kms_id, request_uri("certcache"), now_ntp(), &keys);
+      auto found =
+          keying::parse_kms_certcache(cache, account_uri, kms_id, request_uri("certcache"), now_ntp(), &account_keys);
       // The External KMSs' keys are for the UID form of the Home KMS's (keying.hpp PublicParameters::uid_form).
       for (auto &external : found) external.uid_form = parameters.uid_form;
       externals = std::move(found);
-    } catch (const std::exception &) {
+    } catch (const std::exception &error) {
       externals.clear();
+      if (warn) warn("no External KMS certificates for " + user_uri + ": " + error.what());
     }
   }
 
@@ -464,6 +469,17 @@ void KeyClient::provision(const std::string &token) {
       impl_->warn_migration(*migration, error);
     }
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 annex B.12: the renewed access token, for the next KMS request (key_client.hpp).
+void KeyClient::set_access_token(const std::string &token) {
+  std::lock_guard lock(impl_->mutex);
+  require(!token.empty() && token.find_first_of("\r\n") == std::string::npos, "invalid bearer token");
+  require(impl_->client_id.empty(), "the key management client of a server has its own access token");
+  clear(impl_->bearer);
+  impl_->bearer = token;
+  for (auto &migration : impl_->migrations) migration->set_access_token(token);
 }
 
 //------------------------------------------------------------------------------
@@ -762,12 +778,41 @@ std::pair<keying::KeyMessage, std::string> KeyClient::accept_pck(std::string_vie
 // 5.2.3, annex F.1.3), and that salt is removed again.
 keying::KeyMessage KeyClient::open_group(std::string_view gms, std::string_view group, std::string_view xml) {
   require(!group.empty(), "missing group identity");
+  return open_group_message(gms, group, keying::parse_gktp_document(xml, group));
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 annex H.2: an MKFC from the GMS, distributed as a GMK with a zero user salt.
+keying::KeyMessage KeyClient::open_mkfc(std::string_view gms, std::string_view group,
+                                        std::span<const std::uint8_t> message) {
+  require(!group.empty(), "missing group identity");
+  std::lock_guard lock(impl_->mutex);
+  auto now = now_ntp();
+  impl_->ensure_provisioned(now);
+  now = now_ntp();
+  auto key = keying::open_mikey(impl_->parameters, impl_->lookup(), impl_->identity, gms, message, now, impl_->skew,
+                                &impl_->profile);
+  require((key.csb_id >> 28) == 4 && key.properties && key.properties->type == 4, "received key is not an MKFC");
+  const auto &properties = *key.properties;
+  require((properties.status & 1) != 0, "key revoked");
+  require(!properties.expiry_unix_seconds || now - ntp_epoch < properties.expiry_unix_seconds, "key expired");
+  require(properties.groups.empty() ||
+              std::find(properties.groups.begin(), properties.groups.end(), group) != properties.groups.end(),
+          "key not authorized for group");
+  impl_->check_random(key, gms);
+  return key;
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clauses 5.7.2 and 7.3.3.2: one GMK I_MESSAGE of a GKTP document, as open_group.
+keying::KeyMessage KeyClient::open_group_message(std::string_view gms, std::string_view group,
+                                                 std::span<const std::uint8_t> message) {
+  require(!group.empty(), "missing group identity");
   std::lock_guard lock(impl_->mutex);
   auto now = now_ntp();
   impl_->ensure_provisioned(now);
   now = now_ntp();
 
-  const auto message = keying::parse_gktp_document(xml, group);
   auto key = keying::open_mikey(impl_->parameters, impl_->lookup(), impl_->identity, gms, message, now, impl_->skew,
                                 &impl_->profile);
   require((key.csb_id >> 28) == 0 && key.properties && key.properties->type == 0, "received key is not a GMK");
@@ -795,7 +840,11 @@ keying::KeyMessage KeyClient::open_group(std::string_view gms, std::string_view 
 
   const auto activation =
       key.properties->activation_unix_seconds ? key.properties->activation_unix_seconds : key.ntp_seconds - ntp_epoch;
-  if (current != impl_->current_groups.end()) {
+  const bool again = current != impl_->current_groups.end() && current->second.forgotten &&
+                     current->second.id == key.csb_id && current->second.activation == activation;
+  if (again) {
+    // The GMK that forget_group dropped, given again by the GMS.
+  } else if (current != impl_->current_groups.end()) {
     require(current->second.id != key.csb_id, "expired GMK-ID reused");
     require(activation > current->second.activation, "GMK activation does not advance current epoch");
     require(impl_->retired_group_ids.size() < maximum_cache_entries, "retired GMK cache capacity reached");
@@ -805,7 +854,9 @@ keying::KeyMessage KeyClient::open_group(std::string_view gms, std::string_view 
 
   require(impl_->received_groups.size() < maximum_cache_entries, "GMK cache capacity reached");
   impl_->received_groups.emplace(id, key);
-  if (current != impl_->current_groups.end()) {
+  if (again)
+    current->second.forgotten = false;
+  else if (current != impl_->current_groups.end()) {
     impl_->retired_group_ids.emplace(cache_key(group, current->second.id));
     auto previous = impl_->received_groups.find(cache_key(group, current->second.id));
     if (previous != impl_->received_groups.end()) {
@@ -816,5 +867,33 @@ keying::KeyMessage KeyClient::open_group(std::string_view gms, std::string_view 
   } else
     impl_->current_groups.emplace(std::string(group), Impl::CurrentGroup{key.csb_id, activation});
   return key;
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 5.7.3: the GMK of a group the user was removed from is deleted "immediately and securely".
+void KeyClient::forget_group(std::string_view group) {
+  std::lock_guard lock(impl_->mutex);
+  const auto current = impl_->current_groups.find(std::string(group));
+  if (current == impl_->current_groups.end()) return;
+  if (const auto held = impl_->received_groups.find(cache_key(group, current->second.id));
+      held != impl_->received_groups.end()) {
+    OPENSSL_cleanse(held->second.key.data(), held->second.key.size());
+    impl_->received_groups.erase(held);
+    current->second.forgotten = true;
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 5.11.2, last paragraph: the GMKs and the token are deleted when the access token expires without a
+// new one; the KMS key material is not in its list.
+void KeyClient::access_ended() {
+  std::vector<std::string> groups;
+  {
+    std::lock_guard lock(impl_->mutex);
+    for (const auto &[group, unused] : impl_->current_groups) groups.push_back(group);
+    clear(impl_->bearer);
+    for (auto &migration : impl_->migrations) migration->access_ended();
+  }
+  for (const auto &group : groups) forget_group(group);
 }
 } // namespace mcx

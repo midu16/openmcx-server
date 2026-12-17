@@ -56,6 +56,22 @@ services:
     depends_on:
       sip-core:
         condition: service_started
+  # The CRL distribution point that every certificate names (TS 33.310 clauses 6.1.3a and 7.1), over plain HTTP.
+  crl:
+    logging: *logging
+    image: docker.io/openmcx/openmcx-common:develop
+    entrypoint: [python3, -u, -m, http.server, '8080', --directory, /crl]
+    command: []
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, 'http://127.0.0.1:8080/lab.crl']
+      timeout: 3s
+      interval: 3s
+      retries: 30
+      start_period: 10s
+    networks:
+      mcx:
+        ipv4_address: 172.31.109.51
+    volumes: ['./config/crl-point:/crl:ro']
   sip-core:
     logging: *logging
     image: docker.io/openmcx/openmcx-kamailio:develop
@@ -76,6 +92,8 @@ services:
     - ./config/tls/sip-core.crt:/config/tls/sip-core.crt:ro
     - ./config/tls/sip-core.key:/config/tls/sip-core.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
   mcptt-server:
@@ -109,6 +127,8 @@ services:
     - ./config/tls/mcptt-server.crt:/config/tls/mcptt-server.crt:ro
     - ./config/tls/mcptt-server.key:/config/tls/mcptt-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       gms:
@@ -151,6 +171,8 @@ services:
     - ./config/tls/mcdata-server.crt:/config/tls/mcdata-server.crt:ro
     - ./config/tls/mcdata-server.key:/config/tls/mcdata-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:
@@ -478,6 +500,8 @@ services:
     - ./config/tls/http-proxy.crt:/config/tls/http-proxy.crt:ro
     - ./config/tls/http-proxy.key:/config/tls/http-proxy.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:

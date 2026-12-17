@@ -51,15 +51,7 @@ void McServer::mbms_setup() {
   status_["mbms_control_sent"] = 0;
   status_["multicast_forwarded"] = 0;
   status_["multicast_listening"] = Json::array();
-  // TS 24.380 table 11.1.4-2: T15, T16 and T17 and counter C17 (table 11.2-1), here in the mbms block rather than
-  // the <fc-timers-counters> of the service configuration (TS 24.484).
-  const auto &block = service.at("mbms");
-  mbms_timers_.t15 = block.value("t15_ms", mbms_timers_.t15);
-  mbms_timers_.t16 = block.value("t16_ms", mbms_timers_.t16);
-  mbms_timers_.t17 = block.value("t17_ms", mbms_timers_.t17);
-  mbms_timers_.c17 = block.value("c17", mbms_timers_.c17);
-  if (!mbms_timers_.t15 || !mbms_timers_.t16 || !mbms_timers_.t17 || !mbms_timers_.c17)
-    throw std::runtime_error("mbms: T15, T16, T17 and C17 must be positive");
+  // T15, T16, T17 and C17 are those of the service configuration document (TS 24.484 clause 8.4.2.7, mbms_timers).
 }
 
 //------------------------------------------------------------------------------
@@ -398,7 +390,7 @@ const MulticastDestination *McServer::mbms_conversation_start(const Session &ses
   conversation.bearer = chosen;
   conversation.channel = *free;
   const auto now = monotonic_ms();
-  conversation.t15 = now + mbms_timers_.t15;
+  conversation.t15 = now + mbms_timers().t15;
   mbms_map(conversation, now);
   event("mbms_conversation_started", {{"session_uri", session.uri},
                                       {"tmgi", chosen->tmgi},
@@ -416,7 +408,7 @@ void McServer::send_subchannel(std::span<const std::uint8_t> packet, const Sessi
   const bool separate_audio = mbms_service() == MbmsService::Mcvideo && !video;
   mbms_socket_->send(packet, conversation.channel.address,
                      static_cast<std::uint16_t>(conversation.channel.port + (separate_audio ? 2 : 0)));
-  conversation.t15 = monotonic_ms() + mbms_timers_.t15;
+  conversation.t15 = monotonic_ms() + mbms_timers().t15;
   const char *counter = video ? "multicast_video_forwarded" : "multicast_forwarded";
   status_[counter] = status_.value(counter, 0u) + 1;
 }
@@ -427,7 +419,7 @@ void McServer::send_subchannel(std::span<const std::uint8_t> packet, const Sessi
 void McServer::mbms_map(MbmsConversation &conversation, std::uint64_t now) {
   send_general_purpose(encode_subchannel(mbms_message(SubchannelMessageType::MapGroup, conversation)),
                        *conversation.bearer);
-  conversation.t16 = now + mbms_timers_.t16;
+  conversation.t16 = now + mbms_timers().t16;
   status_["mbms_map_sent"] = status_.value("mbms_map_sent", 0u) + 1;
 }
 
@@ -441,7 +433,7 @@ void McServer::mbms_unmap(MbmsConversation &conversation, std::uint64_t now) {
                      conversation.channel.address, conversation.channel.port);
   status_["mbms_unmap_sent"] = status_.value("mbms_unmap_sent", 0u) + 1;
   conversation.t15 = conversation.t16 = 0;
-  conversation.t17 = now + mbms_timers_.t17;
+  conversation.t17 = now + mbms_timers().t17;
   ++conversation.c17;
   std::erase_if(multicast_listening_, [&](const auto &entry) { return entry.second == conversation.session_uri; });
   publish_multicast_listening();
@@ -486,7 +478,7 @@ void McServer::mbms_conversation_tick(std::uint64_t now) {
     }
     if (conversation.t17 && now >= conversation.t17) {
       // Clauses 10.2.3.8 and 10.2.3.9: repeated until C17 reaches its upper limit, then released.
-      const bool last = conversation.c17 >= mbms_timers_.c17;
+      const bool last = conversation.c17 >= mbms_timers().c17;
       mbms_unmap(conversation, now);
       if (last) released.emplace_back(uri, "T17 expired C17 times");
     }
@@ -523,7 +515,7 @@ bool McServer::mbms_control(Leg &leg, const std::string &kind,
   auto bytes = encode(mbms_ssrc_, ++conversation.control_sequence);
   if (protect) bytes = mbms_floor_keys_->protect_floor(bytes);
   mbms_socket_->send(bytes, conversation.channel.address, conversation.channel.port);
-  conversation.t15 = now + mbms_timers_.t15;
+  conversation.t15 = now + mbms_timers().t15;
   status_["mbms_control_sent"] = status_.value("mbms_control_sent", 0u) + 1;
   return true;
 }
@@ -618,6 +610,9 @@ void McServer::publish_mbms_status() {
                              {"tmgi", conversation.bearer->tmgi},
                              {"subchannel", conversation.channel.address + ":" + std::to_string(conversation.channel.port)}});
   status_["mbms_conversations"] = std::move(conversations);
+  const auto timers = mbms_timers();
+  status_["mbms_timers"] = {
+      {"t15_ms", timers.t15}, {"t16_ms", timers.t16}, {"t17_ms", timers.t17}, {"c17", timers.c17}};
 }
 
 } // namespace mcx

@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -78,9 +79,13 @@ type Config struct {
 	Users                  []User  `json:"users"`
 	Groups                 []Group `json:"groups"`
 	// Functional aliases managed by the CMS (TS 23.280 clause 7.4.2.2.13; TS 24.379 clause 9A).
-	FunctionalAliases []FunctionalAlias   `json:"functional_aliases,omitempty"`
-	Endpoints         Endpoints           `json:"endpoints"`
-	MCDataService     MCDataServiceConfig `json:"mcdata_service,omitempty"`
+	FunctionalAliases []FunctionalAlias `json:"functional_aliases,omitempty"`
+	Endpoints         Endpoints         `json:"endpoints"`
+	// TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy of the HTTP clients in network entities (the HTTP
+	// proxy for trusted entities, annex A.2.2.3), an https URI of its FQDN and port; empty: direct requests
+	// (NetworkEntityTransport).
+	HTTPProxy     string              `json:"http_proxy,omitempty"`
+	MCDataService MCDataServiceConfig `json:"mcdata_service,omitempty"`
 	// The service configuration documents of the organisation (TS 24.484 clauses 8.4, 9.4 and 10.4).
 	ServiceConfig ServiceConfiguration `json:"service_config,omitempty"`
 	// The master MCPTT UE configuration document of the organisation (TS 24.484 clause 8.2.1); its defaults when
@@ -475,6 +480,13 @@ type PrivateCallPolicy struct {
 	RemoteInit     bool `json:"remote_init,omitempty"`
 	Transfer       bool `json:"transfer,omitempty"`
 	ForwardManual  bool `json:"forward_manual,omitempty"`
+	// The targets of a private call transfer the originating participating function allows (TS 24.379 clause
+	// 11.1.8.3.1 step 5), TS 24.484 clause 8.3.2.7: <allow-call-transfer-to-any-user> of the ruleset ("false" when
+	// absent: only the listed targets), and in the <anyExt> of <OnNetwork> <AllowedMCPTTIdsForCallTransfer> and
+	// <AllowedFunctionalAliasesForCallTransfer>.
+	TransferAny          bool     `json:"transfer_any,omitempty"`
+	TransferTargets      []string `json:"transfer_targets,omitempty"`
+	TransferAliasTargets []string `json:"transfer_alias_targets,omitempty"`
 	// Call forwarding at the terminating participating function (TS 24.379 clauses 11.1.1.3.2 steps 4 and 6 and
 	// 6.3.2.5), TS 24.484 clause 8.3.2.7: <allow-call-forwarding> of the ruleset, and in the <anyExt> of <OnNetwork>
 	// <call-forwarding-on>, <call-forwarding-condition> ("immediate" or "no-answer"), <call-forwarding-target> (an
@@ -720,6 +732,9 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.TokenTTLSeconds <= 0 {
 		return errors.New("token_ttl_seconds must be positive")
+	}
+	if _, err := cfg.NetworkEntityTransport(RoleContent, http.DefaultTransport); err != nil {
+		return err
 	}
 	if err := cfg.validateKeyClients(); err != nil {
 		return err

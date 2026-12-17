@@ -191,6 +191,10 @@ std::optional<SipResponse> McServer::authorize_private_service(const User &user,
     // The requester transfers the user it is in an established private call with.
     if (!private_policy_flag(policy, "transfer") || !in_private_call_with(target, true) || info.called_party.empty())
       return reject(403, warn(Warning::transfer_not_authorised));
+    // TS 24.379 clause 11.1.8.3.1 step 5 (TS 24.484 clause 8.3.2.7, <allow-call-transfer-to-any-user>): the target is
+    // on the requester's lists of allowed transfer targets, unless any target is allowed.
+    if (!transfer_target_allowed(policy, info.called_party, info.call_to_functional_alias == true))
+      return reject(403, warn(Warning::transfer_not_authorised));
     auto destination = info.called_party;
     if (info.call_to_functional_alias == true) {
       auto users = functional_alias_users(destination);

@@ -173,7 +173,7 @@ int main() {
     rejects([&] { transport::unwrap_key_material(ink, transport::wrap_key_material(trk, material(65))); },
             "a padded wrap under another KEK");
 
-    // TS 33.180 annex F.1.4: 256-bit XPK, the entire KDF output; 128-bit XPK, the 128 least significant bits (and
+    // TS 33.180 annex F.1.4 p4: 256-bit XPK, the entire KDF output; 128-bit XPK, the 128 least significant bits (and
     // the same keys as the CSK derivation of XML protection).
     transport::Xpk trk_key{trk, 0x0a0b0c0d}, ink_key{ink, 0x01020304}, ink128_key{ink128, 7};
     check(transport::confidentiality_key(trk_key, user) == kdf(trk, 0x51, user, 0x0a0b0c0d), "F.1.4 FC 0x51, 256 bits");
@@ -201,7 +201,8 @@ int main() {
       check(transport::mac(ink_key, user, "kms") == expected && length == 32, "HMAC-SHA256 under the integrity key");
     }
 
-    // TS 33.180 clauses 5.3.2 and 9.3.3, annexes D.2.2 and D.3.1: the key selection.
+    // TS 33.180 clauses 5.3.2 and 9.3.3, annexes D.2.2 and D.3.1: the key selection: confidentiality with the TrK and
+    // its TrK-ID, integrity with the InK and its InK-ID (TS 33.180 clause 9.3.3 p4).
     auto dir = std::filesystem::temp_directory_path() / ("mcx-transport-keys-" + std::to_string(::getpid()));
     std::filesystem::create_directories(dir);
     const auto trk_file = key_file(dir, "trk.hex", hex(trk), 0600);

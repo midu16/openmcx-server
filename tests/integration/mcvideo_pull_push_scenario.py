@@ -46,6 +46,8 @@ def main():
     compose = json.loads(args.compose.read_text())
     sip_on_wire = '--disable-tls' in compose['services']['client-a']['command']
     ids = {role: json.loads((generated / f'{role}.json').read_text())['mcvideo']['user_id'] for role in ROLES}
+    security = json.loads((generated / 'client-a.json').read_text()).get('security', {})
+    protected = bool(security.get('protect_media'))
     checks, observations = [], {}
     result = dict(scenario='mcvideo-pull-push', passed=False, checks=checks, observations=observations)
     capture_file = args.artifacts / 'integration/mcvideo-pull-push.pcap'
@@ -202,6 +204,20 @@ def main():
             time.sleep(0.1)
 
     # ------------------------------------------------------------------------------
+    def media_protection(label, role):
+        """TS 33.180 clauses 7.2.7.2 and 7.2.8.2: on a protected lab the call of role with the server is under a PCK, at
+        both ends; on a clear lab at neither.
+        """
+        value = server_status().get('sessions', [])
+        calls = value.values() if isinstance(value, dict) else value
+        seen = [call.get('protected') for call in calls if call.get('calling_user') == ids[role]]
+        check(
+            f'{label} the video is {"under a PCK that the server holds" if protected else "in the clear"}',
+            status(role).get('mcvideo_call_protected', False) is protected and seen == [protected],
+            {'client': status(role).get('mcvideo_call_protected'), 'server': seen},
+        )
+
+    # ------------------------------------------------------------------------------
     # The SIP messages of the capture as text.
     def sip_text():
         return capture.sip_text(capture_file)
@@ -302,6 +318,7 @@ def main():
             'MV-PP-03 client-a has sent at least 30 pictures',
             lambda: status('client-a').get('mcvideo_frames_sent', 0) >= 30,
         )
+        media_protection('MV-PP-03', 'client-a')
         check('MV-PP-03 nobody else is in the call', idle('client-b', 'client-c', 'client-d'))
         command('client-a', 'mcvideo-hangup')
         wait('MV-PP-03 the push call ended', lambda: idle('client-a'))
@@ -336,6 +353,11 @@ def main():
             observations['replay']['compared'] >= 20
             and observations['replay']['equal'] == observations['replay']['compared'],
             observations['replay'],
+        )
+        media_protection('MV-PP-04', 'client-b')
+        check(
+            'MV-PP-04 the server kept back no packet it could not protect',
+            not server_status().get('video_unprotected_packets'),
         )
         check('MV-PP-04 client-b does not transmit', status('client-b').get('mcvideo_transmitting') is False)
         command('client-b', 'mcvideo-hangup')

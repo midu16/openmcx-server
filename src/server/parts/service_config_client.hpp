@@ -12,6 +12,7 @@
 // TS 24.282 V19.7.0 (Rel-19), RFC 5875, RFC 6665, RFC 4825.
 #pragma once
 
+#include "mcx/floor.hpp"
 #include "mcx/http.hpp"
 #include "mcx/protocol.hpp"
 #include "mcx/runtime.hpp"
@@ -40,6 +41,24 @@ std::string service_config_document_name(std::string_view auid);
 // "max_immediate_forwardings"; for MCData "default_file_availability_s" and "max_file_availability_s" (4294967295
 // when the document sets no limit). Throws on a document that is not the service's or not valid.
 Json service_config_values(std::string_view xml, const ServiceProfile &svc);
+
+// TS 24.380 clause 11 and TS 24.581 clause 11.1.3 with TS 24.484 clauses 8.4.2.7 and 9.4.2.7: the floor (transmission)
+// arbitration options of the service, from its server settings and the values of its service configuration document
+// (service_config_values).
+FloorArbitratorOptions floor_arbitrator_options(std::string_view service, const Json &settings,
+                                                const Json &service_config);
+
+// TS 24.380 clause 10.2 and tables 11.1.4-2 and 11.2-1 (TS 24.581 clause 10.2 and table 11.1.4-1): the timers of an
+// MBMS conversation, in milliseconds, and the limit of its Unmap Group To Bearer messages.
+struct MbmsTimers {
+  std::uint64_t t15 = 30000, t16 = 500, t17 = 200;
+  unsigned c17 = 3;
+};
+
+// TS 24.484 clause 8.4.2.7 items 18) to 20) and 28): T15, T16, T17 and C17 of the <fc-timers-counters> of the MCPTT
+// service configuration document; for MCVideo T300, T301 and T303 of its <tc-timers-counters-R15> (clause 9.4.2.3),
+// which has no counter. A value the document does not have, or zero, is the default (MbmsTimers).
+MbmsTimers mbms_timers(std::string_view service, const Json &service_config);
 
 //------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.2.3 a): the Request-URI of the initial SUBSCRIBE: the PSI of the CMS configured in the MCS

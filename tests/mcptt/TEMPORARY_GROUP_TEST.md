@@ -51,6 +51,12 @@ with client-c and client-d. Client-a may form temporary groups; client-b may not
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =regroup
 ```
 
+It runs again in the `regroup-protected-temporary` lab (`--regroup --protected`), where the clients protect the media of
+every group: the scenario then forms its temporary groups with `protected` (`<protect-media>` "true", TS 24.481
+§7.2.8), and TG-04b checks that client-c, still on south, installs the temporary group's GMK from south's GKTP
+document (`<on-network-regrouped-GKTPs>`, §7.7.2; TS 33.180 §7.3.3.2). TG-09 forms one without `protected`: the
+clients cannot use it (docs/LIMITATIONS.md, "Media protection per group (clients)") and say so.
+
 `temporary_group_merge_scenario.py` runs in the `temporary-group-merge` lab (`--regroup --temporary-merge`), and in
 `temporary-group-merge-split` with separate participating servers. `--temporary-merge` adds `mcptt-south`, a second
 controlling server that controls `operations-south`; `mcptt-server` controls north and the temporary groups.
@@ -67,10 +73,12 @@ tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =te
 | TG-02 | Client-a forms a temporary group of north and south | 200 with `<temporary-group-document-ETag>`; the server holds it as a controlling temporary group and marks both groups regrouped; all four members are told, with both constituents named |
 | TG-03 | The same document again; a new temporary group with north | 409; 403 (north is already combined) |
 | TG-04 | A call on north while it is combined | Refused with warning 148 |
+| TG-04b | Only with `--protected`: client-c stays on south after the formation | It logs `group_key_installed` for the temporary group with `regrouped_from` south, the GMK taken from south's GKTP document |
 | TG-05 | A group call on the temporary group, with an implicit floor request; the members of south answer by hand | Every member reads its document and uses it; alice's call reaches bob while client-c and client-d ring, and the call stays in 'G: Initialising' (TS 24.380 §6.3.4.8): no floor owner, alice not granted, bob's Floor Request discarded (§6.3.4.1). Once client-c answers and client-d refuses, alice's implicit floor request is granted (§6.3.4.8.4 step 3a); the server log shows the state entered, bob's message discarded and the state left after the last final response |
 | TG-06 | Tear down by client-b, then by client-a | Client-b is refused; client-a is answered 200; the call is released, every member is told, and both groups are free |
 | TG-07 | A call on north afterwards | Answered |
 | TG-08 | A chat temporary group | Alice's chat call is accepted, and client-c joins the same session from south; tear down frees both groups |
+| TG-09 | Only with `--protected`: client-a forms a temporary group without `protected` and selects it | It is formed; client-a logs `group_key_unavailable` for it, its `last_error` says the group key is unavailable and it is not affiliated; torn down, client-a is back on north |
 | TM-01 | `temporary-group-merge` lab: the four clients log on | Each is affiliated to its own constituent group (south at mcptt-south) |
 | TM-02 | A temporary group of north and south; alice calls it, then carol and alice talk | mcptt-server sends one INVITE for south to mcptt-south and invites no member of south; mcptt-south starts a call of south for it (§10.1.1.5.2.2) and all four are in the call. Carol's Floor Request reaches the floor control server through mcptt-south, which holds the floor for south with carol as talker; her speech reaches alice, bob and dave, and alice's reaches carol and dave. Tear down releases the call mcptt-south started |
 | TM-03 | A call of south in progress with carol talking and dave's request queued (the lab queues floor requests); a temporary group of north and south is formed and alice calls it with an implicit floor request | The call of south goes on under its own floor control after the formation. Alice's call joins it (§10.1.1.5.2.3): mcptt-south answers `floor-taken`, reports carol in a SIP INFO request and stops TNG3 (§6.3.3.5); mcptt-server caches it in 'G: Initialising' and, on equal priority, grants alice (TS 24.380 §6.3.4.8.4 step 1); carol's floor is revoked through mcptt-south and carol and dave hear alice in the same session as before. Dave's queued request goes to mcptt-server as a Floor Request and waits in mcptt-south's passive queue (TS 24.380 §6.5.2.3.3 steps 2 and 3); mcptt-server queues it and dave is told his place. When alice releases, south is granted for dave, who confirms and is heard by north. Carol's request while dave talks waits behind his at mcptt-server, which tells her her place, and gets the floor when he releases |

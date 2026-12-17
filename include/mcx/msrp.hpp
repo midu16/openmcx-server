@@ -79,6 +79,9 @@ std::string random_ident();
 struct TlsConfig {
   std::string ca_file, cert_file, key_file, expected_name;
   std::string expected_fingerprint;
+  // The peer is a server: as the TLS client, take only a certificate in the profile of TS 33.310 clause 6.1
+  // (mcx/certificate_profile.hpp). Not set by the servers, whose peers show device certificates.
+  bool server_peer = false;
 };
 
 //------------------------------------------------------------------------------

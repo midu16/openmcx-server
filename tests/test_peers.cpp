@@ -52,6 +52,25 @@ void Clause_7_5_2_4_ConfiguredPeer() {
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 9.4.6 and table E.1.3-1, which the SPK between servers follows (clause 9.4.5): the CS-ID of the
+// SRTCP keys is 6 for MCPTT and 8 for MCVideo, so a packet of one service does not open as one of the other.
+void Clause_9_4_6_CryptoSessionOfTheService() {
+  const Json entry = {{"host", "10.0.0.2"}, {"service_uri", "sip:mcx@b.example"}, {"spk", spk}};
+  const std::vector<std::uint8_t> packet{0x80, 0xcc, 0, 2, 0, 0, 0, 1, 'M', 'C', 'V', '0'};
+  const auto mcptt = configured_peer("b", entry, false), mcvideo = configured_peer("b", entry, false, true);
+  assert(!mcptt.spk->mcvideo() && mcvideo.spk->mcvideo());
+  const auto sent = mcvideo.spk->protect_floor(packet);
+  assert(configured_peer("a", entry, false, true).spk->unprotect_floor(sent) == packet);
+  bool opened = true;
+  try {
+    (void)configured_peer("a", entry, false).spk->unprotect_floor(sent);
+  } catch (const std::exception &) {
+    opened = false;
+  }
+  assert(!opened);
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 clause 5.5: an SPK-ID has purpose tag 3, and the SPK and its RAND 128 bits.
 void Clause_5_5_ConfiguredSpk() {
   assert(refuses([] { (void)configured_spk({{"id", 0x10000001U}, {"key", ""}}, "b"); }, "an SPK-ID has purpose tag 3"));
@@ -496,6 +515,7 @@ void Clause_8_3_2_6_McdataPublish() {
 //------------------------------------------------------------------------------
 int main() {
   Clause_7_5_2_4_ConfiguredPeer();
+  Clause_9_4_6_CryptoSessionOfTheService();
   Clause_5_5_ConfiguredSpk();
   PeerLookups();
   Clause_10_1_1_4_1_1_ConfiguredPeerUsers();

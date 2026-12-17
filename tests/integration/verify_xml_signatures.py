@@ -135,8 +135,12 @@ def subscription_dialogs(messages):
         parts = body_parts(header(message, 'content-type'), message['body'])
         lists = ' '.join(content for kind, _, content in parts if kind == RESOURCE_LISTS)
         kind = next((name for name, auids in KINDS if any(auid in lists for auid in auids)), None)
+        hiding = any(part_kind == 'application/mikey' for part_kind, _, _ in parts)
+        # With identity hiding the <entry> URIs are encrypted: a resource list with the CSK is one of them, its kind
+        # unknown.
+        if not kind and hiding and lists:
+            kind = 'hidden'
         if kind:
-            hiding = any(part_kind == 'application/mikey' for part_kind, _, _ in parts)
             found[message['call_id']] = (kind, bare(header(message, 'from')), hiding, message['time'])
     return found
 

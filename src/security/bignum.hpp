@@ -14,6 +14,7 @@
 #include <openssl/bn.h>
 #include <openssl/crypto.h>
 #include <openssl/ec.h>
+#include <openssl/err.h>
 
 #include <cstdint>
 #include <memory>
@@ -35,6 +36,18 @@ inline void require(bool is_ok, const char *what) {
 // Helper: wipes octets that held a secret or a value derived from one (OPENSSL_cleanse, which the compiler does not
 // remove).
 inline void wipe(std::span<std::uint8_t> data) { OPENSSL_cleanse(data.data(), data.size()); }
+
+// Leaves the thread's OpenSSL error queue as it was: a refused point or signature puts an error there, and a TLS
+// connection served by the same thread would take it for its own (SSL_get_error) and close.
+class ErrorQueueGuard {
+public:
+  ErrorQueueGuard() { ERR_set_mark(); }
+
+  ErrorQueueGuard(const ErrorQueueGuard &) = delete;
+  ErrorQueueGuard &operator=(const ErrorQueueGuard &) = delete;
+
+  ~ErrorQueueGuard() { ERR_pop_to_mark(); }
+};
 
 // Octets of a secret or of a value derived from one, wiped when destroyed. The capacity is reserved up front where it
 // is known, so that growing does not leave an unwiped copy behind.

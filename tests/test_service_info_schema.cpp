@@ -21,6 +21,7 @@
 //
 // Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19).
 
+#include "mcx/key_documents.hpp"
 #include "mcx/priority_receipt.hpp"
 #include "mcx/protocol.hpp"
 #include "mcx/service.hpp"
@@ -241,6 +242,36 @@ int main(int argc, char **argv) {
     check(!validate(*mcptt, old_position).empty(), "<emergency-ind-rcvd> in <mcptt-Params> is schema-invalid");
 
     written_documents_are_valid(*mcptt, mcptt_service);
+
+    // TS 24.481 clause 7.7.4.2: the <GKTPs> of the GKTP documents written (gktp_document_xml) with <GMK-GKTPs> and
+    // <MKFC-GKTPs>, each with <GKTP>s and an <on-network-regrouped-GKTPs>, are valid; the schema refuses the regrouped
+    // GKTPs before the GKTPs and one without "temporary-MCPTT-group-ID".
+    {
+      namespace k = mcx::keying;
+      const k::Bytes payload{1, 2, 3};
+      k::GktpDocument document;
+      document.gmk = k::GktpSet{{k::Gktp{"1", payload, 3900000000ULL}},
+                                {k::RegroupedGktps{"sip:t@example.test", {k::Gktp{"2", payload, 3900000000ULL}}}}};
+      document.mkfc = document.gmk;
+      const auto xml = k::gktp_document_xml("sip:g@example.test", document);
+      const auto start = xml.find("<mgktp:GKTPs>"), end = xml.find("</mgktp:GKTPs>") + 14;
+      const auto gktps = "<?xml version=\"1.0\"?>" + xml.substr(start, end - start);
+      auto standalone = gktps;
+      standalone.insert(standalone.find("<mgktp:GKTPs") + 12, " xmlns:mgktp=\"urn:3gpp:ns:mcpttGKTP:1.0\"");
+      const auto errors = validate(*mcptt, standalone);
+      check(errors.empty(), "GKTPs schema-valid: " + errors + "\n" + standalone);
+      auto swapped = standalone;
+      const auto regrouped = swapped.find("<mgktp:on-network-regrouped-GKTPs");
+      const auto regrouped_end = swapped.find("</mgktp:on-network-regrouped-GKTPs>") + 35;
+      const auto moved = swapped.substr(regrouped, regrouped_end - regrouped);
+      swapped.erase(regrouped, regrouped_end - regrouped);
+      swapped.insert(swapped.find("<mgktp:GMK-GKTPs>") + 17, moved);
+      check(!validate(*mcptt, swapped).empty(), "on-network-regrouped-GKTPs before GKTP is schema-invalid");
+      auto unnamed = standalone;
+      const std::string attribute = " temporary-MCPTT-group-ID=\"sip:t@example.test\"";
+      unnamed.erase(unnamed.find(attribute), attribute.size());
+      check(!validate(*mcptt, unnamed).empty(), "on-network-regrouped-GKTPs without its group ID is schema-invalid");
+    }
     written_documents_are_valid(*mcvideo, mcvideo_service);
 
     // The controlling function's receipts (priority_receipt_info, TS 24.379 clause 6.3.3.1.20) are schema-valid.

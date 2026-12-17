@@ -92,8 +92,8 @@ func TestMCPTTUEConfigurationDefaultsAndValidation(test *testing.T) {
 
 // ------------------------------------------------------------------------------
 // TS 24.484 clause 6.3.13.3.2.2 step e: the subscription function reads the entity tag of each subscribed document:
-// the UE configuration, the user profile (under its current name) and the service configuration, the same entity tag
-// as the document's GET; only with the server credentials.
+// the UE configuration, the user profile and the service configuration, the same entity tag as the document's GET; a
+// user profile name of no document is not found (RFC 5875); only with the server credentials.
 func TestInternalConfigurationDocument(test *testing.T) {
 	cfg, key := testConfig(), testKey(test)
 	handler := roleHandler(test, RoleCMS, cfg, key, test.TempDir())
@@ -103,13 +103,13 @@ func TestInternalConfigurationDocument(test *testing.T) {
 	}{
 		{mcpttUEConfigAUID, "sip:alice@mcx.test", testUE, testUE,
 			"/xcap-root/org.3gpp.mcptt.ue-config/users/sip:alice@mcx.test/" + url.PathEscape(testUE)},
-		{"org.3gpp.mcptt.user-profile", "sip:alice@mcx.test", "mcptt-user-profile-9.xml", "mcptt-user-profile-1.xml",
+		{"org.3gpp.mcptt.user-profile", "sip:alice@mcx.test", "mcptt-user-profile-1.xml", "mcptt-user-profile-1.xml",
 			"/xcap-root/org.3gpp.mcptt.user-profile/users/sip:alice@mcx.test/mcptt-user-profile-1.xml"},
 		{"org.3gpp.mcptt.service-config", "", "service-config.xml", "service-config.xml",
 			"/xcap-root/org.3gpp.mcptt.service-config/global/service-config.xml"},
 	} {
 		request := httptest.NewRequest(http.MethodGet, "/internal/configuration-document?"+url.Values{"auid": {tc.auid}, "xui": {tc.xui}, "document": {tc.document}}.Encode(), nil)
-		request.SetBasicAuth(cfg.ServerClientID, cfg.ServerSecret)
+		asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, request)
 		var answer map[string]string
@@ -122,9 +122,16 @@ func TestInternalConfigurationDocument(test *testing.T) {
 			test.Fatalf("%s: entity tag %q, GET %d %q", tc.auid, answer["document_etag"], rr.Code, rr.Header().Get("ETag"))
 		}
 	}
+	request := httptest.NewRequest(http.MethodGet, "/internal/configuration-document?"+url.Values{"auid": {"org.3gpp.mcptt.user-profile"},
+		"xui": {"sip:alice@mcx.test"}, "document": {"mcptt-user-profile-9.xml"}}.Encode(), nil)
+	asNetworkEntity(request, cfg.ServerClientID, cfg.ServerSecret, testServerIdentity)
 	rr := httptest.NewRecorder()
+	if handler.ServeHTTP(rr, request); rr.Code != http.StatusNotFound {
+		test.Fatalf("a user profile of no document: %d %s", rr.Code, rr.Body.String())
+	}
+	rr = httptest.NewRecorder()
 	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/internal/configuration-document?auid=org.3gpp.mcptt.service-config&document=service-config.xml", nil))
-	if rr.Code != http.StatusUnauthorized {
+	if rr.Code != http.StatusForbidden {
 		test.Fatalf("internal document without credentials: %d", rr.Code)
 	}
 }

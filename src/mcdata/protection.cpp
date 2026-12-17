@@ -165,11 +165,11 @@ std::vector<BodyPart> DataServer::decrypt_xml(const std::optional<xmlsec::Key> &
 // servers, and clause 6.5.1.1 applies clause 6.5 to the procedures of TS 24.282 clauses 9, 10, 12 and 13. This
 // server's own subscription to group document changes is the MCS server procedure of TS 24.481 clause 6.3.13.2.2,
 // sent to the PSI of the GMS subscription proxy function (step b), not to a client: no client's CSK applies to it.
-// Its refreshes are new initial SUBSCRIBE requests to the same PSI (subscribe_group_document).
+// Its re-SUBSCRIBE requests (a modified list, a refresh) are sent in its dialog (group_subscriber_).
 bool DataServer::gms_subscription(const SipTransmission &transmission) const {
-  if (transmission.response || transmission.method != "SUBSCRIBE") return false;
-  const auto uri = cfg_.at("mcdata").value("group_subscription_uri", std::string{});
-  return !uri.empty() && transmission.request_uri == uri;
+  if (transmission.response || transmission.method != "SUBSCRIBE" || !group_subscriber_.enabled()) return false;
+  return transmission.request_uri == group_subscriber_.psi() ||
+         (!group_subscriber_.dialog().empty() && transmission.call_id == group_subscriber_.dialog());
 }
 
 //------------------------------------------------------------------------------

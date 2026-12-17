@@ -18,11 +18,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash/fnv"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -167,7 +170,89 @@ func groupKMSClient() (*http.Client, error) {
 // TS 24.481 clause 7.7.3 and clause 7.7.10: the routes of the group keys: the internal GKTP request of the MC service
 // servers.
 func (svc *service) routesGroupKeys(mux *http.ServeMux) {
-	mux.HandleFunc("GET /internal/gktp", newGroupKeyHandler(svc, nil, 24*time.Hour))
+	mux.HandleFunc("GET /internal/gktp", newGroupKeyHandler(svc, nil, groupKeyLifetime))
+}
+
+// ------------------------------------------------------------------------------
+// TS 33.180 clause 5.7.2: how long a GMK epoch lasts before the GMS generates the next one.
+const groupKeyLifetime = 24 * time.Hour
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.11 c), d) (TS 33.180 clauses 5.7.2 and 7.3.3.2): the GMS generates the GMK of a group when its
+// group document is created or changed, according to <protect-media>, not at the first request for it: the GKTP
+// document of the group exists with the group document. A temporary group's GMK is generated when it is formed (the
+// regrouped GMK its constituent groups' GKTP documents carry, groupKeyHandler). The membership of a changed group
+// starts a new epoch (groupKeyEpoch). A failure is logged: the first request generates the GMK then.
+func (svc *service) generateGroupKey(id string) {
+	if svc.dataDir == "" {
+		return
+	}
+	group, ok := svc.group(id)
+	if !ok || !group.ProtectMedia {
+		return
+	}
+	group = svc.keyGroup(group)
+	svc.groupKeyMu.Lock()
+	defer svc.groupKeyMu.Unlock()
+	epoch, err := groupKeyEpoch(svc.dataDir, group, uint64(svc.now().Unix()), groupKeyLifetime)
+	if err != nil {
+		svc.logEvent("group_key_generation_failed", map[string]any{"group": id, "error": err.Error()})
+		return
+	}
+	svc.logEvent("group_key_epoch", map[string]any{"group": id, "key_id": epoch.ID, "valid_from": epoch.ValidFrom})
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.11 c): the GMKs of the groups the GMS starts with (the configured groups, provisioned without a
+// group document request, and the stored group documents), generated when it starts; an epoch still valid is kept.
+func (svc *service) generateStartupGroupKeys() {
+	ids := map[string]bool{}
+	for _, group := range svc.cfg.Groups {
+		ids[group.ID] = true
+	}
+	if svc.groupDocs != nil {
+		svc.groupDocs.mu.Lock()
+		for id := range svc.groupDocs.groups {
+			ids[id] = true
+		}
+		svc.groupDocs.mu.Unlock()
+	}
+	for id := range ids {
+		svc.generateGroupKey(id)
+	}
+}
+
+// ------------------------------------------------------------------------------
+// Helper: whether user is a member of group for the service of the user's identity: an MCPTT ID among the members,
+// or an MCVideo ID among the MCVideo members (TS 24.281 clause 4.7.1; TS 33.180 clause 5.7). known: the identity is
+// one of the site's users.
+func (svc *service) groupKeyMember(group Group, user string) (known, member bool) {
+	_, known = svc.siteUser("mcptt_id", user)
+	members := group.Members
+	if !known {
+		if _, video := svc.siteUser("mcvideo_id", user); video && group.MCVideo != nil {
+			known, members = true, group.MCVideo.Members
+		}
+	}
+	return known, slices.Contains(members, user)
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the identifier of a GKTP document's content: the GMK-ID alone without regrouped GMKs, else a digest of the
+// GMK-IDs and the temporary groups (never 0). A change of it is a change of the document.
+func gktpDocumentID(own uint32, regrouped []map[string]any) uint32 {
+	if len(regrouped) == 0 {
+		return own
+	}
+	hash := fnv.New32a()
+	_, _ = fmt.Fprintf(hash, "%d", own)
+	for _, entry := range regrouped {
+		_, _ = fmt.Fprintf(hash, "|%v|%v", entry["group_id"], entry["csb_id"])
+	}
+	if id := hash.Sum32(); id != 0 {
+		return id
+	}
+	return 1
 }
 
 // ------------------------------------------------------------------------------
@@ -204,19 +289,7 @@ func newGroupKeyHandler(svc *service, client *http.Client, lifetime time.Duratio
 		user := request.URL.Query().Get("user_id")
 		// An MCVideo server asks for its user's MCVideo ID, a member of the group's
 		// MCVideo members (TS 24.281 clause 4.7.1; TS 33.180 clause 5.7).
-		_, known := svc.siteUser("mcptt_id", user)
-		members := group.Members
-		if !known {
-			if _, video := svc.siteUser("mcvideo_id", user); video && group.MCVideo != nil {
-				known, members = true, group.MCVideo.Members
-			}
-		}
-		member := false
-		for _, id := range members {
-			if id == user {
-				member = true
-			}
-		}
+		known, member := svc.groupKeyMember(group, user)
 		if !known || !member {
 			writeJSON(writer, 403, map[string]string{"error": "group_membership_required"})
 			return
@@ -242,15 +315,33 @@ func newGroupKeyHandler(svc *service, client *http.Client, lifetime time.Duratio
 			writeJSON(writer, 503, map[string]string{"error": code})
 			return
 		}
+		// TS 24.481 clauses 7.7.2 and 7.7.8 (TS 33.180 clause 7.3.3.2): while the group is a constituent group of a
+		// temporary group with protected media (its <on-network-regrouped>), the temporary group's GMK, for this member
+		// of it, in an <on-network-regrouped-GKTPs> of <GMK-GKTPs>.
+		var regrouped []map[string]any
+		if group.RegroupedBy != nil {
+			if temporary, ok := svc.group(group.RegroupedBy.TGI); ok && temporary.ProtectMedia && slices.Contains(temporary.TemporaryConstituents, group.ID) {
+				temporary = svc.keyGroup(temporary)
+				if _, in := svc.groupKeyMember(temporary, user); in {
+					tepoch, err := groupKeyEpoch(svc.dataDir, temporary, now, lifetime)
+					if err != nil {
+						writeJSON(writer, 503, map[string]string{"error": "group_key_state_unavailable"})
+						return
+					}
+					regrouped = append(regrouped, map[string]any{"group_id": temporary.ID, "key_hex": tepoch.Key, "random_hex": tepoch.Random, "csb_id": tepoch.ID, "valid_from": tepoch.ValidFrom, "valid_to": tepoch.ValidTo})
+				}
+			}
+		}
+		document := gktpDocumentID(epoch.ID, regrouped)
 		// Authorize membership and refresh the epoch before comparing the public
 		// identifier. An unchanged subscription needs no KMS or private operation.
-		if known := request.URL.Query().Get("known_key_id"); known != "" {
+		if known := request.URL.Query().Get("known_document_id"); known != "" {
 			id, parseErr := strconv.ParseUint(known, 10, 32)
 			if parseErr != nil {
-				writeJSON(writer, 400, map[string]string{"error": "invalid_known_key_id"})
+				writeJSON(writer, 400, map[string]string{"error": "invalid_known_document_id"})
 				return
 			}
-			if uint32(id) == epoch.ID {
+			if uint32(id) == document {
 				writer.Header().Set("Cache-Control", "no-store")
 				writer.WriteHeader(http.StatusNotModified)
 				return
@@ -267,6 +358,9 @@ func newGroupKeyHandler(svc *service, client *http.Client, lifetime time.Duratio
 			return
 		}
 		input := map[string]any{"op": "gktp", "kms_uri": svc.cfg.Endpoints.KMS, "gms_uri": gmsURI, "recipient": user, "group_id": group.ID, "key_hex": epoch.Key, "random_hex": epoch.Random, "csb_id": epoch.ID, "ntp_seconds": now + ntpUnixOffset, "valid_from": epoch.ValidFrom, "valid_to": epoch.ValidTo, "key_parameter_profile": svc.cfg.Security.KeyParameterProfile}
+		if len(regrouped) > 0 {
+			input["regrouped"] = regrouped
+		}
 		if code := svc.gmsKeyDocuments(request.Context(), kms, input); code != "" {
 			writeJSON(writer, 503, map[string]string{"error": code})
 			return
@@ -279,7 +373,7 @@ func newGroupKeyHandler(svc *service, client *http.Client, lifetime time.Duratio
 			writeJSON(writer, 503, map[string]string{"error": "group_key_encapsulation_failed"})
 			return
 		}
-		writeJSON(writer, 200, map[string]any{"document": result.Document, "key_id": epoch.ID, "expires": epoch.ValidTo})
+		writeJSON(writer, 200, map[string]any{"document": result.Document, "key_id": epoch.ID, "document_id": document, "expires": epoch.ValidTo})
 	}
 }
 

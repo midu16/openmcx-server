@@ -69,6 +69,7 @@ std::vector<unsigned char> gcm_seal(const std::vector<unsigned char> &key, const
 }
 
 //------------------------------------------------------------------------------
+// TS 33.180 clause 8.5.4.2 p1: both algorithms are supported (DP_AES_128_GCM: main below).
 // TS 33.180 clause 8.5.4.2 (table 8.5.4.2-2) and annex F.1.5: DP_AES_256_GCM. The AEAD_AES_256_GCM primitive against
 // McGrew and Viega, "The Galois/Counter Mode of Operation (GCM)", test cases 13 to 18 (case 18: a 60-octet IV, the
 // GHASH path of J0 that the 16-octet IV of table 8.5.4.1-1 takes); the 256-bit DPCK is the entire KDF output under a
@@ -124,7 +125,7 @@ void aes_256_gcm_payloads() {
         "DP_AES_256_GCM round trip under the CSK");
   rejected([&] { open_payload(wire, csk, profile_256); }, "DP_AES_256_GCM accepted outside CSK signalling");
   rejected([&] { open_payload(wire, csk, profile, true); }, "DP_AES_256_GCM accepted without the profile's code");
-  // Annex F.1.5: the DPCK is the entire KDF output (TS 33.220 annex B: HMAC-SHA-256 over FC || P0 || L0), checked by
+  // TS 33.180 annex F.1.5 p4: the 256-bit DPCK is the entire KDF output (TS 33.220 annex B: HMAC-SHA-256 over FC || P0 || L0), checked by
   // sealing the same message independently with it.
   const std::vector<unsigned char> input{0x53, 0x20, 0x00, 0x12, 0x34, 0x00, 0x04};
   std::vector<unsigned char> dpck(32);
@@ -328,7 +329,8 @@ void relaxed_readers() {
 
 //------------------------------------------------------------------------------
 // TS 33.180 annex E.6.10 at each use (require_in_use): a CSK or PCK is usable 1 s before its Expiry time and not from
-// that time on; Expiry time 0, or no Key Parameters at all, never expires; a revoked key (annex E.6.9) is refused.
+// that time on; Expiry time 0, or no Key Parameters at all, never expires (TS 33.180 annex E.6.10 p2); a revoked key
+// (annex E.6.9) is refused (TS 33.180 clause 5.2.4 p19).
 void key_in_use() {
   using namespace mcx::keying;
   constexpr std::uint64_t expiry = 2000000000;
@@ -345,8 +347,20 @@ void key_in_use() {
   require_in_use(key, 4000000000);
   key.properties->status = 0;
   rejected([&] { require_in_use(key, expiry - 1); }, "revoked key used");
+  // TS 33.180 annex E.6.9 p9: the undefined bits of the Status are ignored: only bit 0 counts.
+  key.properties->status = 0xffffffff;
+  require_in_use(key, expiry - 1);
+  key.properties->status = 0xfffffffe;
+  rejected([&] { require_in_use(key, expiry - 1); }, "key revoked in bit 0 used for its other bits");
   key.properties.reset();
   require_in_use(key, 4000000000);
+  // TS 33.180 annex E.6.4 p2: an Activation time of 0 is the timestamp of the I_MESSAGE.
+  KeyMessage gmk;
+  gmk.csb_id = 0x00000001;
+  gmk.ntp_seconds = 2208988800ULL + expiry - 100;
+  gmk.properties = KeyProperties{0, 1, 0, expiry, "", {"sip:group@example.org"}};
+  rejected([&] { require_active(gmk, "sip:group@example.org", expiry - 101); }, "GMK active before its I_MESSAGE");
+  require_active(gmk, "sip:group@example.org", expiry - 100);
 }
 
 //------------------------------------------------------------------------------
@@ -485,7 +499,8 @@ int main() {
               .empty(),
           "an empty file");
     rejected([&] { open_series(series, 0x43, pck.key, payload_profile); }, "series of another type accepted");
-    // TS 33.180 clause 8.5.5 (table 8.5.5-1): an Authenticated Payload signed with the sender's ECCSI key.
+    // TS 33.180 clause 8.5.5 (table 8.5.5-1): an Authenticated Payload signed with the sender's ECCSI key. The Signing
+    // UID must be that of the sender named elsewhere in the message, else the verification fails (TS 33.180 clause 8.5.5 p11).
     const Bytes original{0x43, 1, 2, 3, 4, 5};
     auto signed_payload = authenticate_payload(pub, alice, time, 0x43, original);
     check(signed_payload[0] == 0xc3 && signed_payload[1] == original_payload_iei, "bits 7 and 8 set, original first");

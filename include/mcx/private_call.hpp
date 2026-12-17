@@ -39,9 +39,7 @@ namespace mcx {
 //------------------------------------------------------------------------------
 // TS 24.581 clause 13.3.2 2. and TS 33.180 clause 9.4: whether the transmission control of a one-to-server video push
 // or one-from-server video pull call (TS 24.281 clauses 13.2.3.2.3 and 12.2.3.2.5, this server the far end) is SRTCP
-// under the user's CSK. Such a call carries no protected media (the server holds no PCK and refuses it), so its
-// transmission control cannot follow the offer's protected media as a private call between two clients does. Like
-// an ad hoc group call it has no group document either, and follows the server's keying configuration
+// under the user's CSK. Like an ad hoc group call it has no group document, and follows the server's keying configuration
 // (adhoc_floor_protected: security.protect_floor, the setting its clients read, with the key management client).
 // security: the server's "security" block, or null; keyed: the key management client is there; csk_ready: the user's
 // CSK is known and in use. Returns true or false, or nothing when protection is configured but the user's CSK is
@@ -50,6 +48,14 @@ inline std::optional<bool> server_video_floor_protection(const nlohmann::json &s
   if (!adhoc_floor_protected(security, keyed)) return false;
   if (!csk_ready) return std::nullopt;
   return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clauses 7.2.7.2 and 7.2.8.2: "The media plane [...] shall be protected as for a private call using a PCK":
+// whether such a call must come with protected media: the server's keying configuration asks for media protection
+// (security.protect_media, the setting its clients read) and it has the key management client to open the PCK.
+inline bool server_video_media_protected(const nlohmann::json &security, bool keyed) {
+  return keyed && security.is_object() && security.value("protect_media", false);
 }
 
 //------------------------------------------------------------------------------
@@ -221,6 +227,20 @@ inline FirstToAnswerDecision authorize_first_to_answer(const nlohmann::json &pol
 // Helper: whether a <ruleset> flag of the policy is present and true.
 inline bool private_policy_flag(const nlohmann::json &policy, const char *key) {
   return policy.is_object() && policy.contains(key) && policy.at(key).is_boolean() && policy.at(key).get<bool>();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.8.3.1 step 5 with TS 24.484 clause 8.3.2.7: whether the requesting user's ruleset lets a
+// private call transfer request go to the <mcptt-called-party-id> target: "transfer_any"
+// (<allow-call-transfer-to-any-user>, "false" when absent) allows any target; otherwise the target must be an entry of
+// "transfer_targets" (<AllowedMCPTTIdsForCallTransfer>, <AllowedTargetMCPTTIDList> in clause 8.3.2.7), or of
+// "transfer_alias_targets" (<AllowedFunctionalAliasesForCallTransfer>) when it is a functional alias.
+inline bool transfer_target_allowed(const nlohmann::json &policy, const std::string &target, bool functional_alias) {
+  if (private_policy_flag(policy, "transfer_any")) return true;
+  const char *list = functional_alias ? "transfer_alias_targets" : "transfer_targets";
+  if (target.empty() || !policy.is_object() || !policy.contains(list) || !policy.at(list).is_array()) return false;
+  const auto &entries = policy.at(list);
+  return std::find(entries.begin(), entries.end(), target) != entries.end();
 }
 
 //------------------------------------------------------------------------------

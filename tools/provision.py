@@ -31,6 +31,7 @@ import pathlib
 import re
 import secrets
 import subprocess
+import tempfile
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -42,6 +43,10 @@ TLS12_CIPHERS = (
 )
 # The protected server port of an IMS AKA client (TS 33.203 clause 7.1: not 5060 or 5061).
 AKA_PROTECTED_SERVER_PORT = 5064
+# TS 24.482 annex A.2.1.3 items 1 and 2 (A.2.2.3): the FQDN and port of the HTTP proxy for trusted entities, the
+# listener of mcx-http-proxy for the MC servers and the MCData content server and message store
+# (docker/compose/compose.yaml).
+TRUSTED_HTTP_PROXY = "https://http-proxy:9443"
 
 
 # The tables of Kamailio's presence and pua modules (schema versions of Kamailio 6.1.4, which the modules check at
@@ -256,6 +261,8 @@ def save_mcdata_server(save, name, servers, mcdata_service, service, endpoints, 
                 **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                 "client_id": site["server_client_id"],
                 "secret": site["server_secret"],
+                # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                "http_proxy": TRUSTED_HTTP_PROXY,
             },
             "mcdata": {
                 "service_uri": mcdata_service,
@@ -392,6 +399,10 @@ def main():
         "-addext",
         "keyUsage=critical,keyCertSign,cRLSign",
     )
+    # TS 33.310 clause 6.1.3a: "Mandatory non-critical Distribution points: CRL distribution point"; the clients refuse a
+    # server certificate without one. The crl service of docker/compose/compose.yaml serves the CRL over plain HTTP
+    # (clause 7.1: "accessible without relying on a secure connection").
+    distribution_point = "http://crl:8080/lab.crl"
     roles = (
         [
             "sip-core",
@@ -437,6 +448,7 @@ def main():
         extension.write_text(
             f"subjectAltName={','.join('DNS:' + dns_name for dns_name in names)}\n"
             f"extendedKeyUsage=serverAuth,clientAuth\nbasicConstraints=CA:FALSE\nkeyUsage=critical,{key_usage}\n"
+            f"crlDistributionPoints=URI:{distribution_point}\n"
         )
         openssl(
             "x509",
@@ -457,6 +469,21 @@ def main():
         )
         extension.unlink()
         (tlsdir / f"{role}.csr").unlink()
+    # Clauses 6.1a and 7.6: the CA's full CRL, version 2 and SHA-256, in DER (RFC 5280 section 4.2.1.13); it lists nothing.
+    point = out / "crl-point"
+    point.mkdir()
+    with tempfile.TemporaryDirectory() as work:
+        work = pathlib.Path(work)
+        (work / "index.txt").write_text("")
+        (work / "crlnumber").write_text("01\n")
+        (work / "openssl.cnf").write_text(
+            f"[ca]\ndefault_ca = lab\n[lab]\ndatabase = {work / 'index.txt'}\ncrlnumber = {work / 'crlnumber'}\n"
+            f"default_md = sha256\ndefault_crl_days = {args.certificate_days}\n"
+        )
+        openssl("ca", "-config", work / "openssl.cnf", "-keyfile", tlsdir / "ca.key", "-cert", tlsdir / "ca.crt",
+                "-gencrl", "-out", work / "lab.pem")  # fmt: skip
+        openssl("crl", "-in", work / "lab.pem", "-outform", "DER", "-out", point / "lab.crl")
+    (point / "lab.crl").chmod(0o644)
     openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:3072", "-out", out / "oidc-private.pem")
     openssl("pkey", "-in", out / "oidc-private.pem", "-pubout", "-out", out / "oidc-public.pem")
     service = f"sip:{source['service_user']}@{domain}"
@@ -592,6 +619,8 @@ def main():
         },
         "mcdata_service": {"max_data_size_fd_bytes": 8388608, "service_uri": mcdata_service},
         "mcvideo_service": {"service_uri": mcvideo_service},
+        # TS 24.482 annex A.2.1.3: the home HTTP proxy of the MCData content server and message store.
+        "http_proxy": TRUSTED_HTTP_PROXY,
     }
     save("site.json", site)
     save(
@@ -603,6 +632,11 @@ def main():
                 "msgstore": message_store,
                 "notification": notification_server,
             },
+            # TS 24.482 annex A.2.2.3: the trusted entities' credentials (the servers' client credentials) on the listener
+            # for trusted entities, and the authority under which the servers are at path prefixes of the proxy.
+            "server_client_id": site["server_client_id"],
+            "server_secret": site["server_secret"],
+            "public_authorities": ["http-proxy:8443"],
             # The own MC service provider's servers by the authority of their URIs (A.2.2.2 step 3).
             **(
                 {
@@ -695,6 +729,8 @@ TLS_CA = "/config/tls/ca.crt";
                     **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                     "client_id": site["server_client_id"],
                     "secret": site["server_secret"],
+                    # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                    "http_proxy": TRUSTED_HTTP_PROXY,
                 },
                 mcptt={
                     "service_uri": service,
@@ -836,6 +872,8 @@ TLS_CA = "/config/tls/ca.crt";
                     **{function: endpoints[function] for function in ("idms", "gms", "cms")},
                     "client_id": site["server_client_id"],
                     "secret": site["server_secret"],
+                    # TS 24.482 annex A.2.1.3 items 1 and 2: the home HTTP proxy (for trusted entities).
+                    "http_proxy": TRUSTED_HTTP_PROXY,
                 },
                 "mcvideo": {
                     "service_uri": mcvideo_service,

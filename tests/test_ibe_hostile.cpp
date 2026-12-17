@@ -13,6 +13,8 @@
 
 #include "ibe.hpp"
 
+#include <openssl/err.h>
+
 #include <array>
 #include <iostream>
 #include <stdexcept>
@@ -210,6 +212,36 @@ void eccsi_malformed_signatures(const mcx::ibe::AuthorityKeys &authority, ByteVi
 }
 
 //------------------------------------------------------------------------------
+// A refused signature, pair, RSK or Encapsulated Data leaves nothing in the thread's OpenSSL error queue, where a TLS
+// connection of the same thread would take it for its own failure, and an error that was there before stays.
+void error_queue_untouched(const mcx::ibe::AuthorityKeys &authority, const Bytes &identifier, const Bytes &message,
+                           const Bytes &signature) {
+  auto off_curve = signature;
+  off_curve.back() ^= 1;
+  const auto sakke = mcx::ibe::sakke_create_authority();
+  const auto refuse_all = [&] {
+    expect(!verifies(authority, identifier, message, off_curve), "ECCSI: PVT off the curve refused");
+    expect(!mcx::ibe::eccsi_validate(authority.public_key, identifier, Bytes(mcx::ibe::eccsi_pair_bytes, 0xff)),
+           "ECCSI: pair with a PVT off the curve refused");
+    Bytes bad_point(mcx::ibe::sakke_point_bytes, 1);
+    bad_point[0] = 0x04;
+    expect(!mcx::ibe::sakke_validate(sakke.public_key, identifier, bad_point), "SAKKE: RSK off the curve refused");
+    Bytes encapsulated(mcx::ibe::sakke_encapsulated_bytes, 1);
+    encapsulated[0] = 0x04;
+    expect(throws([&] { mcx::ibe::sakke_decapsulate(sakke.public_key, identifier, bad_point, encapsulated); }),
+           "SAKKE: R off the curve refused");
+  };
+  ERR_clear_error();
+  refuse_all();
+  expect(ERR_peek_error() == 0, "refused inputs leave no OpenSSL error behind");
+  ERR_raise(ERR_LIB_USER, 1);
+  const auto earlier = ERR_peek_last_error();
+  refuse_all();
+  expect(ERR_peek_last_error() == earlier && ERR_peek_error() == earlier, "an earlier OpenSSL error stays");
+  ERR_clear_error();
+}
+
+//------------------------------------------------------------------------------
 // RFC 6507 sections 4.2, 5.1.1 and 5.1.2: pairs of another KMS, identifier or length do not validate; KMS secrets that
 // do not hold together and an empty identifier issue nothing.
 void eccsi_keys(const mcx::ibe::AuthorityKeys &authority, ByteView identifier, const Bytes &pair) {
@@ -399,6 +431,7 @@ int main() {
     eccsi_malformed_signatures(eccsi, identifier, message, signature);
     eccsi_keys(eccsi, identifier, pair);
     eccsi_mutations(source, eccsi, identifier, message, signature);
+    error_queue_untouched(eccsi, identifier, message, signature);
 
     const auto sakke = mcx::ibe::sakke_create_authority();
     const auto receiver_key = mcx::ibe::sakke_issue(sakke.secret, identifier);

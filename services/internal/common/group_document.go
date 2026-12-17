@@ -245,6 +245,14 @@ type ruleXML struct {
 type conditionXML struct {
 	IsListMember *struct{}    `xml:"urn:oma:xml:poc:list-service is-list-member"`
 	Identity     *identityXML `xml:"urn:ietf:params:xml:ns:common-policy identity"`
+	// TS 24.481 clause 7.2.8 (RFC 4745 section 7): any other condition is one this GMS does not know.
+	Unknown []unknownXML `xml:",any"`
+}
+
+// ------------------------------------------------------------------------------
+// Helper: an element read only for its name.
+type unknownXML struct {
+	XMLName xml.Name
 }
 
 // ------------------------------------------------------------------------------
@@ -862,8 +870,53 @@ func readServiceParts(group *Group, ls listServiceXML) error {
 }
 
 // ------------------------------------------------------------------------------
-// TS 24.481 clause 7.2.2: parseGroupDocument reads a group document back into a Group.
+// TS 24.481 clause 7.2.8: errIgnoredGroupDocument: a group document with an element not specified in clause 7.2.2
+// whose "must-understand" attribute is "true" is ignored.
+var errIgnoredGroupDocument = errors.New(`a group document with an unknown element whose "must-understand" is "true" is ignored (TS 24.481 clause 7.2.8)`)
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: the namespaces of the elements clause 7.2.2 specifies for an MCS group document (those of
+// the schemas of clause 7.2.4 and the ones they import), and this project's configuration element, which it
+// understands.
+var groupDocumentNamespaces = map[string]bool{pocNS: true, mcpttgiNS: true, commonPolicyNS: true, omaCommonPolicyNS: true,
+	xdmExtensionsNS: true, resourceListsNS: true, "urn:oma:xml:xdm:resource-list:oma-uriusage": true, groupConfigurationNS: true}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.8: mandatoryUnknownElement gives the first element of a group document not specified in clause
+// 7.2.2 that has the "must-understand" attribute (OMA XDM extensions, also unqualified) with value "true" (xs:boolean:
+// also "1"), and whether there is one.
+func mandatoryUnknownElement(node *xmlNode) (xml.Name, bool) {
+	if !groupDocumentNamespaces[node.Name.Space] {
+		for _, name := range []xml.Name{{Local: "must-understand"}, {Space: xdmExtensionsNS, Local: "must-understand"}} {
+			if value, ok := node.attrNamed(name); ok && (strings.TrimSpace(value) == "true" || strings.TrimSpace(value) == "1") {
+				return node.Name, true
+			}
+		}
+	}
+	for _, childNode := range node.Children {
+		if name, ok := mandatoryUnknownElement(childNode); ok {
+			return name, true
+		}
+	}
+	return xml.Name{}, false
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.2.2 and 7.2.8: parseGroupDocument reads a group document back into the Group the GMS and the
+// servers use; one with an unknown element whose "must-understand" is "true" is ignored (errIgnoredGroupDocument).
 func parseGroupDocument(raw []byte) (Group, error) {
+	if root, err := parseXMLTree(raw); err == nil {
+		if _, ok := mandatoryUnknownElement(root); ok {
+			return Group{}, errIgnoredGroupDocument
+		}
+	}
+	return readGroupDocument(raw)
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.2.2: readGroupDocument reads a group document into a Group, whatever its unknown elements: the
+// GMS stores such a document (RFC 4825 section 8.2.5) and only its use ignores it (parseGroupDocument).
+func readGroupDocument(raw []byte) (Group, error) {
 	var doc groupDocXML
 	if err := xml.Unmarshal(raw, &doc); err != nil {
 		return Group{}, err
@@ -1088,6 +1141,11 @@ func readRules(group *Group, rules []ruleXML) {
 	}
 	for _, rule := range rules {
 		actions := rule.Actions
+		// TS 24.481 clause 7.2.8 with RFC 4745 section 7: a condition this GMS does not know evaluates to FALSE, so a
+		// rule with one does not apply.
+		if rule.Conditions != nil && len(rule.Conditions.Unknown) > 0 {
+			continue
+		}
 		if rule.Conditions != nil && rule.Conditions.IsListMember != nil {
 			group.AllowGettingMemberList = group.AllowGettingMemberList || actions.AllowGettingMemberList
 			group.AllowEmergencyCall = group.AllowEmergencyCall || actions.AllowEmergencyCall

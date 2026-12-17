@@ -10,14 +10,15 @@ The configuration management subscription (TS 24.484 clause 6.3.13), the group d
 required", the subscriber including the CSK in an application/mikey body of the initial SUBSCRIBE (TS 24.484 clause
 6.3.13.2.2 step d, TS 24.481 clause 6.3.13.2.1 step d), and the CMS or GMS then protects its NOTIFYs ("if the CSK is
 received in an application/mikey MIME body of the initial SIP SUBSCRIBE request", clause 6.3.13.3.2.2 of both). The
-OpenMCS clients do not apply identity hiding.
+OpenMCS clients apply identity hiding to the configuration subscription when configured (cms.identity_hiding).
 
 A subscription is told by its initial SUBSCRIBE (Event xcap-diff, no To tag) and the documents its resource list names:
 configuration management documents (org.3gpp.mcptt/mcvideo/mcdata application usages), group documents
 (org.openmobilealliance.groups) or GKTPs (org.3gpp.MCPTT-GKTP). Checks:
   - every message of a subscription without the CSK in its initial SUBSCRIBE (SUBSCRIBEs, re-SUBSCRIBEs, NOTIFYs and
     their responses) carries no encrypted XML and no signatures;
-  - no subscription with the CSK in its initial SUBSCRIBE (identity hiding, not supported) got a NOTIFY;
+  - every NOTIFY of a subscription with the CSK in its initial SUBSCRIBE (identity hiding) is protected (its XML bodies
+    signed, TS 24.484 clause 6.3.13.3.2.2 p3);
   - with --require, the listed cases were seen:
       bootstrap   an initial SUBSCRIBE before its user's first service authorisation was answered 200 (OK);
       authorised  a NOTIFY after the user's service authorisation in a subscription created before it (the same
@@ -144,7 +145,7 @@ def main():
                 seen_cases['bootstrap'].append(label)
             continue
         if message['method'] == 'NOTIFY':
-            if hiding:
+            if hiding and not protected(message):
                 hiding_notified.append(label)
             count = notifies[message['call_id']] = notifies.get(message['call_id'], 0) + 1
             if count > 1:
@@ -167,7 +168,7 @@ def main():
 
     check(f'CMS, GMS and GKTP subscriptions found ({len(dialogs)})', bool(dialogs))
     check('no XML protection in a subscription without identity hiding', not clear_protected)
-    check('no NOTIFY in a subscription with identity hiding (not supported)', not hiding_notified)
+    check('every NOTIFY in a subscription with identity hiding protected', not hiding_notified)
     for case in required:
         check(f'case {case} seen ({len(seen_cases[case])})', bool(seen_cases[case]))
     kinds = {}
@@ -182,7 +183,7 @@ def main():
             authorised_users=sorted(authorised_at),
             cases={case: len(labels) for case, labels in seen_cases.items()},
             protected_without_identity_hiding=clear_protected[:10],
-            notified_with_identity_hiding=hiding_notified[:10],
+            unprotected_with_identity_hiding=hiding_notified[:10],
         ),
     )
     args.output.write_text(json.dumps(result, indent=2) + '\n')

@@ -67,6 +67,21 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   - the KMS URI the KMS's documents carry (clause 3.1, a security domain identifier) and the address the KMS is
     contacted at (TS 24.484 clause 7.2.2.7 `<kms>`) can differ, and no configuration item gives the first: the Linux
     and Android clients' `security.kms_id`, by default the address;
+- **Security profile in a key message.** TS 33.180 annex E.1.2 lets the sender of a MIKEY-SAKKE message name its
+  security policies (CS# above 0 with a GENERIC-ID map, a Security Properties payload; annexes E.2.2, E.3.3 and E.4.3).
+  The servers, the GMS and the clients (Linux and Android) send none, so the default profiles apply, the only ones
+  mandatory to support. A received message with a profile is refused, also when the profile equals the default one: the
+  GMK, PCK or CSK in it is not taken, and protected calls under that key fail. This matters with a GMS, server or client
+  of another vendor that sends one.
+- **Keys through a restart or a log-off of the client.** TS 33.180 clause 5.11.2 keeps the CSKs, GMKs, KMS key sets and
+  tokens in the UE through power cycles and log-offs. The clients (Linux and Android) keep them in memory only and fetch
+  them again from the IdMS, KMS and GMS; kept keys would serve off-network use, which they do not have. Kept are the
+  refresh token (Linux, `oauth.refresh_token_file`, a file only its owner reads), the pre-provisioned TrK and InK and
+  the TLS key.
+- **End of the user's access.** When the access token expires without a new one, the clients delete the CSKs, GMKs, PCKs,
+  MBMS keys and the access token, and a refresh token that the IdMS refused (TS 33.180 clause 5.11.2). A refresh token
+  that could not be tried, the IdMS not being reachable, is kept, which the clause does not provide for: the client signs
+  in again by itself once the IdMS answers.
 - **ECCSI and SAKKE implementation.** ECCSI (RFC 6507) and SAKKE (RFC 6508, parameter set 1 of RFC 6509) are
   OpenMCS's own, on OpenSSL (`src/security/eccsi.cpp`, `src/security/sakke.cpp`). They reproduce the test data of
   RFC 6507 and RFC 6508 appendix A, and refuse
@@ -77,6 +92,10 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   and g^r is a Montgomery ladder with constant-time swaps; but F_p subtraction and the modular reductions are
   OpenSSL's general big number code, which is not constant time. The implementation has had no independent
   cryptographic or side-channel review.
+- **MIKEY values "reserved for private use"** (deviation). TS 24.481 clauses 7.5.2 to 7.5.4 let a receiver take the ID
+  role, ID type and key type values of the 3GPP registry's private-use range, which exist for Rel-13 to Rel-16
+  implementations (7.5.2 NOTE). The KMS, the MC servers, the GMS and the clients take only the registered values and
+  refuse a MIKEY message with a private-use value: OpenMCX does not interwork with pre-Rel-17 implementations.
 - **MIKEY-SAKKE UID form** (spec defect, reported). TS 33.180 annex F.2.1.1 says "The full 256-bit output shall be
   used as the identifier within MIKEY-SAKKE (referred to as 'ID' in IETF RFC 6507 [9] and 'a' or 'b' within IETF
   RFC 6508 [10]. The resulting UID shall be base64 encoded." It does not say whether ECCSI (RFC 6507) and SAKKE
@@ -88,15 +107,43 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   ECCSI and SAKKE operation under that KMS (the ETSI test suite's reading where the KMS's keys are for the 32 octets,
   not a 3GPP rule; the Linux client's status file shows it as `key_management.uid_form`).
 - **Home HTTP proxy** (TS 24.482 annex A.2.1.2). With `<http-proxy>` configured, the Linux and Android clients send
-  their HTTP requests over a TLS tunnel to the proxy in absolute-form, the IdMS's directly. Not implemented, as the
-  texts leave them open (reported): mutual TLS tunnel authentication with a certificate (TS 24.484 clause 7.2.2.7 g)
-  gives the `<x509>` certificate but no private key) or with a pre-shared key (no PSK identity); a configuration that
-  asks for either is refused. The KMS requests stay direct: TS 24.482 A.2.1.2 sends every request but the IdMS's
+  their HTTP requests over a TLS tunnel to the proxy in absolute-form, the IdMS's directly.
+  - **One-way tunnel authentication only** (TS 24.482 annex A.2.1.2, step 5)). The clients authenticate the proxy by
+    its certificate; mutual TLS tunnel authentication is not implemented, as the texts leave it open (reported): with a
+    certificate, TS 24.484 clause 7.2.2.7 g) gives the `<x509>` certificate but no private key; with a pre-shared key,
+    no PSK identity. A configuration that asks for either is refused at activation. A proxy that requires mutual
+    authentication therefore cannot be used with OpenMCS clients.
+  - **HTTP/1.1 only through the proxy** (TS 24.482 annex A.2.1.1). Through the tunnel the clients send HTTP/1.1, so
+    their location management client has no HTTP/2 client role there (the Linux client's HTTP client asks libcurl for
+    HTTP/1.1 when a proxy is configured; the Android client's own HTTP client speaks HTTP/1.1 only). The proxy and the LMS
+    accept HTTP/2, so a third-party client that uses it works.
+
+  The KMS requests stay direct: TS 24.482 A.2.1.2 sends every request but the IdMS's
   through the proxy, TS 33.180 clause 5.3.2 lets the KMS be used without it, and no configuration item tells the UE
   which applies (reported). The Linux and Android clients' `security.kms_via_proxy` (off by default) sends them through the proxy,
   as the ETSI test system for TS 37.579 expects (that test system's reading, not a 3GPP rule), and then requires a
-  TrK for each MC service user (clause 5.3.2: "for public safety users the TrK shall be used"). The MC servers and the GMS reach the other servers directly, not through the proxy with
-  X-3GPP-Asserted-Identity (TS 24.482 annex A.2.1.3).
+  TrK for each MC service user (clause 5.3.2: "for public safety users the TrK shall be used").
+- **Network entities and the home HTTP proxy** (TS 24.482 annex A.2.1.3, A.2.2.3, A.2.3; TS 24.484 clause 6.2.3). The
+  MCPTT, MCVideo and MCData servers and the MCData content server and message store send their HTTP requests to the
+  GMS, CMS, LMS, KMS, IdMS and the MCData content server, message store and notification server through
+  `mcx-http-proxy`'s listener for trusted entities (`--trusted-listen`; `http_proxy` of their configuration, the lab's
+  `https://http-proxy:9443`), with X-3GPP-Asserted-Identity set to their public service identity (the MCData server's
+  for the content server and message store).
+  - The trust domain is proven by credentials, not by the network: the listener for trusted entities takes a request
+    only with the servers' client credentials in Proxy-Authorization (407 otherwise), and the HTTP servers take
+    X-3GPP-Asserted-Identity only with the same credentials in Authorization (HTTP Basic, passed on by the proxy) and
+    for one of the system's three service URIs (403 otherwise). TS 24.482 does not say how a server knows the header
+    field came from the trust domain; the servers are reachable from outside it, and the UE listener refuses the header
+    field (A.2.2.2 step 1). A third-party network entity needs those credentials.
+  - The MCData server reaches the message store directly (MCData-8, TS 33.180 clause 8.6.1.2: "does not pass through
+    the HTTP proxy"), against A.2.1.3's "all HTTP messages"; still with X-3GPP-Asserted-Identity.
+  - The GMS's own requests to the IdMS and KMS (its key management client, TS 33.180 clause 5.3.2: the KMS "may or may
+    not make use of the HTTP proxy") and the requests of the IdMS, CMS, LMS, GMS and Credential Service to MCX Admin
+    (not 3GPP) go directly. MCX Admin's requests to the GMS (group provisioning), IdMS and Credential Service carry the
+    servers' credentials only (not 3GPP interfaces); any other request to the GMS, CMS, LMS, KMS and the MCData
+    servers without a bearer access token or a trusted X-3GPP-Asserted-Identity gets 403 (A.2.3 step 1).
+  - The Helm chart does not configure the listener for trusted entities: there the servers send their requests
+    directly, with X-3GPP-Asserted-Identity and the credentials.
 - **CSK key download** (TS 24.379 and TS 24.281 clauses 7.3.7 and 7.2.5, TS 33.180 clauses 5.8 and 9.2.1.4). The
   MCPTT and MCVideo servers send it on the operator command `csk-download <MC service ID>` and to renew a CSK before
   its Expiry time (see "Key expiry and CSK renewal"); the MCData server does not send it, because TS 24.282 clause
@@ -162,9 +209,9 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **CRLs.** CRLs are retrieved from the CRL distribution point a certificate names (TS 33.310 clauses 6.3.1, 7.1 and
   7.6; see the [feature list](FEATURES.md)), with these deviations and choices. Only http URIs are fetched: LDAP, "the
   primary method" of clause 6.1a, is not supported, so a certificate whose distribution points are all LDAP fails the
-  handshake (no valid CRL can be had); OCSP (clause 6.1b, "should") is not supported either. A certificate without a
-  distribution point is accepted unchecked unless a CRL file is configured (clause 6.1.3a makes the extension mandatory
-  for TLS entity certificates; clause 6.3.1 refuses an empty one only for NEs and SEGs). The limits are OpenMCS's
+  handshake (no valid CRL can be had); OCSP (clause 6.1b, "should") is not supported either. A client's certificate without a
+  distribution point is accepted unchecked unless a CRL file is configured, since the Credential Service issues device
+  certificates without one; a server's is refused (next item). The limits are OpenMCS's
   choices, fixed in the code (`mcx::CrlRetrievalLimits`, Go `DefaultCRLRetrievalLimits`), not configuration keys: a
   fetch is given 5 s in all, a CRL at most 1 MiB, the cache 32 distribution points (least recently used evicted); a
   CRL is used until its nextUpdate but fetched again after an hour, so a newly revoked certificate is refused within
@@ -180,8 +227,21 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   client checks the certificates that name a distribution point, with the same limits (`CrlRevocation`), but has no
   CRL file; its fetch goes directly to the distribution point (through the provisioned address map, never through the
   home HTTP proxy), and an answer with a transfer coding (chunked) is refused.
-- **Push and pull of video (protected).** The PCK of an MCVideo push or pull is encrypted to the MCVideo server's PSI:
-  TS 33.180 clauses 7.2.7.2 and 7.2.8.2 name "the identity of the MCVideo server" without defining it (reported).
+- **Profile of server certificates.** The C++ programs (as TLS clients) and the Android client take a server certificate
+  only in the profile of TS 33.310 clauses 6.1.1, 6.1.3a and 6.1.4a: see the [feature list](FEATURES.md). This holds for a
+  certificate of a public CA too (an external IdMS). Not checked: the form of the subject and issuer names, that the CA's
+  key is at least as strong as the certificate's, the path length 0 of the CA, and anything of the trust anchor, which the
+  operator configures. The Go services, as clients of each other, do not check the profile. The certificates of
+  `tools/provision.py` have names without an organisation.
+- **SHA-1 in the Android client's TLS offer.** Android offers `rsa_pkcs1_sha1` as its last signature algorithm, though TS
+  33.210 clause 6.2.1 says that SHA-1 shall not be supported, and gives an app no setting for it. The app also completes a
+  TLS 1.2 handshake that a server signs with SHA-1; the server's certificate must still pass every check, and TLS 1.3 has
+  no such signatures. The OpenMCS servers refuse SHA-1, so it is never used with them. Only a TLS library of the app's
+  own would change it.
+- **Video push to the server and pull from the server (protected).** The PCK of these two calls is encrypted to the
+  MCVideo server's PSI: TS 33.180 clauses 7.2.7.2 and 7.2.8.2 name "the identity of the MCVideo server" without defining
+  it (reported). The server holds that PCK, so it stores the pushed video in the clear in `recordings_dir`: protect that
+  storage. Where `security.protect_media` is on, a clear call is refused with 488.
 - **GMK of a broadcast hierarchy group (clients).** A client learns of a group-broadcast or user-broadcast group only
   from the hierarchy call's invitation (no client-side document names the hierarchies its groups belong to), so it
   subscribes to the broadcast group's GKTP then (TS 33.180 clauses 7.3.4 and 7.3.5): the first call on the group is
@@ -779,7 +839,7 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   group document over XCAP and name themselves by their service URI (`X-3GPP-Asserted-Identity`, TS 24.482 annex A).
   - The GMS's authorized MCS server list (§6.2.5.1) is the three service URIs of its own system. It takes the header field
     only with the servers' client credentials (HTTP Basic), so a server of another vendor needs them too.
-  - The requests go to the GMS directly, not through an HTTP proxy as TS 24.482 annex A.2.1.3 has it.
+  - The requests go through the home HTTP proxy (see "Network entities and the home HTTP proxy").
   - The group keys, the list of temporary groups and the provisioning by MCX Admin still use private interfaces of the GMS.
   - The GMS and the servers have to be updated together: there is no `/internal/group` any more.
 - **Group documents for other vendors' clients** (TS 24.481 §7.2.2, §7.2.8). The GMS writes the standard elements of the
@@ -898,6 +958,13 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   requires protection without a configured KMS, and shows why. At activation the app, as the Linux client, takes its
   KMS from the `<kms>` of MCX Admin's UE initial configuration (TS 24.484 clause 7.2.2.1); whether it protects MCPTT
   media and transmission control stays a setting of its provisioning, as for the Linux client.
+- **Media protection per group (clients).** The servers decide media protection per group, from its document's
+  `<protect-media>` (TS 24.481 clause 7.2.8). The Linux and Android clients decide it per deployment: with
+  `security.protect_media` they protect the media of every group, with the group's GMK (TS 33.180 clause 5.7). A group
+  whose document has `<protect-media>` "false" has no GMK, so such a client can neither affiliate to it nor call on it:
+  the key subscription is refused or ended without a GMK, and the client logs `group_key_unavailable` and shows the
+  reason in `last_error` (the Android app shows it as its error). A temporary group formed by such a client for
+  protected constituent groups is formed `protected`.
 
 ## Deployment
 

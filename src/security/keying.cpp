@@ -168,9 +168,10 @@ void length_string(Bytes &out, std::string_view text) {
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 table E.6.11-1: the key types whose Key Parameters are written and read: GMK (0), CSK (2), MSCCK (5) and
-// MuSiK (6); and annex E.6.1 NOTE: the MC Group IDs are present for a GMK, an MKFC (4) or a MuSiK.
-bool supported_type(unsigned type) { return type == 0 || type == 2 || type == 5 || type == 6; }
+// TS 33.180 table E.6.11-1: the key types whose Key Parameters are written and read: GMK (0), CSK (2), MKFC (4, annex
+// H; written by the tests only, annex H.1), MSCCK (5) and MuSiK (6); and annex E.6.1 NOTE: the MC Group IDs are
+// present for a GMK, an MKFC (4) or a MuSiK.
+bool supported_type(unsigned type) { return type == 0 || type == 2 || type == 4 || type == 5 || type == 6; }
 bool carries_groups(unsigned type) { return type == 0 || type == 4 || type == 6; }
 
 //------------------------------------------------------------------------------

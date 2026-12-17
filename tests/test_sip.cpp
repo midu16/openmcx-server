@@ -181,6 +181,7 @@ void test_native_mutual_tls_request_callbacks_when_configured() {
   config.identity = "sip:trusted-as@openmcx.test";
   config.tls.ca_file = directory + "/cert.pem";
   config.tls.cert_file = directory + "/cert.pem";
+  config.tls.crl_file = directory + "/crl.pem";
   config.tls.key_file = directory + "/key.pem";
 
   bool request_received = false;
@@ -390,6 +391,7 @@ mcx::SipConfig process_config(const std::string &directory, std::uint16_t port, 
   config.identity = std::move(identity);
   config.tls.ca_file = directory + "/cert.pem";
   config.tls.cert_file = directory + "/cert.pem";
+  config.tls.crl_file = directory + "/crl.pem";
   config.tls.key_file = directory + "/key.pem";
   return config;
 }

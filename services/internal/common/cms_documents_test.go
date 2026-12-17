@@ -74,7 +74,7 @@ func (run *cmsTest) internal(claim, id string, index ...string) map[string]any {
 		query.Set("profile_index", index[0])
 	}
 	request := httptest.NewRequest(http.MethodGet, "/internal/user?"+query.Encode(), nil)
-	request.SetBasicAuth(run.cfg.ServerClientID, run.cfg.ServerSecret)
+	asNetworkEntity(request, run.cfg.ServerClientID, run.cfg.ServerSecret, testServerIdentity)
 	run.cms.ServeHTTP(rr, request)
 	user := map[string]any{}
 	if rr.Code != http.StatusOK || json.Unmarshal(rr.Body.Bytes(), &user) != nil {

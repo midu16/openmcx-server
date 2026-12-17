@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace mcx {
@@ -96,6 +97,12 @@ struct RtpPacket {
 
   bool operator==(const RtpPacket &) const = default;
 };
+
+//------------------------------------------------------------------------------
+// A recording, (offset in ms, packet) each in the order of arrival: the packets of each SSRC put in sequence order
+// (RFC 3550 section 5.1, past the wrap of the sequence number too) in the places of that SSRC, so the offsets keep
+// rising; a duplicate is left out.
+void order_by_sequence(std::vector<std::pair<std::uint64_t, RtpPacket>> &recording);
 
 //------------------------------------------------------------------------------
 // RFC 3550 section 5.1: encodes an RTP packet with the fixed header only (no padding, extension or CSRC).

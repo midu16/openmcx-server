@@ -262,7 +262,11 @@ func (svc *service) httpClient() *http.Client {
 	if svc.serviceClient != nil {
 		return svc.serviceClient
 	}
-	return &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{TLSClientConfig: TLSProfile(&tls.Config{})}}
+	transport, err := svc.cfg.NetworkEntityTransport(svc.role, &http.Transport{TLSClientConfig: TLSProfile(&tls.Config{})})
+	if err != nil {
+		transport = &http.Transport{TLSClientConfig: TLSProfile(&tls.Config{})}
+	}
+	return &http.Client{Timeout: 10 * time.Second, Transport: transport}
 }
 
 // ------------------------------------------------------------------------------

@@ -93,6 +93,28 @@ def add_parallel_group(fixture, source):
 
 
 # ------------------------------------------------------------------------------
+def add_designated_group(fixture, source):
+    """A group <group_user>-emergency of all four users, which client-a's user profile designates for its emergency and
+    imminent peril calls and its emergency alerts (TS 24.484 clause 8.3.2.1, <entry-info> "DedicatedGroup")."""
+    site_file = fixture / 'generated/site.json'
+    site = json.loads(site_file.read_text())
+    designated = f"sip:{source['group_user']}-emergency@{source['domain']}"
+    configs = {role: json.loads((fixture / f'generated/{role}.json').read_text()) for role in ('client-a', 'client-b', 'client-c', 'client-d')}
+    members = [config['mcptt']['user_id'] for config in configs.values()]
+    site['groups'].append(dict(id=designated, members=members, protect_media=False, protect_floor=False))
+    for user in site['users']:
+        if user['mcptt_id'] in members:
+            user['groups'].append(designated)
+        if user['mcptt_id'] == members[0]:
+            user.setdefault('group_call', {}).update(
+                {name: designated for name in ('emergency_group', 'imminent_group', 'alert_group')})
+    for role, config in configs.items():
+        config['mcptt']['allowed_groups'] = config['mcptt'].get('allowed_groups', [config['mcptt']['group_id']]) + [designated]
+        (fixture / f'generated/{role}.json').write_text(json.dumps(config, indent=2) + '\n')
+    site_file.write_text(json.dumps(site, indent=2) + '\n')
+
+
+# ------------------------------------------------------------------------------
 def add_multi_talker(fixture, source, target):
     """TS 24.481 clause 7.2.4.2: a multi-talker group (<multi-talker-control> "true", <max-number-simultaneous-talkers>
     4, <audio-mixing-entity> "UE": the clients mix, TS 24.380 6.2.4.5.8) whose four members have <multi-talker-allowed>.
@@ -650,6 +672,9 @@ def service_configuration(fixture, documents_only=False):
     earlier = site.get('service_config', {}).get('mcptt', {})
     if 'max_immediate_forwardings' in earlier:
         mcptt['max_immediate_forwardings'] = earlier['max_immediate_forwardings']
+    # <fc-timers-counters> (TS 24.484 clause 8.4.2.7 items 12) to 32)) a lab set before (add_multicast: T15, C17).
+    if 'fc_timers_counters' in earlier:
+        mcptt['fc_timers_counters'] = earlier['fc_timers_counters']
     # The MCS UE initial configuration document (TS 24.484 clause 7.2.2.7 items 3, 7 and 8) gives the addresses the
     # clients use, which are those of the HTTP proxy where the lab has one.
     client = json.loads((generated / 'client-a.json').read_text())
@@ -829,11 +854,12 @@ def add_manual_only_caller(fixture):
 # ------------------------------------------------------------------------------
 def add_private_services(fixture):
     """Private call services (TS 24.379 clauses 11.1.5 to 11.1.9) on top of --private-call:
-    client-a may request call-backs, remotely initiated calls and transfers and
+    client-a may request call-backs, remotely initiated calls and transfers (to client-b, client-d and the unknown user
+    of PS-06b only: <AllowedMCPTTIdsForCallTransfer>, TS 24.484 clause 8.3.2.7) and
     forward manually; client-b may forward manually and force automatic commencement (the transferred user's
     call to the target carries Priv-Answer-Mode, TS 24.379 clause 11.1.1.2.1.1 14A a)); client-c forwards every
-    private call immediately to client-b, and may also call client-d (an announced
-    transfer target); client-d becomes callable and forwards
+    private call immediately to client-b, and may transfer to any user (<allow-call-transfer-to-any-user>); client-a
+    may also call client-d (an announced transfer target); client-d becomes callable and forwards
     to client-a on no answer after 3 s (TS 24.379 clause 6.3.2.5). The call forwarding settings are those of the
     MCPTT user profile (TS 24.484 clause 8.3.2.7): <allow-call-forwarding>, <call-forwarding-on>,
     <call-forwarding-condition>, <call-forwarding-target> and <call-forwarding-no-answer-timeout>. Three more users
@@ -859,6 +885,11 @@ def add_private_services(fixture):
         policy = user.setdefault('private_call', {})
         if user['mcptt_id'] == ids['client-a']:
             policy.update(callback=True, callback_cancel=True, remote_init=True, transfer=True, forward_manual=True)
+            # TS 24.379 clause 11.1.8.3.1 step 5: without <allow-call-transfer-to-any-user> only the targets of
+            # <AllowedMCPTTIdsForCallTransfer>: client-b and client-d (PS-06, PS-17, PS-18) and the unknown user of
+            # PS-06b; client-c is not one (PS-07a).
+            unknown = 'sip:nobody.mcptt@' + ids['client-d'].split('@', 1)[1]
+            policy['transfer_targets'] = [ids['client-b'], ids['client-d'], unknown]
             # client-a calls client-d to announce a transfer (TS 24.379 clause 11.1.8.2.3).
             policy['targets'] = sorted(set(policy.get('targets', [])) | {ids['client-d']})
         elif user['mcptt_id'] == ids['client-b']:
@@ -868,6 +899,8 @@ def add_private_services(fixture):
             policy.update(forward_manual=True, force_auto_answer=True)
         elif user['mcptt_id'] == ids['client-c']:
             policy.update(forwarding('immediate', ids['client-b']))
+            # TS 24.484 clause 8.3.2.7 p186: "true", a transfer to any user, here client-a, on no list (PS-07b).
+            policy.update(transfer=True, transfer_any=True)
         elif user['mcptt_id'] == ids['client-d']:
             policy.update(callable=True, **forwarding('no-answer', ids['client-a'], forward_no_answer_timeout_ms=3000))
     template = next(profile for profile in site['users'] if profile['mcptt_id'] == ids['client-d'])
@@ -1201,20 +1234,22 @@ def add_mcvideo_policy(fixture):
 
 
 # ------------------------------------------------------------------------------
-def add_group_subscription(fixture):
-    """The MCData server subscribes, as an MCS server, to the group documents it reads
+def add_group_subscription(fixture, role='mcdata-server', section='mcdata'):
+    """The MCData (or MCVideo) server subscribes, as an MCS server, to the group documents it reads
     (TS 24.481 clause 6.3.13.2.2) at the PSI of the GMS's subscription proxy function (step b),
     which the MCPTT servers provide (their mcptt.gms_subscription_psi when the lab names one apart,
-    else their MCPTT PSI) and which accept the MCData server's PSI."""
-    data_path = fixture / 'generated/mcdata-server.json'
+    else their MCPTT PSI) and which accept the server's PSI."""
+    data_path = fixture / f'generated/{role}.json'
+    if not data_path.exists() or not (fixture / 'generated/mcptt-server.json').exists():
+        return
     data = json.loads(data_path.read_text())
     for path in sorted((fixture / 'generated').glob('mcptt-*.json')):
         cfg = json.loads(path.read_text())
         servers = cfg['mcptt'].setdefault('mcs_servers', [])
-        if data['mcdata']['service_uri'] not in servers:
-            servers.append(data['mcdata']['service_uri'])
+        if data[section]['service_uri'] not in servers:
+            servers.append(data[section]['service_uri'])
         if path.name == 'mcptt-server.json':
-            data['mcdata']['group_subscription_uri'] = cfg['mcptt'].get(
+            data[section]['group_subscription_uri'] = cfg['mcptt'].get(
                 'gms_subscription_psi', cfg['mcptt']['service_uri']
             )
         path.write_text(json.dumps(cfg, indent=2) + '\n')
@@ -1532,13 +1567,15 @@ def add_remote_affiliation(fixture):
 
 
 # ------------------------------------------------------------------------------
-def add_regroup_policy(fixture, source):
+def add_regroup_policy(fixture, source, protect=False):
     """A preconfigured group and two constituent groups for a regroup (TS 24.379 clause 16).
 
     The regroup takes its configuration from the preconfigured group, which is
     marked <preconfigured-group-use-only> so that it cannot be called directly,
     and its members are the union of the two constituent groups. client-a may
-    create and remove regroups; client-b may not, so 160 and 161 can be seen."""
+    create and remove regroups; client-b may not, so 160 and 161 can be seen.
+    protect: the media and floor control of all four groups are protected, and a
+    regroup takes its preconfigured group's GMK (TS 33.180 clauses 7.3.11, 7.3.12)."""
     site_file = fixture / 'generated/site.json'
     site = json.loads(site_file.read_text())
     ids = [profile['mcptt_id'] for profile in site['users']]
@@ -1557,8 +1594,8 @@ def add_regroup_policy(fixture, source):
         dict(
             id=preconf,
             members=ids,
-            protect_media=False,
-            protect_floor=False,
+            protect_media=protect,
+            protect_floor=protect,
             preconfigured_use_only=True,
             call_policy=policy,
         )
@@ -1568,14 +1605,14 @@ def add_regroup_policy(fixture, source):
             id=chat_preconf,
             type='chat',
             members=ids,
-            protect_media=False,
-            protect_floor=False,
+            protect_media=protect,
+            protect_floor=protect,
             preconfigured_use_only=True,
             call_policy=dict(policy, max_participants=4, inactivity_timeout_ms=60000),
         )
     )
-    site['groups'].append(dict(id=north, members=ids[:2], protect_media=False, protect_floor=False, call_policy=policy))
-    site['groups'].append(dict(id=south, members=ids[2:], protect_media=False, protect_floor=False, call_policy=policy))
+    site['groups'].append(dict(id=north, members=ids[:2], protect_media=protect, protect_floor=protect, call_policy=policy))
+    site['groups'].append(dict(id=south, members=ids[2:], protect_media=protect, protect_floor=protect, call_policy=policy))
     for index, user in enumerate(site['users']):
         user['regroup'] = index == 0
         if index == 0:
@@ -1851,14 +1888,21 @@ def add_multicast(fixture, protected=False, mbs=False):
     """MBMS delivery of the prearranged group's media over a pre-activated MBMS bearer (TS 24.379 clause 14, TS 24.380
     clause 10; the BM-SC and the radio emulated on the lab network): the bearer is announced to the four users, whose
     clients have the emulated MBMS interface (the mbms block); client-d starts outside the bearer's service area, so it
-    keeps unicast. T15 is 10 s, so the scenario sees the conversation unmapped after a silence."""
+    keeps unicast. T15 is 10 s, so the scenario sees the conversation unmapped after a silence, and C17 4 (not the
+    default 3): both are the <fc-timers-counters> of the MCPTT service configuration document (TS 24.484 clause 8.4.2.7
+    items 18) and 28)), carried into it by service_configuration."""
     roles = ['client-a', 'client-b', 'client-c', 'client-d']
     configs = {role: json.loads((fixture / f'generated/{role}.json').read_text()) for role in roles}
     server_file = fixture / 'generated/mcptt-server.json'
     server = json.loads(server_file.read_text())
     # TS 24.379 clause 14.2.2: the bearer is announced to the four users; client-d is outside its service area.
     announced = [configs[role]['mcptt']['user_id'] for role in roles]
-    server['mcptt']['mbms'] = dict(users=announced, bearers=[MBMS_BEARER], bearer_announcement_ms=5000, t15_ms=10000)
+    server['mcptt']['mbms'] = dict(users=announced, bearers=[MBMS_BEARER], bearer_announcement_ms=5000)
+    site_file = fixture / 'generated/site.json'
+    site = json.loads(site_file.read_text())
+    timers = site.setdefault('service_config', {}).setdefault('mcptt', {}).setdefault('fc_timers_counters', {})
+    timers.update(t15=10000, c17=4)
+    site_file.write_text(json.dumps(site, indent=2) + '\n')
     # TS 24.380 clause 13: with key management (the protected labs) the subchannel control messages are protected with
     # an MSCCK and the multicast floor control with a MuSiK (TS 24.379 clauses 14.2.2.2 and 14.2.2.5).
     if protected:
@@ -1948,16 +1992,15 @@ def add_mock_pcrf(compose, fixture):
     compose['services']['client-d']['networks'] = {'mcx': {'ipv4_address': RX_LAB_WLAN_CLIENT}}
 
 
-# The CRL distribution point of the --crl-distribution-point lab (a name the lab's DNS resolves; plain HTTP, TS 33.310
-# clause 7.1: "accessible without relying on a secure connection").
+# The CRL distribution point that tools/provision.py gives every certificate (a name the lab's DNS resolves; plain HTTP, TS
+# 33.310 clause 7.1: "accessible without relying on a secure connection"), served by the crl service.
 CRL_DISTRIBUTION_POINT = 'http://crl:8080/lab.crl'
 
 
 def add_crl_distribution_point(compose, fixture):
-    """TS 33.310 clauses 6.1.3a, 6.3.1, 7.1 and 7.6: every certificate of the lab CA names CRL_DISTRIBUTION_POINT,
-    served over HTTP by the crl service (Python's http.server, whose access log shows each fetch). Two spare client
-    certificates of the CA, spare-client and revoked-client; the CRL (version 2, full, SHA-256, DER as RFC 5280
-    section 4.2.1.13 says) lists revoked-client only. Every other service waits for the distribution point.
+    """TS 33.310 clauses 6.1.3a, 6.3.1, 7.1 and 7.6, for the check of the distribution point: two spare client certificates
+    of the CA, spare-client and revoked-client; the CRL (version 2, full, SHA-256, DER as RFC 5280 section 4.2.1.13
+    says) is made again and lists revoked-client only.
 
     TS 33.180 clause 6.1.1 (TS 33.310 clause 6.1.1): client-d has a CRL file as well (tls.crl_file, generated/crl-file
     mounted at /config/crl): client.pem, the same CRL in PEM, which covers every certificate of the lab CA, so that
@@ -1965,7 +2008,6 @@ def add_crl_distribution_point(compose, fixture):
     which the check puts in its place to see client-d's SIP TLS refuse the SIP core."""
     tls = fixture / 'generated/tls'
     point = fixture / 'generated/crl-point'
-    point.mkdir(exist_ok=True)
 
     def openssl(*command):
         subprocess.run(['openssl', *map(str, command)], check=True, capture_output=True)
@@ -1976,36 +2018,18 @@ def add_crl_distribution_point(compose, fixture):
         extension = tls / f'{name}.ext'
         extension.write_text(
             f'subjectAltName=DNS:{name}\nextendedKeyUsage=clientAuth\nbasicConstraints=CA:FALSE\n'
-            'keyUsage=critical,digitalSignature\n'
+            f'keyUsage=critical,digitalSignature\ncrlDistributionPoints=URI:{CRL_DISTRIBUTION_POINT}\n'
         )
         openssl('x509', '-req', '-in', tls / f'{name}.csr', '-CA', tls / 'ca.crt', '-CAkey', tls / 'ca.key',
                 '-days', '30', '-extfile', extension, '-out', tls / f'{name}.crt')
         extension.unlink()
         (tls / f'{name}.csr').unlink()
         (tls / f'{name}.key').chmod(0o644)  # read by the check's tools container, as another user
-    # TS 33.310 clause 6.1.3a: "Mandatory non-critical Distribution points: CRL distribution point": the CA signs each
-    # of its certificates again with the extension added, through a request that carries the others (OpenSSL 3.0's
-    # x509 -CA refuses a certificate that is not self-signed).
-    extension = point / 'distribution-point.ext'
-    extension.write_text(f'crlDistributionPoints=URI:{CRL_DISTRIBUTION_POINT}\n')
-    for certificate in sorted(tls.glob('*.crt')):
-        if certificate.name == 'ca.crt':
-            continue
-        signed = certificate.with_suffix('.crt.new')
-        request = certificate.with_suffix('.csr')
-        openssl('x509', '-x509toreq', '-copy_extensions', 'copyall', '-in', certificate,
-                '-signkey', certificate.with_suffix('.key'), '-out', request)
-        openssl('x509', '-req', '-copy_extensions', 'copyall', '-in', request, '-CA', tls / 'ca.crt',
-                '-CAkey', tls / 'ca.key', '-days', '30', '-extfile', extension, '-out', signed)
-        request.unlink()
-        shutil.copymode(certificate, signed)
-        signed.replace(certificate)
-    extension.unlink()
     # TS 33.310 clause 6.1a and 7.6: the CA's full CRL, revoking revoked-client.
     work = point / 'ca'
     work.mkdir()
     (work / 'index.txt').write_text('')
-    (work / 'crlnumber').write_text('01\n')
+    (work / 'crlnumber').write_text('02\n')
     (work / 'openssl.cnf').write_text(
         f"[ca]\ndefault_ca = lab\n[lab]\ndatabase = {work / 'index.txt'}\ncrlnumber = {work / 'crlnumber'}\n"
         "default_md = sha256\ndefault_crl_days = 30\n"
@@ -2025,19 +2049,6 @@ def add_crl_distribution_point(compose, fixture):
     shutil.rmtree(work)
     (point / 'lab.crl').chmod(0o644)
     point.chmod(0o755)
-    server = compose['services']['mcptt-server']
-    compose['services']['crl'] = {
-        'image': 'openmcx-dev:0.6',
-        'init': True,
-        'entrypoint': ['python3', '-u', '-m', 'http.server', '8080', '--directory', '/crl'],
-        'volumes': [{'type': 'bind', 'source': str(point), 'target': '/crl', 'read_only': True}],
-        'networks': copy.deepcopy(server['networks']),
-        'healthcheck': {'test': ['CMD', 'curl', '-sf', '-o', '/dev/null', 'http://127.0.0.1:8080/lab.crl'],
-                        'interval': '2s', 'timeout': '3s', 'retries': 60, 'start_period': '2s'},
-    }
-    for name, service in compose['services'].items():
-        if name != 'crl':
-            service.setdefault('depends_on', {})['crl'] = {'condition': 'service_healthy'}
     client = fixture / 'generated/client-d.json'
     config = json.loads(client.read_text())
     config['tls']['crl_file'] = '/config/crl/client.pem'
@@ -2609,12 +2620,13 @@ def add_keycloak(fixture, compose, args):
 TRANSPORT_KEY_ROLES = {'client-a': ('trk', 'ink'), 'client-b': ('trk',)}
 
 
-def add_transport_keys(fixture, site_path, users, roles=TRANSPORT_KEY_ROLES, mcptt_only=False):
+def add_transport_keys(fixture, site_path, users, roles=TRANSPORT_KEY_ROLES, mcptt_only=False, via_proxy=False):
     """TS 33.180 clause 5.3.2: the TrK and InK pre-provisioned to the KM clients of client-a (both: the InK signs) and
     client-b (a TrK only: it signs and wraps, annexes D.2.2 and D.3.1), and shared with the KMS (security.transport_keys
     of both sides, mcx::transport::load: owner-only files with the hexadecimal key, 32-bit identifiers). Each MC
     service user ID the role's client is configured with (MCPTT, MCData, MCVideo) gets its own keys, as the clients
-    look them up per MC service user ID; with mcptt_only, only the MCPTT ID. The KMS's request time window
+    look them up per MC service user ID; with mcptt_only, only the MCPTT ID. With via_proxy these clients send their
+    KMS requests through the home HTTP proxy ("for public safety users the TrK shall be used"). The KMS's request time window
     (annex D.2.2, "e.g. 5 seconds", left to the KMS) is the lab's 30 s."""
     import secrets as transport_random
 
@@ -2632,6 +2644,8 @@ def add_transport_keys(fixture, site_path, users, roles=TRANSPORT_KEY_ROLES, mcp
             else [(f'-{service}', cfg[service]['user_id']) for service in ('mcdata', 'mcvideo') if cfg.get(service, {}).get('user_id')]
         )
         cfg.setdefault('security', {})['transport_keys'] = {}
+        if via_proxy:
+            cfg['security']['kms_via_proxy'] = True
         for suffix, identity in ids:
             entry = {}
             for kind in kinds:
@@ -2798,6 +2812,12 @@ def main():
         'init for the token\'s user is signed, the KeyProvision of the other MC service user IDs is not)',
     )
     parser.add_argument(
+        '--kms-via-proxy',
+        action='store_true',
+        help='with --transport-keys and --http-proxy-mode forward: the clients with transport keys send their KMS '
+        'requests through the home HTTP proxy (security.kms_via_proxy, TS 33.180 clause 5.3.2)',
+    )
+    parser.add_argument(
         '--transport-key-role',
         action='append',
         default=[],
@@ -2824,6 +2844,20 @@ def main():
         action='store_true',
         help='The clients read their MCPTT documents on the subscription NOTIFYs (mcptt.documents_on_notify), the '
         'configuration subscription before the service authorisation (TS 37.579-1 order)',
+    )
+    parser.add_argument(
+        '--cms-identity-hiding',
+        action='store_true',
+        help='With --protected: the clients\' configuration subscription with identity hiding (cms.identity_hiding, TS '
+        '24.484 6.3.13.2.2 p1 d)): the CSK in an application/mikey body, the mcptt-info and resource-lists protected',
+    )
+    parser.add_argument(
+        '--gms-identity-hiding',
+        action='store_true',
+        help='With --protected: the clients\' group document and GKTP subscriptions with identity hiding '
+        '(gms.identity_hiding, TS 24.481 6.3.13.2.1 p2 d)): a CSK of each in an application/mikey body, the mcptt-info '
+        'and resource-lists protected; the clients log these CSKs to /tmp/csk.keylog (MCX_CSK_KEYLOGFILE, lab only) for '
+        'the probe that reads the capture',
     )
     parser.add_argument(
         '--protection-documents-only',
@@ -2903,6 +2937,12 @@ def main():
     )
     parser.add_argument(
         '--broadcast', action='store_true', help='Restrict broadcast group call initiation to client-a and client-b'
+    )
+    parser.add_argument(
+        '--designated-group',
+        action='store_true',
+        help="With --priority: a separate group <group>-emergency that client-a's user profile designates for emergency "
+        'and imminent peril calls (TS 23.379 clause 10.6.2.6.1, TS 33.180 clauses 7.3.6 to 7.3.8)',
     )
     parser.add_argument(
         '--multi-talker',
@@ -3148,6 +3188,12 @@ def main():
         help='Explicit interoperability-profile IEI; not assigned by supplied TS33.180',
     )
     args = parser.parse_args()
+    if args.designated_group and not args.priority:
+        parser.error('--designated-group requires --priority')
+    if args.cms_identity_hiding and not args.protected:
+        parser.error('--cms-identity-hiding requires --protected (the CSK needs the KMS)')
+    if args.gms_identity_hiding and not args.protected:
+        parser.error('--gms-identity-hiding requires --protected (the CSK needs the KMS)')
     if (args.xml_protection or args.integrity_protection) and not args.protected:
         parser.error("--xml-protection and --integrity-protection require --protected")
     if args.xml_only and not (args.xml_protection or args.integrity_protection):
@@ -3166,6 +3212,8 @@ def main():
         parser.error('--location-reporter requires --location')
     if args.transport_key_role and not args.transport_keys:
         parser.error('--transport-key-role requires --transport-keys')
+    if args.kms_via_proxy and not (args.transport_keys and args.http_proxy_mode == 'forward'):
+        parser.error('--kms-via-proxy requires --transport-keys and --http-proxy-mode forward')
     if args.transport_keys_mcptt_only and not args.transport_keys:
         parser.error('--transport-keys-mcptt-only requires --transport-keys')
     if args.protected and (args.key_parameters_iei is None or not 0 <= args.key_parameters_iei <= 255):
@@ -3329,6 +3377,8 @@ def main():
             fixture, [spec['name'] for spec in source.get('mcvideo_servers', [dict(name='mcvideo-server')])]
         )
     add_parallel_group(fixture, source)
+    if args.designated_group:
+        add_designated_group(fixture, source)
     if args.admission_groups:
         add_admission_groups(fixture)
     if args.acknowledged_groups:
@@ -3494,13 +3544,14 @@ def main():
             cfg['mcptt'].setdefault('adhoc_call', {})['auto_commencement'] = True
             path.write_text(json.dumps(cfg, indent=2) + '\n')
     if args.regroup:
-        add_regroup_policy(fixture, source)
+        add_regroup_policy(fixture, source, protect=args.protected and not args.xml_only)
     if args.temporary_merge:
         add_temporary_merge(fixture, source, servers)
     if args.functional_alias:
         add_functional_aliases(fixture, source)
     if args.mcvideo:
         add_mcvideo_policy(fixture)
+        add_group_subscription(fixture, 'mcvideo-server', 'mcvideo')
     if args.protected and not args.xml_only and (args.adhoc or args.mcvideo):
         add_adhoc_security(fixture)
     if args.mcdata:
@@ -3708,6 +3759,7 @@ def main():
             },
             transport_key_roles(args),
             args.transport_keys_mcptt_only,
+            args.kms_via_proxy,
         )
         mount_transport_keys(compose, fixture, transport_key_roles(args))
     client_default = compose['services']['client-a']['image']
@@ -3741,6 +3793,17 @@ def main():
                 environment.append('MCX_LOG=debug')
             else:
                 environment['MCX_LOG'] = 'debug'
+    if args.gms_identity_hiding:
+        # Lab only: the clients log their CSKs (MCX_CSK_KEYLOGFILE, those of the hidden subscriptions included) inside
+        # their containers, so that a probe can read the protected subscriptions it captures (gm_conformance.py).
+        for name, service in compose['services'].items():
+            if not name.startswith('client-'):
+                continue
+            environment = service.setdefault('environment', {})
+            if isinstance(environment, list):
+                environment.append('MCX_CSK_KEYLOGFILE=/tmp/csk.keylog')
+            else:
+                environment['MCX_CSK_KEYLOGFILE'] = '/tmp/csk.keylog'
     if args.no_client_certificates:
         # The access name of the clients, resolved in the lab network (tools/provision.py: "access_name").
         compose['services']['sip-core']['networks'] = {'mcx': {'aliases': ['sip-core.' + source['domain']]}}
@@ -3771,6 +3834,22 @@ def main():
             cfg = json.loads(path.read_text())
             cfg['mcptt']['documents_on_notify'] = True
             path.write_text(json.dumps(cfg, indent=2) + '\n')
+    if args.cms_identity_hiding:
+        # TS 24.484 clause 6.3.13.2.2 p1 d): "if identity hiding is required" (no configuration item says when: a client
+        # setting, cms.identity_hiding).
+        for role in ('client-a', 'client-b', 'client-c', 'client-d'):
+            path = fixture / f'generated/{role}.json'
+            cfg = json.loads(path.read_text())
+            cfg.setdefault('cms', {})['identity_hiding'] = True
+            path.write_text(json.dumps(cfg, indent=2) + '\n')
+    if args.gms_identity_hiding:
+        # TS 24.481 clause 6.3.13.2.1 p2 d): "if identity hiding is required" (no configuration item says when: a client
+        # setting, gms.identity_hiding).
+        for role in ('client-a', 'client-b', 'client-c', 'client-d'):
+            path = fixture / f'generated/{role}.json'
+            cfg = json.loads(path.read_text())
+            cfg.setdefault('gms', {})['identity_hiding'] = True
+            path.write_text(json.dumps(cfg, indent=2) + '\n')
     if args.group_keys_expires is not None:
         # The Expires of the clients' GKTP subscriptions (local policy, subscriptions.group_keys_expires_s): a short
         # one makes them refresh in their dialogs during a scenario.
@@ -3785,6 +3864,10 @@ def main():
         add_keycloak(fixture, compose, args)
     if args.crl_distribution_point:
         add_crl_distribution_point(compose, fixture)
+    # The clients and servers take no certificate whose CRL they cannot get: every service waits for the distribution point.
+    for name, service in compose['services'].items():
+        if name != 'crl':
+            service.setdefault('depends_on', {})['crl'] = {'condition': 'service_healthy'}
     # Docker log rotation (docs/USAGE.md section 2): each container's log at most three files of 10 MB, for the services
     # added above as for those of docker/compose/compose.yaml.
     for service in compose['services'].values():

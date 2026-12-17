@@ -189,8 +189,11 @@ func (user User) ueDocument(auid, name string) (string, bool) {
 // TS 24.484 clause 6.3.13.3.2.2 step e and RFC 5875: getInternalConfigurationDocument tells the subscription
 // function of the CMS (the MCPTT server's xcap-diff notifier, server credentials) the current entity tag of a
 // configuration management document named by its AUID, its XUI (none for a global document) and its name: the UE
-// configuration documents and the MCPTT user profile document of a user and the service configuration documents. A further
-// profile of the user is reported under its own name, any other one as the configured profile, under its current name.
+// configuration documents, the MCPTT, MCVideo and MCData user profile documents and the location user configuration
+// document of a user and the service configuration documents. A document is named as a retrieval names it
+// (getUserProfile, getMCVideoProfile, getMCDataProfile, getLocationDocument): a further profile under its own name, the
+// configured profile and the location user configuration document under theirs. A name of no document is not found,
+// so the subscription function reports nothing for it until it is created (RFC 5875, RFC 5874).
 func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter, request *http.Request) {
 	if !svc.requireInternal(writer, request) {
 		return
@@ -215,9 +218,30 @@ func (svc *service) getInternalConfigurationDocument(writer http.ResponseWriter,
 			raw, status = further, http.StatusOK
 			break
 		}
+		if ok && !profileDocumentAddressed(name, user) {
+			break
+		}
 		raw, status = svc.userProfileDocument(xui)
-		if ok && status == http.StatusOK {
-			name = profileDocumentName(user.profileIndex())
+	case (auid == mcvideoProfileAUID || auid == mcdataProfileAUID) && xui != "":
+		// TS 24.484 clauses 9.3.2.12 and 10.3.2.12: the MCVideo and MCData user profiles, as the MCPTT one.
+		key, documentOf, nameOf := "mcvideo_id", svc.mcvideoProfileDocument, mcvideoProfileDocumentName
+		if auid == mcdataProfileAUID {
+			key, documentOf, nameOf = "mcdata_id", svc.mcdataProfileDocument, mcdataProfileDocumentName
+		}
+		user, ok := svc.siteUser(key, xui)
+		if further, found := svc.furtherProfileNamed(auid, user, name); ok && found {
+			raw, status = further, http.StatusOK
+			break
+		}
+		var index int
+		if raw, index, status = documentOf(xui); status == http.StatusOK && name != nameOf(index) {
+			raw, status = nil, http.StatusNotFound
+		}
+	case auid == locationConfigAUID && xui != "":
+		// TS 24.484 clauses 7.4.1.2 and 7.4.2.12: the location user configuration document, the same under each MC
+		// service ID of the user.
+		if user, ok := svc.userByServiceID(xui); ok && name == locationDocumentName(user.profileIndex()) {
+			raw, status = svc.locationDocument(user)
 		}
 	case xui == "" && serviceConfigReadName(auid, name):
 		if document, _, _, ok := svc.serviceConfigDocument(auid); ok {

@@ -290,6 +290,11 @@ func (svc *service) xcapGet(writer http.ResponseWriter, request *http.Request, t
 	} else {
 		// Others read what TS 24.481 clause 7.2.12.1 lets them: the members' view.
 		group, err := parseGroupDocument(target.doc.XML)
+		if errors.Is(err, errIgnoredGroupDocument) {
+			// TS 24.481 clause 7.2.8: an ignored document grants a member nothing to read.
+			writeJSON(writer, http.StatusNotFound, map[string]string{"error": "not_found"})
+			return
+		}
 		if err != nil {
 			writeJSON(writer, http.StatusInternalServerError, map[string]string{"error": "server_error"})
 			return
@@ -413,7 +418,7 @@ func (svc *service) xcapPut(writer http.ResponseWriter, request *http.Request, t
 // ------------------------------------------------------------------------------
 // RFC 4825 section 8.2.5: commitDocument validates a changed document (the schema of TS 24.481
 // clause 7.2.4, then the constraints of TS 24.481 clause 7.2.7) and stores it.
-func (svc *service) commitDocument(identity string, target xcapTarget, raw []byte, creation bool) (string, error) {
+func (svc *service) commitDocument(identity string, target xcapTarget, raw []byte, creation bool) (etag string, err error) {
 	owner := target.usersXUI
 	if target.doc != nil {
 		owner = target.doc.Owner
@@ -422,10 +427,19 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 		svc.logEvent("group_document_refused", map[string]any{"by": identity, "document": target.name, "group": target.groupID, "error": err.Error()})
 		return "", err
 	}
-	next, err := parseGroupDocument(raw)
+	// TS 24.481 clause 7.2.8: a document with an unknown element whose "must-understand" is "true" is stored; those who
+	// use it ignore it.
+	next, err := readGroupDocument(raw)
 	if err != nil {
 		return "", constraintFailure(err.Error())
 	}
+	// TS 24.481 clause 7.7.11 c): the GMK of a group created or changed, once the document is stored (after the
+	// store's lock is released).
+	defer func() {
+		if err == nil {
+			svc.generateGroupKey(next.ID)
+		}
+	}()
 	svc.groupDocs.mu.Lock()
 	defer svc.groupDocs.mu.Unlock()
 	if creation {
@@ -456,7 +470,7 @@ func (svc *service) commitDocument(identity string, target xcapTarget, raw []byt
 	if next.ID != previous.ID {
 		return "", xcapFail(409, "constraint-failure", "the MCS group ID of a document cannot change")
 	}
-	before, _ := parseGroupDocument(previous.XML)
+	before, _ := readGroupDocument(previous.XML)
 	// TS 24.481 clause 7.2.12.1: the regrouped state is the regroup procedure's alone, and no one
 	// creates, changes or deletes <on-network-temporary> or <on-network-regrouped>.
 	if before.Regrouped != next.Regrouped || !slices.Equal(before.TemporaryConstituents, next.TemporaryConstituents) ||

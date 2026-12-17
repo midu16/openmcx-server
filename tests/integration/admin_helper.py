@@ -126,10 +126,12 @@ def api(token, method, path, if_match=None, data=None):
 
 
 # ------------------------------------------------------------------------------
-def internal(client_id, secret, url):
-    """Call an internal MCX Admin URL with HTTP basic client credentials: status and JSON body."""
+def internal(client_id, secret, url, identity=''):
+    """Call an internal URL with HTTP basic client credentials and, given an identity, as a network entity of the system
+    (X-3GPP-Asserted-Identity, TS 24.482 annex A.2.1.3): status and JSON body."""
     auth = base64.b64encode(f'{client_id}:{secret}'.encode()).decode()
-    status, _, body = request('GET', url, None, {'Authorization': f'Basic {auth}'})
+    headers = {'Authorization': f'Basic {auth}', **({'X-3GPP-Asserted-Identity': f'"{identity}"'} if identity else {})}
+    status, _, body = request('GET', url, None, headers)
     try:
         parsed = json.loads(body)
     except ValueError:

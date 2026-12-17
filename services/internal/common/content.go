@@ -489,8 +489,13 @@ func (svc *service) currentGroup(id string) (Group, bool) {
 					if err != nil {
 						break
 					}
-					if group, err := parseGroupDocument(raw); err == nil {
+					group, err := parseGroupDocument(raw)
+					if err == nil {
 						return group, true
+					}
+					// TS 24.481 clause 7.2.8: the MCData server ignores such a document, not falling back on the configuration.
+					if errors.Is(err, errIgnoredGroupDocument) {
+						return Group{}, false
 					}
 				}
 			}

@@ -7,6 +7,7 @@
 //
 // Specifications: TS 33.310 V19.5.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19); RFC 5280.
 #include "mcx/crl.hpp"
+#include "mcx/certificate_profile.hpp"
 
 #include <curl/curl.h>
 #include <openssl/err.h>
@@ -45,6 +46,7 @@ struct CrlCache {
   CrlRetrievalLimits limits;
   std::map<std::string, CachedCrl> entries;
   CrlEventSink sink;
+  std::map<std::string, std::string> address_map;
 };
 
 CrlCache &cache() {
@@ -141,6 +143,14 @@ Crl fetch_crl(const std::string &uri, const CrlRetrievalLimits &limits) {
   curl_easy_setopt(easy, CURLOPT_MAXFILESIZE_LARGE, static_cast<curl_off_t>(limits.max_crl_bytes));
   curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, receive_crl);
   curl_easy_setopt(easy, CURLOPT_WRITEDATA, &download);
+  curl_slist *connect_to = nullptr;
+  {
+    std::lock_guard lock(cache().mutex);
+    for (const auto &[named, reached] : cache().address_map)
+      connect_to = curl_slist_append(connect_to, (named + ":" + reached).c_str());
+  }
+  const std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> connect_holder(connect_to, curl_slist_free_all);
+  if (connect_to) curl_easy_setopt(easy, CURLOPT_CONNECT_TO, connect_to);
   const CURLcode result = curl_easy_perform(easy);
   if (result != CURLE_OK) throw std::runtime_error(curl_easy_strerror(result));
   long status = 0;
@@ -318,9 +328,27 @@ STACK_OF(X509_CRL) * lookup_crls(const X509_STORE_CTX *context, const X509_NAME 
 }
 
 //------------------------------------------------------------------------------
+// Helper: TS 33.310 clause 6.1 ("shall only accept compliant certificates"): whether the certificate OpenSSL has just
+// verified is in the profile, when this side is the TLS client. The trust anchor is the operator's own configuration
+// and is not looked at.
+bool in_profile(const X509_STORE_CTX *context) {
+  auto *ssl = static_cast<SSL *>(X509_STORE_CTX_get_ex_data(context, SSL_get_ex_data_X509_STORE_CTX_idx()));
+  X509 *certificate = X509_STORE_CTX_get_current_cert(context);
+  if (!ssl || SSL_is_server(ssl) || !certificate) return true;
+  const int depth = X509_STORE_CTX_get_error_depth(context);
+  if (depth > 0 && depth == sk_X509_num(X509_STORE_CTX_get0_chain(context)) - 1) return true;
+  const auto fault = certificate_profile_fault(certificate, depth > 0);
+  if (fault.empty()) return true;
+  char subject[256] = {};
+  X509_NAME_oneline(X509_get_subject_name(certificate), subject, sizeof(subject));
+  report("certificate_refused", subject, fault);
+  return false;
+}
+
+//------------------------------------------------------------------------------
 // The verify callback of a context with CRL checking: a certificate that names no distribution point and has no CRL
-// in the store passes unchecked unless every certificate needs one; everything else goes to the context's own
-// callback (reSIProcate's logs the error) or keeps OpenSSL's result.
+// in the store passes unchecked unless every certificate needs one; one outside the certificate profile is refused;
+// everything else goes to the context's own callback (reSIProcate's logs the error) or keeps OpenSSL's result.
 int verify_with_crls(int ok, X509_STORE_CTX *context) {
   const auto *settings = settings_of(context);
   if (!ok && settings && !settings->every_certificate &&
@@ -330,6 +358,10 @@ int verify_with_crls(int ok, X509_STORE_CTX *context) {
       X509_STORE_CTX_set_error(context, X509_V_OK);
       return 1;
     }
+  }
+  if (ok && !in_profile(context)) {
+    X509_STORE_CTX_set_error(context, X509_V_ERR_APPLICATION_VERIFICATION);
+    ok = 0;
   }
   return settings && settings->previous ? settings->previous(ok, context) : ok;
 }
@@ -413,6 +445,11 @@ void set_crl_retrieval_limits(const CrlRetrievalLimits &limits) {
 void clear_crl_cache() {
   std::lock_guard lock(cache().mutex);
   cache().entries.clear();
+}
+
+void set_crl_address_map(std::map<std::string, std::string> map) {
+  std::lock_guard lock(cache().mutex);
+  cache().address_map = std::move(map);
 }
 
 void set_crl_event_sink(CrlEventSink sink) {

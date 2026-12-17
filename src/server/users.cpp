@@ -94,7 +94,9 @@ Json McServer::group_profile(const std::string &id) {
     group["members"] = members;
     return with_protection(std::move(group));
   }
-  return with_protection(service_members(gms_group(id)));
+  auto group = service_members(gms_group(id));
+  group_subscriber_.follow(id); // TS 24.481 clause 6.3.13.2.2: a group read is followed
+  return with_protection(std::move(group));
 }
 
 //------------------------------------------------------------------------------

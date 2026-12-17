@@ -60,14 +60,23 @@ tools/mcx compose exec -T client-b mcx-client --config /config/client-b.json --s
 Every OpenMCS program checks the certificates of its TLS peers against the CRL of the distribution point they name
 (TS 33.310 clauses 6.3.1, 7.1 and 7.6): an `http://` URI in the certificate's CRL distribution points extension, whose
 CRL is fetched over plain HTTP, cached until its nextUpdate (refreshed after an hour) and refused when it lists the
-certificate. No key turns it on: the certificates decide. A certificate without a distribution point is not checked,
+certificate. No key turns it on: the certificates decide.
+
+**Every server certificate needs a CRL distribution point** and critical key usage with digitalSignature (TS 33.310
+clause 6.1.3a): the clients refuse a server without them, with a `certificate_refused` event that says why. Issue the
+servers' certificates again before you update the clients. The certificates of `tools/provision.py` name
+`http://crl:8080/lab.crl`, which the `crl` service of the compose file serves. A client that reaches the
+servers through an address map (`address_map` of the Linux client, `endpoints` of the Android client, MCX Admin's
+`activation.address_map`) needs an entry for the distribution point too, such as `crl:8080`.
+
+A client certificate without a distribution point is not checked,
 except by the Linux client with `tls.crl_file` (a PEM file of CRLs that every certificate of the HTTPS servers' and
 the SIP core's chains needs one of, read again for each request and handshake; `crl_file_failed` event when it cannot
 be read). The Android client checks its TLS peers by their distribution points as well. A distribution point that cannot be reached makes the handshake fail, so serve it where
 the programs reach it. The limits (5 s per fetch, 1 MiB per CRL, 32 cached distribution points) are fixed; the
 programs report each fetch as a `crl_fetched` or `crl_fetch_failed` event. The SIP core reads the Credential Service's
-CRL file instead. `tools/prepare-prearranged-test.py --crl-distribution-point` builds a lab whose certificates name
-`http://crl:8080/lab.crl` (regression lab `crl-distribution-point`).
+CRL file instead. `tools/prepare-prearranged-test.py --crl-distribution-point` adds a revoked certificate and a CRL file
+to the lab, for the check of both (regression lab `crl-distribution-point`).
 
 ## 3. MCPTT commands
 

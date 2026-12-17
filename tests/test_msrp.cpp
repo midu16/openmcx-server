@@ -729,6 +729,23 @@ int main() {
             "a listener without the expected name is refused");
     }
     {
+      // TS 33.310 clause 6.1: a client takes only a server certificate in the profile (this one has no key usage and no
+      // CRL distribution point).
+      Endpoint passive, active;
+      std::vector<Message> received;
+      std::string trouble;
+      auto strict = client;
+      strict.server_peer = true;
+      const auto local =
+          passive.listen("127.0.0.1", {[&](const Message &message) { received.push_back(message); }, {}}, &server);
+      active.connect(local, Uri{"127.0.0.1", random_ident(), "tcp", 0, false},
+                     {{}, [&](std::string_view reason) { trouble = reason; }}, &strict);
+      active.send("application/vnd.3gpp.mcdata-payload", "x");
+      run(passive, active, received, trouble);
+      check(received.empty() && trouble.find("server certificate refused") != std::string::npos,
+            ("a server certificate outside the profile is refused: " + trouble).c_str());
+    }
+    {
       // A connector whose certificate comes from another CA is refused by the listener.
       Pki other("other");
       auto stranger = other.entity("mcdata-server.b.test", "mcdata-server.a.test");

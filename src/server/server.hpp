@@ -16,6 +16,7 @@
 // TS 24.484 V19.6.0 (Rel-19), TS 33.180 V19.4.0 (Rel-19), TS 24.545, TS 29.283, RFC 3891, RFC 5359, RFC 5874.
 #pragma once
 
+#include "group_session.hpp"
 #include "mcx/acknowledged_call.hpp"
 #include "mcx/adhoc_call.hpp"
 #include "mcx/admission.hpp"
@@ -36,9 +37,9 @@
 #include "mcx/non_controlling.hpp"
 #include "mcx/pre_established.hpp"
 #include "mcx/priority_receipt.hpp"
-#include "mcx/refer.hpp"
 #include "mcx/private_call.hpp"
 #include "mcx/protected_call.hpp"
+#include "mcx/refer.hpp"
 #include "mcx/runtime.hpp"
 #include "mcx/rx.hpp"
 #include "mcx/seal_location.hpp"
@@ -49,15 +50,16 @@
 #include "parts/alias_registry.hpp"
 #include "parts/common_services.hpp"
 #include "parts/counters.hpp"
-#include "parts/service_config_client.hpp"
+#include "parts/group_document_subscriber.hpp"
 #include "parts/location_service.hpp"
 #include "parts/message_parts.hpp"
 #include "parts/peer_registration.hpp"
 #include "parts/peers.hpp"
 #include "parts/program.hpp"
 #include "parts/served_users.hpp"
+#include "parts/service_config_client.hpp"
 #include "parts/settings_subscriptions.hpp"
-#include "group_session.hpp"
+#include "parts/subscription_protection.hpp"
 #include "parts/task_queue.hpp"
 #include "pre_session_rules.hpp"
 #include "request_values.hpp"
@@ -142,6 +144,8 @@ protected:
     // streams a recording ("stream"), named by recording_url.
     std::string server_video, recording_url;
     std::shared_ptr<std::ofstream> recording;
+    // Its media keys when its user offered a PCK for this server (TS 33.180 clauses 7.2.7.2 and 7.2.8.2).
+    std::shared_ptr<ProtectedCall> server_media;
     std::uint64_t recording_start = 0;
     unsigned recorded = 0;
     std::vector<std::pair<std::uint64_t, RtpPacket>> playback; // offset (ms), packet
@@ -410,6 +414,7 @@ protected:
   struct KeySubscription {
     std::string user, group, dialog;
     std::int64_t expires = 0;
+    // The identifier of the GKTP document content last notified ("document_id" of the GMS: its GMK and regrouped GMKs).
     std::uint32_t key_id = 0;
     std::uint64_t next_poll = 0;
     bool pending = false;
@@ -930,6 +935,21 @@ protected:
                                        service_config_ = std::move(values);
                                        signalling_protection_ = protection;
                                      }}};
+
+  // TS 24.481 clause 6.3.13.2.2: with <service>.group_subscription_uri (the PSI of the GMS subscription proxy function,
+  // which another server of this system may provide), the server subscribes to the documents of the groups it reads
+  // (group_profile), one subscription whose list changes by a re-SUBSCRIBE in its dialog
+  // (parts/group_document_subscriber.hpp). It reads each group document anew, so a change notified is reported only.
+  GroupDocumentSubscriber group_subscriber_{
+      cfg_.at(svc_.name).value("group_subscription_uri", std::string{}),
+      group_document_callbacks(
+          sip_, [this](std::function<void()> task) { schedule(std::move(task)); },
+          [](const std::string &kind, const Json &detail) { event(kind, detail); },
+          [](const std::string &group, bool removed) {
+            event("group_document_changed", {{"group", group}, {"removed", removed}});
+          })};
+  // TS 24.481 clause 6.3.13.2.2: whether an outgoing request is of that subscription (no client's key protects it).
+  bool own_group_subscription(const SipTransmission &transmission) const;
 
   // The call settings the service configuration document has (TS 24.484 clauses 8.4.2.7 and 9.4.2.7).
   Json call_settings() const { return service_config_.value("call_settings", Json::object()); }
@@ -1969,10 +1989,6 @@ protected:
     std::string last_control;
     std::uint64_t last_control_ms = 0;
   };
-  struct MbmsTimers {
-    std::uint64_t t15 = 30000, t16 = 500, t17 = 200;
-    unsigned c17 = 3;
-  };
 
   [[nodiscard]] SubchannelMessage mbms_message(SubchannelMessageType type, const MbmsConversation &conversation) const;
 
@@ -1991,7 +2007,8 @@ protected:
   bool mbms_control(Leg &leg, const std::string &kind,
                     const std::function<std::vector<std::uint8_t>(std::uint32_t, std::uint16_t)> &encode);
 
-  MbmsTimers mbms_timers_;
+  // The timers of the MBMS conversations as the service configuration document sets them now (mcx::mbms_timers).
+  MbmsTimers mbms_timers() const { return mcx::mbms_timers(svc_.name, service_config_); }
   std::map<std::string, MbmsConversation> mbms_conversations_;
 
   // TS 24.380 clause 13 and TS 33.180 clause 9.2.2 and annex H: the MSCCK of the subchannel control messages and the
@@ -2362,6 +2379,19 @@ protected:
   static bool csk_in_subscribe(const SipMessage &message);
 
   std::optional<bool> subscription_protection(const std::string &dialog) const;
+  // TS 24.484 clause 6.3.13.3.2.2 and TS 24.481 clause 6.3.13.3.2.2 (identity hiding): the CSKs of the initial
+  // SUBSCRIBEs, by dialog (parts/subscription_protection.hpp), and the protection counted.
+  SubscriptionCsks subscription_csks_;
+  SubscriptionProtectionCounts subscription_protection_counts_;
+  [[nodiscard]] SubscriptionProtectionRules subscription_rules() const;
+  // TS 24.484 clause 6.3.13.3.2.2 steps a) and b), re-SUBSCRIBE step a): a client's SUBSCRIBE (xcap-diff) with the CSK
+  // in an application/mikey body, or in the dialog of a subscription that has one, opened under that CSK; nothing
+  // for any other message.
+  std::optional<std::vector<BodyPart>> open_hidden_subscription(const SipTransmission &transmission,
+                                                                const std::vector<BodyPart> &parts);
+  // Step c) with steps a) and b): whether the CSK of the request's initial SUBSCRIBE, if any, is the authenticated
+  // identity's own.
+  [[nodiscard]] bool hiding_csk_owned(const SipMessage &message, const std::string &identity) const;
   // RFC 6665 section 4.2.1.2: a refresh (or end) of a group or configuration document subscription in its dialog;
   // a resource list in it is the modified list of group documents (TS 24.481 clauses 6.3.13.2.1, 6.3.13.2.2).
   bool refresh_document_subscription(const SipMessage &message, SipResponse &response);

@@ -42,6 +42,10 @@ public:
   std::string_view uid_form() const;
   // TS 33.180 clause 5.3.3: provisions the identity keys with the user's access token.
   void provision(const std::string &token);
+  // TS 33.180 annex B.12 ("no client requests shall be made using the expired token"): replaces the user's access
+  // token with the renewed one, without a KMS request. The identity keys are provisioned again at the end of the key
+  // period (annex F.2.1.1), when the token of provision() may have expired.
+  void set_access_token(const std::string &token);
   // TS 33.180 clauses 5.3.2 and 5.3.3: provisions the identity keys of an MC server or the GMS, as a confidential
   // OAuth client of the IdMS (issuer) with its own access token from the client credentials grant (RFC 6749 section
   // 4.4), renewed before it expires; scope is its key management scope.
@@ -93,6 +97,22 @@ public:
   // the key parameters (TS 33.180 annex E.6), then converts the received recipient GUK-ID to the GMK-ID. Thus the
   // returned csb_id is the GMK-ID, not the wire GUK-ID.
   keying::KeyMessage open_group(std::string_view gms, std::string_view group, std::string_view xml);
+  // TS 24.481 clauses 7.7.2 and 7.7.8, TS 33.180 clause 7.3.3.2: as open_group, for one I_MESSAGE of a GKTP document:
+  // the GMK of the temporary group [group] carried in an <on-network-regrouped-GKTPs> of a constituent group's
+  // document.
+  keying::KeyMessage open_group_message(std::string_view gms, std::string_view group,
+                                        std::span<const std::uint8_t> message);
+  // TS 33.180 annex H.2 (TS 24.481 clause 7.7.8, <MKFC-GKTPs>): an MKFC of [group] from the GMS [gms] of this MC
+  // system (annex H.1: "reject MKFCs received from other MC systems (based upon the GMS identity)"): distributed as a
+  // GMK, with the MKFC-ID (purpose tag 4) and a zero user salt (the GUK-ID is the MKFC-ID); Key Type 4 (table
+  // E.6.11-1), not revoked, not expired, for the group when it names MC Group IDs.
+  keying::KeyMessage open_mkfc(std::string_view gms, std::string_view group, std::span<const std::uint8_t> message);
+  // TS 33.180 clause 5.7.3: wipes and drops the GMK kept for [group]. The order of the group's GMKs is kept: an older
+  // one is still refused, and the same one is taken again when the GMS gives it again (the user is back in the group).
+  void forget_group(std::string_view group);
+  // TS 33.180 clause 5.11.2: the access token expired without a new one: the GMKs of every group as forget_group, and
+  // the token. The identity keys stay.
+  void access_ended();
 
 private:
   struct Impl;

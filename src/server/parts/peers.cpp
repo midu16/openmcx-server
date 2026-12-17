@@ -47,11 +47,12 @@ keying::KeyMessage configured_spk(const Json &spk, const std::string &name) {
 }
 
 //------------------------------------------------------------------------------
-// Helper: the SPK of a peer: it also keys floor control between the servers.
-static void peer_keys(ServicePeer &peer, const std::string &name, const Json &entry) {
+// Helper: the SPK of a peer: it also keys floor or transmission control between the servers, with the CS-ID of the
+// service (TS 33.180 clauses 9.4.5 and 9.4.6, table E.1.3-1: 6 for MCPTT, 8 for MCVideo).
+static void peer_keys(ServicePeer &peer, const std::string &name, const Json &entry, bool mcvideo) {
   if (!entry.contains("spk")) return;
   const auto key = configured_spk(entry.at("spk"), name);
-  peer.spk = std::make_shared<ProtectedCall>();
+  peer.spk = std::make_shared<ProtectedCall>(mcvideo);
   peer.spk->set_floor(key);
   peer.spk_key = key;
 }
@@ -59,14 +60,14 @@ static void peer_keys(ServicePeer &peer, const std::string &name, const Json &en
 //------------------------------------------------------------------------------
 // TS 23.379 clause 7.5.2.4 (MCPTT-3): a peer from the configuration: its hosts, route and PSI, its SPK (TS 33.180
 // clause 5.5) and its controlling role.
-ServicePeer configured_peer(const std::string &name, const Json &entry, bool disable_tls) {
+ServicePeer configured_peer(const std::string &name, const Json &entry, bool disable_tls, bool mcvideo) {
   ServicePeer peer;
   peer.host = entry.at("host");
   peer.media_host = entry.value("media_host", peer.host);
   const auto port = std::to_string(disable_tls ? entry.value("debug_port", 5060U) : entry.value("port", 5061U));
   peer.route = "sip:" + peer.host + ":" + port + (disable_tls ? ";transport=tcp" : ";transport=tls");
   peer.service_uri = entry.at("service_uri");
-  peer_keys(peer, name, entry);
+  peer_keys(peer, name, entry, mcvideo);
   peer.controlling = entry.value("controlling", false);
   return peer;
 }

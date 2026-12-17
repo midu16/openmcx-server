@@ -40,6 +40,8 @@ mcx-client --config FILE --command 'mcvideo-hangup'   # refused without the rele
 tools/regress.py --images <tag> --client-image openmcx-client:<tag> --select =mcvideo-ambient
 ```
 
+The same scenario runs with key and XML confidentiality protection (TS 33.180 clause 7.2.6) in the lab `mcvideo-ambient-xml`.
+
 The scenario makes 33 checks. Over TLS the wire checks (MV-AV-05) are skipped. `test_protocol` checks that MCVideo writes `<ambient-viewing-type>` and the viewed-to release reasons, and that MCPTT still writes `<ambient-listening-type>`.
 
 ## Tests

@@ -568,14 +568,22 @@ def main():
         all(len(cseqs) == 1 for cseqs in byes.values()),
     )
     # TS 24.484 clause 6.3.13.2.3 items c) and d): the subscription of the MCVideo server to its service
-    # configuration document at the CMS carries the MCPTT ICSI; that dialog is not MCVideo signalling.
+    # configuration document at the CMS carries the MCPTT ICSI; so does its subscription to group documents at the
+    # GMS subscription proxy function (TS 24.481 clause 6.3.13.2.2 items e) and f), p5 b), its re-SUBSCRIBEs in the
+    # same dialog). Those dialogs are not MCVideo signalling.
     service_config = {
         message['call_id']
         for message in from_server
-        if message['request'] and message['method'] == 'SUBSCRIBE' and '.service-config' in message['line']
+        if message['request']
+        and message['method'] == 'SUBSCRIBE'
+        and (
+            '.service-config' in message['line']
+            or 'org.openmobilealliance.groups/' in message['body'] and header(message, 'event').startswith('xcap-diff')
+        )
     }
     each(
-        'the server sends no MCPTT ICSI, feature tag or mcptt-info body outside its service-config subscription',
+        'the server sends no MCPTT ICSI, feature tag or mcptt-info body outside its service-config and group document '
+        'subscriptions',
         [message for message in from_server if message['call_id'] not in service_config],
         lambda message: (
             'icsi.mcptt' not in message['line'] + json.dumps(message['headers'])

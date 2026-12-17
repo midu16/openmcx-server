@@ -240,7 +240,7 @@ func (svc *service) issueClientCertificate(writer http.ResponseWriter, request *
 // so no device of it registers until one activates again: the new revocation list is published and the SIP core
 // asked to reload it (publishCRL), and the SIP credential's removal stops a device whose TLS connection is open.
 func (svc *service) revokeDevices(writer http.ResponseWriter, request *http.Request) {
-	if !svc.requireInternal(writer, request) {
+	if !svc.requireServerCredentials(writer, request) {
 		return
 	}
 	login := request.PathValue("login")

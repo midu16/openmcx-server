@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <opencore-amrwb/dec_if.h>
 #include <stdexcept>
@@ -412,6 +413,44 @@ std::vector<std::uint8_t> unpack_amr_wb(std::span<const std::uint8_t> payload, b
   }
 
   return frame;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3550 section 5.1: see media.hpp.
+void order_by_sequence(std::vector<std::pair<std::uint64_t, RtpPacket>> &recording) {
+  // Of each SSRC: its packets by extended sequence number (a duplicate finds its place taken), and their places.
+  struct Stream {
+    std::map<std::int64_t, RtpPacket> packets;
+    std::vector<std::size_t> places;
+    std::int64_t highest = 0;
+  };
+  std::map<std::uint32_t, Stream> streams;
+  for (std::size_t index = 0; index < recording.size(); ++index) {
+    auto &packet = recording[index].second;
+    auto &stream = streams[packet.ssrc];
+    // The extended number nearest to the highest one so far.
+    const auto extended = stream.places.empty()
+                              ? std::int64_t(packet.sequence)
+                              : stream.highest + std::int16_t(std::uint16_t(packet.sequence - stream.highest));
+    stream.highest = stream.places.empty() ? extended : std::max(stream.highest, extended);
+    stream.places.push_back(index);
+    stream.packets.emplace(extended, std::move(packet));
+  }
+  std::vector<bool> kept(recording.size(), false);
+  for (auto &[ssrc, stream] : streams) {
+    auto place = stream.places.begin();
+    for (auto &[sequence, packet] : stream.packets) {
+      recording[*place].second = std::move(packet);
+      kept[*place++] = true;
+    }
+  }
+  std::size_t next = 0;
+  for (std::size_t index = 0; index < recording.size(); ++index)
+    if (kept[index]) {
+      if (next != index) recording[next] = std::move(recording[index]);
+      ++next;
+    }
+  recording.resize(next);
 }
 
 //------------------------------------------------------------------------------

@@ -303,6 +303,7 @@ void McServer::release_departed_leg(const std::shared_ptr<Leg> &leg, const std::
 void McServer::tick() {
   auto now = monotonic_ms();
   service_config_client_.tick(now);
+  group_subscriber_.tick(now); // TS 24.481 clause 6.3.13.2.2
   if (!policy_clients_.empty()) policy_tick(now);
   location_.tick(now);
   docsub_tick(now);
@@ -613,10 +614,17 @@ void McServer::save_status(std::uint64_t now) {
   status_["configuration_subscriptions"] = {{"counters", configsub_counters_.json()},
                                             {"active", config_subscriptions_.size()}};
   status_["service_configuration"] = service_config_client_.status();
+  if (group_subscriber_.enabled()) status_["group_document_subscription"] = group_subscriber_.status();
   status_["xml_protection"] = {
       {"enabled", xml_protection()}, {"encrypted", xml_encrypted_},         {"decrypted", xml_decrypted_},
       {"refused", xml_refused_},     {"integrity", integrity_protection()}, {"signed", xml_signed_},
       {"verified", xml_verified_}};
+  // TS 24.484 and TS 24.481 clauses 6.3.13.3.2.2: the subscriptions with identity hiding (subscription_csks_).
+  status_["subscription_identity_hiding"] = {{"csks", subscription_csks_.size()},
+                                             {"encrypted", subscription_protection_counts_.encrypted},
+                                             {"decrypted", subscription_protection_counts_.decrypted},
+                                             {"signed", subscription_protection_counts_.signed_bodies},
+                                             {"verified", subscription_protection_counts_.verified}};
   status_["server_role"] = role_;
   status_["seal"] = seal_status_;
   status_["relayed_calls"] = relays_.size() / 2;
@@ -742,8 +750,9 @@ Json McServer::session_status(const std::string &group, const std::shared_ptr<Se
 // 5.5 and 11.1.3).
 McServer::McServer(const ServiceProfile &service, Json cfg, bool disable_tls)
     : svc_(configured_service(service, cfg)), cfg_(std::move(cfg)), http_(cfg_.at("tls").at("ca_file")),
-      tokens_(cfg_.at("tls").at("ca_file"), cfg_.value("common", Json::object())), control_(cfg_.at("control_fifo")),
-      diameter_core_(start_diameter_core_for(cfg_)),
+      tokens_(cfg_.at("tls").at("ca_file"), cfg_.value("common", Json::object()),
+              cfg_.at(svc_.name).at("service_uri").get<std::string>()),
+      control_(cfg_.at("control_fifo")), diameter_core_(start_diameter_core_for(cfg_)),
       diameter_(cfg_.contains("diameter_config") ? std::make_unique<DiameterProfileClient>(diameter_core_) : nullptr),
       sip_(
           [&] {
@@ -782,13 +791,14 @@ McServer::McServer(const ServiceProfile &service, Json cfg, bool disable_tls)
            }}),
       core_address_(resolve_ipv4(cfg_.at("trusted_core"))) {
   session_service_ = cfg_.at(svc_.name).at("service_uri").get<std::string>();
+  network_entity(http_, cfg_.value("common", Json::object()), session_service_);
   const auto &mcptt = cfg_.at(svc_.name);
   role_ = mcptt.value("role", "both");
   if (role_ != "both" && role_ != "participating" && role_ != "controlling")
     throw std::runtime_error("mcptt.role must be both, participating or controlling");
   const auto servers = mcptt.value("servers", Json::object());
   for (const auto &[name, entry] : servers.items())
-    peers_[name] = configured_peer(name, entry, disable_tls);
+    peers_[name] = configured_peer(name, entry, disable_tls, svc_.service == Service::mcvideo);
   controller_ = mcptt.value("controller", "");
   if (const auto owner = mcptt.value("functional_alias_controller", std::string{});
       !owner.empty() && !peers_.contains(owner))

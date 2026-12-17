@@ -42,6 +42,11 @@ def main():
     parser.add_argument('--service', required=True)
     parser.add_argument('--emergency-priority', required=True)
     parser.add_argument('--imminent-priority', required=True)
+    parser.add_argument(
+        '--protected-floor',
+        action='store_true',
+        help='the floor control is SRTCP (TS 33.180 clause 9.4): its content is not checked here',
+    )
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     messages, seen = [], set()
@@ -237,15 +242,16 @@ def main():
     for subtype, fields in floor_messages(args.capture):
         if 13 in fields:
             indicators[struct.unpack('!H', fields[13][:2])[0] & 0xF800] += 1
-    check(
-        'floor messages carry the emergency D-bit and the imminent-peril E-bit during those calls',
-        indicators[0x1000] > 0 and indicators[0x0800] > 0,
-    )
     reject_causes, cause_violations = causes(args.capture)
-    check('every Floor Deny and Floor Revoke carries a Reject Cause defined for it (TS 24.380 8.2.6.2, 8.2.10.2)',
-          not cause_violations)
-    check('the pre-empted talker gets Floor Revoke with cause #4 Media Burst pre-empted (TS 24.380 6.3.4.4.7, 8.2.10.2)',
-          reject_causes[('Revoke', 4)] > 0)
+    if not args.protected_floor:
+        check(
+            'floor messages carry the emergency D-bit and the imminent-peril E-bit during those calls',
+            indicators[0x1000] > 0 and indicators[0x0800] > 0,
+        )
+        check('every Floor Deny and Floor Revoke carries a Reject Cause defined for it (TS 24.380 8.2.6.2, 8.2.10.2)',
+              not cause_violations)
+        check('the pre-empted talker gets Floor Revoke with cause #4 Media Burst pre-empted (TS 24.380 6.3.4.4.7, 8.2.10.2)',
+              reject_causes[('Revoke', 4)] > 0)
     result = dict(
         capture=str(args.capture),
         passed=not failures,

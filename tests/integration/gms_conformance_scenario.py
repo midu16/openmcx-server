@@ -395,9 +395,12 @@ class Run(Base):
 
     # ------------------------------------------------------------------------------
     def retrievals(self):
-        """GMS.9: how the MCS servers fetched group documents since the start of the lab, from the GMS's request log."""
+        """GMS.9: how the MCS servers fetched group documents since the start of the lab, from the GMS's request log and the
+        log of the HTTP proxy for trusted entities, through which they send them (TS 24.482 annex A.2.1.3)."""
         log = subprocess.run(self.cli + ['logs', '--no-log-prefix', 'gms'], capture_output=True, text=True, timeout=60).stdout
         rows = [m.groups() for m in map(re.compile(r' HTTP GET (\S+) \| (\d+) \| .* \| ([\d.]+):\d+$').search, log.splitlines()) if m]
+        log = subprocess.run(self.cli + ['logs', '--no-log-prefix', 'http-proxy'], capture_output=True, text=True, timeout=60).stdout
+        rows += [m.groups() for m in map(re.compile(r'\[http-proxy-trusted\] HTTP GET https://gms(?::\d+)?(/\S*) \| (\d+) \| .* \| ([\d.]+):\d+$').search, log.splitlines()) if m]
         if not rows:
             raise RuntimeError('no request in the log of the GMS (log level debug)')
         for name in ('mcptt', 'mcvideo', 'mcdata'):
@@ -452,7 +455,7 @@ class Run(Base):
             self.out.check(case, 'protection', label, TS + '7.2.8', made['status'] in (200, 201) and (seen.get('protect_media'), seen.get('protect_floor')) == want,
                            f'media {want[0]}, floor control {want[1]}', f'PUT {made["status"]}: media {seen.get("protect_media")}, floor control {seen.get("protect_floor")}')
         self.send([('PUT', url, GROUP, plain)])
-        key = self.internal(f'/internal/gktp?group_id={quote(self.uri)}&user_id={quote(self.me["client-b"])}')[0]
+        key = self.internal(f'/internal/gktp?group_id={quote(self.uri)}&user_id={quote(self.me["client-b"])}', identity=self.site['service_uri'])[0]
         if self.site.get('security'):
             self.check(case, 'protection', 'no protection element: a member gets the group\'s key', '7.2.8', (200,), {**key, 'body': ''})
         else:

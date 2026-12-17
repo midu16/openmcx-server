@@ -760,13 +760,16 @@ void McServer::notify_conference(const std::shared_ptr<Session> &session, bool e
 
 //------------------------------------------------------------------------------
 // TS 24.481 clause 7.7 and RFC 5875: the NOTIFY of a change of the user's MCS GKTP document of a group; the
-// GMS is polled for a new group key.
+// GMS is polled for a new group key. RFC 6665 section 4.1.3, the reason of the final NOTIFY: "timeout" for a
+// subscription that ran out or whose user is gone; "noresource" when the GMS has no key for the user (no member, no
+// such group), on which a client deletes its GMK (TS 33.180 clause 5.7.3).
 void McServer::notify_key(const std::string &dialog) {
   auto found = key_subscriptions_.find(dialog);
   if (found == key_subscriptions_.end() || found->second.pending) return;
   auto &sub = found->second;
   auto *user = by_id(sub.user);
-  bool terminated = !user || user->expires <= std::time(nullptr) || sub.expires <= std::time(nullptr);
+  const bool ran_out = !user || user->expires <= std::time(nullptr) || sub.expires <= std::time(nullptr);
+  bool terminated = ran_out;
   std::string body;
   if (!terminated) {
     const auto &common = cfg_.at("common");
@@ -779,18 +782,24 @@ void McServer::notify_key(const std::string &dialog) {
       if (const auto held = key_answers_.find(answer_key); held != key_answers_.end())
         reply = held->second.reply;
       else {
-        reply = http_.request("GET",
-                              common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
-                                  "&user_id=" + url_encode(sub.user) + "&known_key_id=" + std::to_string(sub.key_id),
-                              {}, {}, common.at("client_id"), common.at("secret"));
+        reply =
+            http_.request("GET",
+                          common.at("gms").get<std::string>() + "/internal/gktp?group_id=" + url_encode(sub.group) +
+                              "&user_id=" + url_encode(sub.user) + "&known_document_id=" + std::to_string(sub.key_id),
+                          {}, {}, common.at("client_id"), common.at("secret"));
         key_answers_[answer_key] = {reply, now + key_answer_ms};
       }
       if (reply.status == 304) return;
+      // Not an answer on the user's membership: retried as an unreachable GMS.
+      if (reply.status == 401 || reply.status >= 500)
+        throw std::runtime_error("GMS answered " + std::to_string(reply.status));
       if (reply.status != 200)
         terminated = true;
       else {
         auto data = reply.json();
-        const std::uint32_t key_id = data.at("key_id");
+        // The identifier of the document's content (TS 24.481 clauses 7.7.2 and 7.7.8): the group's GMK and the
+        // temporary group's GMK while the group is regrouped.
+        const std::uint32_t key_id = data.at("document_id");
         // RFC 6665 section 4.2.2 (RFC 5875 as TS 24.481 clauses 6.3.13.3.3 and 7.7 ask): a new group key, seen first
         // by this subscription (also an initial one), is a change of state that every other subscription to the
         // group's GKTP that knows an older key is told of now, not at its own next poll; the answers held for the
@@ -815,7 +824,7 @@ void McServer::notify_key(const std::string &dialog) {
   }
   sub.pending = true;
   sip_.notify(dialog, "xcap-diff",
-              terminated ? "terminated;reason=noresource"
+              terminated ? (ran_out ? "terminated;reason=timeout" : "terminated;reason=noresource")
                          : "active;expires=" + std::to_string(sub.expires - std::time(nullptr)),
               "application/xcap-diff+xml", body, {}, [this, dialog, terminated](const SipResponse &response) {
                 if (response.status_code < 200) return;

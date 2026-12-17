@@ -27,9 +27,9 @@ Back to the [MCVideo test index](../MCVIDEO_TEST.md). Acceptance: [MCVideo stand
   - A protected call to a functional alias is not offered, because the user called is known only from the 300.
 - **Server.**
   - It sends and receives transmission control as SRTCP under each user's CSK. A leg whose key is missing or fails is ended.
-  - It relays protected video unchanged: it holds no GMK or PCK, so it neither rewrites nor records it. It refuses a receiver whose protected profile differs.
+  - It relays protected video between clients unchanged: it holds no GMK or PCK of theirs, so it neither rewrites nor records it. It refuses a receiver whose protected profile differs.
   - Its size check allows a PCK-protected packet with only a 4-byte MKI.
-  - Pull and push to and from the server stay clear.
+  - Video pushed to or pulled from the server is under a PCK that the client encrypts to the MCVideo PSI: the server opens pushed video, records it in the clear, and protects it again for the user who pulls it.
 - **XML protection** of MCVideo signalling is tested separately, in the [XML protection tests](MCVIDEO_XML_PROTECTION_TEST.md); the client protects MCVideo requests under its MCVideo CSK only. In this lab `mcvideo-server` has XML protection off.
 
 ## Running the tests

@@ -149,6 +149,14 @@ inline std::string request_uri_base(std::string_view uri) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.484 clause 6.3.13.2.3 p3 a): the Contact of the CMS subscription function in an MCS server's subscription to
+// a service configuration document: the CMS's PSI with the "auid" parameter of the document, so that the server's
+// re-SUBSCRIBE, whose Request-URI is that remote target (RFC 3261 section 12.2.1.1), carries both.
+inline std::string config_subscription_contact(std::string_view psi, std::string_view auid) {
+  return std::string(request_uri_base(psi)) + ";auid=" + std::string(auid);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.2.3.11: an implicit affiliation made for a request (clause 9.2.2.3.7) is cancelled unless
 // the request is finally accepted: when its answer is 300 or above, or when it fails with an exception (which the
 // server answers 403 once the affiliation's guard is gone).

@@ -40,10 +40,27 @@ Json group_from(const HttpResponse &response) {
 }
 
 //------------------------------------------------------------------------------
+// Helper: the home HTTP proxy and the servers' credentials of the configuration's "common" section.
+void network_entity(HttpClient &http, const Json &common, const std::string &identity,
+                    const std::vector<std::string> &direct) {
+  std::vector<std::string> authorities;
+  for (const auto &uri : direct) {
+    // RFC 3986 section 3.2: the authority of an https URI, the port as given.
+    const auto start = uri.starts_with("https://") ? 8 : std::string::npos;
+    if (start != std::string::npos) authorities.push_back(uri.substr(start, uri.find_first_of("/?#", start) - start));
+  }
+  http.as_network_entity(identity, common.value("http_proxy", ""), common.value("client_id", ""),
+                         common.value("secret", ""), authorities);
+}
+
+//------------------------------------------------------------------------------
 // Helper: the issuer and audience of the configuration's "common" section.
-AccessTokens::AccessTokens(const std::string &ca_file, const Json &common)
-    : http_(ca_file, {}, {}, HttpTrust::configured_and_system), issuer_(common.value("issuer", common.value("idms", ""))),
-      audience_(common.value("token_audience", common.value("client_id", ""))) {}
+AccessTokens::AccessTokens(const std::string &ca_file, const Json &common, const std::string &identity)
+    : http_(ca_file, {}, {}, HttpTrust::configured_and_system),
+      issuer_(common.value("issuer", common.value("idms", ""))),
+      audience_(common.value("token_audience", common.value("client_id", ""))) {
+  network_entity(http_, common, identity);
+}
 
 //------------------------------------------------------------------------------
 // TS 33.180 annex B.11.2: the signature, iss and aud where given, times, scope and client_id (verify_access_token),

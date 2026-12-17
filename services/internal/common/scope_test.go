@@ -109,7 +109,8 @@ func TestBearerChallenges(test *testing.T) {
 		challenge     string
 	}{
 		{"", http.StatusForbidden, `Bearer realm="mcx-common"`},
-		{"Basic YWxpY2U6c2VjcmV0", http.StatusUnauthorized, `Bearer realm="mcx-common"`},
+		// TS 24.482 annex A.2.3 step 1: another scheme is no bearer access token.
+		{"Basic YWxpY2U6c2VjcmV0", http.StatusForbidden, `Bearer realm="mcx-common"`},
 		{"Bearer", http.StatusUnauthorized, `Bearer realm="mcx-common"`},
 		{"Bearer not.a.token", http.StatusUnauthorized, `Bearer realm="mcx-common", error="invalid_token"`},
 		{"bearer " + valid, http.StatusOK, ""},

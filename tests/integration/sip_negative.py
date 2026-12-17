@@ -499,7 +499,8 @@ def main():
                       {"Authorization": "Bearer invalid-security-probe-token"})[0],
             {401},
         )
-        check("proxy_internal_cms_route_hidden", http("GET", cms + "/internal/user?mcptt_id=" + user_id)[0], {404})
+        # Refused by the CMS's guard of its internal paths (403), as every request without the token of an internal peer.
+        check("proxy_internal_cms_route_hidden", http("GET", cms + "/internal/user?mcptt_id=" + user_id)[0], {403})
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
         oauth = cfg["oauth"]

@@ -42,6 +42,9 @@ SipResponse McServer::incoming(const SipMessage &message) {
     // TS 24.484 clause 6.3.13.2.3: a NOTIFY of this server's subscription to its service configuration document.
     if (message.method == "NOTIFY" && event_name == "xcap-diff")
       if (auto notified = service_config_client_.notified(message)) return *notified;
+    // TS 24.481 clause 6.3.13.2.2: a NOTIFY of this server's subscription to group documents.
+    if (message.method == "NOTIFY" && event_name == "xcap-diff")
+      if (auto notified = group_subscriber_.notified(message)) return *notified;
     // A request in the dialog of a call relayed by this participating function goes on to the other side.
     if (const auto relay = relays_.find(message.dialog_id); relay != relays_.end())
       return relay_request(message, relay->second, !peer.empty());
@@ -878,7 +881,8 @@ bool McServer::token_config_subscribe(const SipMessage &message, SipResponse &re
     if (!subscribed_groups(part.body).empty()) return false;
     const auto configuration = subscribed_configuration(part.body);
     if (configuration.empty()) return false;
-    // A body this server cannot read here (identity hiding needs the CSK the authorisation brings) goes on as before.
+    // A body this server cannot read here goes on as before (one protected for identity hiding was opened with the CSK
+    // of its application/mikey body before, open_hidden_subscription).
     std::string token;
     try {
       token = message_info(message, svc_).access_token;
@@ -1021,7 +1025,7 @@ void McServer::key_subscribe(const SipMessage &message, const User &user, SipRes
   const auto claims = tokens_.verify(info.access_token, svc_);
   if (!claims || claims->value(svc_.id_claim, "") != user.id ||
       (openmcx_token(*claims) && claims->value("mc_client_id", "") != user.client) ||
-      !key_member(group_profile(info.request_uri), user.id)) {
+      !key_member(group_profile(info.request_uri), user.id) || !hiding_csk_owned(message, user.id)) {
     response.status_code = 403;
     return;
   }

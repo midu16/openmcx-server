@@ -554,6 +554,7 @@ Bytes sakke_issue(ByteView secret, ByteView identifier) {
 //------------------------------------------------------------------------------
 // RFC 6508 section 6.1.2: < [a]P + Z, K_(a,T) > = g.
 bool sakke_validate(ByteView public_key, ByteView identifier, ByteView receiver_key) {
+  const ErrorQueueGuard errors;
   try {
     const Parameters parameters;
     const auto receiver_point = decode_subgroup_point(parameters, receiver_key);
@@ -586,6 +587,7 @@ Bytes sakke_encapsulate(ByteView public_key, ByteView identifier, std::span<cons
 std::array<std::uint8_t, sakke_ssv_bytes> sakke_decapsulate(ByteView public_key, ByteView identifier,
                                                             ByteView receiver_key, ByteView encapsulated) {
   require(encapsulated.size() == sakke_encapsulated_bytes, "SAKKE: invalid Encapsulated Data length");
+  const ErrorQueueGuard errors;
   const Parameters parameters;
   const auto received =
       decode_point(parameters.group.get(), encapsulated.first(sakke_point_bytes), parameters.ctx.get());

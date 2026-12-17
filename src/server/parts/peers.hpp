@@ -44,8 +44,8 @@ using PeerMap = std::map<std::string, ServicePeer>;
 keying::KeyMessage configured_spk(const Json &spk, const std::string &name);
 
 //------------------------------------------------------------------------------
-// A peer from the configuration's "servers" entry.
-ServicePeer configured_peer(const std::string &name, const Json &entry, bool disable_tls);
+// A peer from the configuration's "servers" entry; mcvideo: of an MCVideo server (the CS-ID under the SPK).
+ServicePeer configured_peer(const std::string &name, const Json &entry, bool disable_tls, bool mcvideo = false);
 
 //------------------------------------------------------------------------------
 // Helper: the IPv4 address a host name resolves to, or empty when it does not resolve.

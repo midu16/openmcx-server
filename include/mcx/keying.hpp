@@ -10,6 +10,8 @@
 // RFC 6043, RFC 6509, RFC 6507, RFC 6508.
 #pragma once
 
+#include <openssl/crypto.h>
+
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -101,6 +103,14 @@ struct KeyMessage {
   std::uint32_t csb_id = 0;
   std::uint64_t ntp_seconds = 0;
   std::optional<KeyProperties> properties;
+
+  // TS 33.180 clause 5.11: "securely deleted": every copy wipes its key when it goes.
+  KeyMessage() = default;
+  KeyMessage(const KeyMessage &) = default;
+  KeyMessage &operator=(const KeyMessage &) = default;
+  KeyMessage(KeyMessage &&) noexcept = default;
+  KeyMessage &operator=(KeyMessage &&) noexcept = default;
+  ~KeyMessage() { OPENSSL_cleanse(key.data(), key.size()); }
 };
 
 //------------------------------------------------------------------------------

@@ -128,7 +128,10 @@ flowchart LR
   interface and compare entity tags (`McServer::docsub_tick`, `src/server/group_documents.cpp`,
   `src/server/configuration.cpp`); the MCPTT server is the SIP front (subscription proxy function) of the GMS and CMS
   for the clients' `xcap-diff` subscriptions, and for the MCS servers' subscriptions to group documents (TS 24.481
-  clause 6.3.13.2.2) and to their service configuration documents (TS 24.484 clause 6.3.13.3.2.4).
+  clause 6.3.13.2.2) and to their service configuration documents (TS 24.484 clause 6.3.13.3.2.4). The MCData and
+  MCVideo servers (`<service>.group_subscription_uri`, the PSI of that function) each keep one group document
+  subscription whose list grows as they read groups and shrinks when a document is removed, changed and refreshed by
+  a re-SUBSCRIBE in its dialog (`GroupDocumentSubscriber`, `src/server/parts/group_document_subscriber.cpp`).
 
 ## 2. Source tree
 
@@ -655,6 +658,12 @@ OpenMCS applies TS 33.180 in four layers. Where each applies in the request pipe
   `csk_replaced_grace_s` (30 s, `receiving_csk`). The labs `csk-renewal` and `csk-renewal-integrity` run with a
   two-minute key period (the KMS's `security.kms_key_period_seconds`, fixture flag `--kms-key-period`) and cover the
   three services.
+- **Access token of the key client.** The user's `KeyClient` fetches its identity keys again at the end of the key
+  period; a client gives it each renewed access token (`KeyClient::set_access_token`, TS 33.180 annex B.12). The lab
+  `token-key-renewal` ends a key period after the first tokens have expired, with transport keys.
+- **SPK and CS-ID.** Floor control between servers under the SPK uses CS-ID 6, transmission control CS-ID 8 (TS 33.180
+  clauses 9.4.5 and 9.4.6, table E.1.3-1; `configured_peer`). The MCVideo servers of a split system are updated
+  together: one with CS-ID 6 for MCVideo, as before 2026-12-14, does not open the other's packets.
 - **Wire profile.** TS 33.180 annex E.6 leaves the Key Parameters IEI unassigned; the protected labs use an explicitly
   configured value (`--key-parameters-iei 0x79` in `tools/regress.py`). See the [limitations](LIMITATIONS.md).
 
@@ -748,8 +757,10 @@ then reads:
   The floor granted in a group session whose served participants listen to a bearer's general purpose subchannel
   maps the conversation to a subchannel of the bearer's pool (Map Group To Bearer every T16; the media once over
   the subchannel for the participants that reported listening for the session; Unmap Group To Bearer after T15 of
-  silence, every T17 up to C17; TS 24.380 clause 10.2); `t15_ms` (30000), `t16_ms` (500), `t17_ms` (200) and `c17`
-  (3) set the timers. The BM-SC and the radio are emulated: each subchannel is an IPv4 host group on the media
+  silence, every T17 up to C17; TS 24.380 clause 10.2); T15 (30 s), T16 (500 ms), T17 (200 ms) and C17 (3) are
+  those of the `<fc-timers-counters>` of the MCPTT service configuration document (TS 24.484 clause 8.4.2.7, the
+  site's `service_config.mcptt.fc_timers_counters` `t15`, `t16`, `t17`, `c17`), MCVideo T300, T301 and T303 those of
+  its `<tc-timers-counters-R15>`; a changed document applies from the next timer start. The BM-SC and the radio are emulated: each subchannel is an IPv4 host group on the media
   network. Floor Taken and Floor Idle (MCVideo: Transmission Idle, Media Transmission Notification) to listeners
   go once over the subchannel with the server's SSRC and acknowledgement bit '0' (`McServer::mbms_control`; TS 24.380
   clauses 10.2.3.2 and 10.2.3.3). `mscck` (false) puts an MSCCK in the announcement's "a=key-mgmt" and sends the
@@ -814,7 +825,7 @@ a notification arriving later is refused 403 with warning 216, TS 24.282 clause 
 |---|---|---|
 | Group document (TS 24.481 clause 7.2) | the document over XCAP, `GET <common.gms>/xcap-root/org.openmobilealliance.groups/global/byGroupID/<group ID>` with the server's service URI in `X-3GPP-Asserted-Identity` (`group_document_response`), read by `parse_group_document` (`McServer::group_profile`, with regroups merged). The control command `group-document <group ID>` logs what the server takes from it (event `group_document_read`) | on each request that needs it, and polled for document subscriptions |
 | User profile | MCPTT: Diameter pull from `mcx-user-db` at service authorisation; all services: CMS `GET /internal/user?<id>=` (`McServer::user_profile`) for rulesets | on each request that needs it |
-| Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/<name>` with the server's credentials (`service-config.xml`, `mcvideo-service-config.xml` or `mcdata-service-config.xml`; TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
+| Service configuration (TS 24.484 clauses 8.4, 9.4 and 10.4: Resource-Priority values, signalling protection, floor timers and queue, file availability) | the document over XCAP, `GET <common.cms>/xcap-root/org.3gpp.<service>.service-config/global/<name>` with the server's credentials (`service-config.xml`, `mcvideo-service-config.xml` or `mcdata-service-config.xml`; TS 24.484 clause 6.3.3.2.3, `ServiceConfigClient` in `src/server/parts/service_config_client.cpp`, values by `service_config_values`) | with `<service>.cms_psi` (MCVideo and MCData servers): at each NOTIFY of the server's `xcap-diff` subscription to `<cms_psi>;auid=org.3gpp.<service>.service-config` (clause 6.3.13.2.3; refreshed in its dialog at four fifths of the hour granted, to the same URI: the MCPTT server's Contact in that dialog); otherwise, and while no subscription stands, every `<service>.configuration_poll_ms` (5 s), conditional on the last entity tag; every 2 s until the first document. A failure keeps the last known values; until the first document nothing whose protection is unknown is sent |
 | IdMS's keys, for the access tokens | the JWKS of the issuer's discovery document (`AccessTokens`, over HTTPS trusting `tls.ca_file` and the system's CAs, `HttpTrust::configured_and_system`) | at the first access token, then for a token of a new key |
 | Keys | KMS (`provision_server_keys`: the annex D.2 requests with the access token of the server's key management client, `security.key_client`, from the IdMS's client credentials grant) and GMS (GKTP documents) | at start, at a new key period and per key subscription |
 

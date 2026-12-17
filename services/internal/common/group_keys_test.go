@@ -30,7 +30,7 @@ func TestGroupKeyAccessPersistenceAndRotation(test *testing.T) {
 	var kmsRequests atomic.Int32
 	kms := testKeyServer(test, &kmsRequests)
 	defer kms.Close()
-	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"}, Users: []User{{MCPTTID: "sip:alice@example.org", MCVideoID: "sip:alice.video@example.org"}, {MCPTTID: "sip:bob@example.org", MCVideoID: "sip:bob.video@example.org"}}, Groups: []Group{{ID: "sip:group@example.org", Members: []string{"sip:alice@example.org"}, ProtectMedia: true, MCVideo: &GroupMCVideo{Members: []string{"sip:alice.video@example.org"}}}}}}
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"}, Users: []User{{MCPTTID: "sip:alice@example.org", MCVideoID: "sip:alice.video@example.org"}, {MCPTTID: "sip:bob@example.org", MCVideoID: "sip:bob.video@example.org"}}, Groups: []Group{{ID: "sip:group@example.org", Members: []string{"sip:alice@example.org"}, ProtectMedia: true, MCVideo: &GroupMCVideo{Members: []string{"sip:alice.video@example.org"}}}}}}
 	var operations []map[string]any
 	svc.keyTool = func(in map[string]any) (json.RawMessage, error) {
 		operations = append(operations, in)
@@ -41,17 +41,17 @@ func TestGroupKeyAccessPersistenceAndRotation(test *testing.T) {
 		request := httptest.NewRequest("GET", "/internal/gktp?group_id=sip%3Agroup%40example.org&user_id="+user, nil)
 		if len(knownKey) > 0 {
 			query := request.URL.Query()
-			query.Set("known_key_id", strconv.FormatUint(uint64(knownKey[0]), 10))
+			query.Set("known_document_id", strconv.FormatUint(uint64(knownKey[0]), 10))
 			request.URL.RawQuery = query.Encode()
 		}
 		if auth {
-			request.SetBasicAuth("server", "secret")
+			asNetworkEntity(request, "server", "secret", "sip:mcptt@example.org")
 		}
 		recorder := httptest.NewRecorder()
 		handler(recorder, request)
 		return recorder
 	}
-	if recorder := call(handler, "sip:alice@example.org", false); recorder.Code != 401 {
+	if recorder := call(handler, "sip:alice@example.org", false); recorder.Code != 403 {
 		test.Fatalf("missing auth = %d", recorder.Code)
 	}
 	if recorder := call(handler, "sip:bob@example.org", true); recorder.Code != 403 {
@@ -142,7 +142,7 @@ func TestGroupKeyForMCVideoMember(test *testing.T) {
 	now := time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)
 	kms := testKeyServer(test, nil)
 	defer kms.Close()
-	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
 		Users:  []User{{MCPTTID: "sip:alice@example.org", MCVideoID: "sip:alice.video@example.org"}, {MCPTTID: "sip:bob@example.org", MCVideoID: "sip:bob.video@example.org"}},
 		Groups: []Group{{ID: "sip:group@example.org", Members: []string{"sip:alice@example.org", "sip:bob@example.org"}, ProtectMedia: true, MCVideo: &GroupMCVideo{Members: []string{"sip:alice.video@example.org"}}}}}}
 	var recipients []any
@@ -153,7 +153,7 @@ func TestGroupKeyForMCVideoMember(test *testing.T) {
 	handler := newGroupKeyHandler(svc, kms.Client(), time.Hour)
 	for user, want := range map[string]int{"sip:alice.video@example.org": 200, "sip:bob.video@example.org": 403} {
 		request := httptest.NewRequest("GET", "/internal/gktp?group_id=sip%3Agroup%40example.org&user_id="+user, nil)
-		request.SetBasicAuth("server", "secret")
+		asNetworkEntity(request, "server", "secret", "sip:mcptt@example.org")
 		recorder := httptest.NewRecorder()
 		handler(recorder, request)
 		if recorder.Code != want {
@@ -173,7 +173,7 @@ func TestGroupKeyForGroupBroadcastSubordinateMember(test *testing.T) {
 	now := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 	kms := testKeyServer(test, nil)
 	defer kms.Close()
-	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
 		Users: []User{{MCPTTID: "sip:alice@example.org"}, {MCPTTID: "sip:bob@example.org"}, {MCPTTID: "sip:carol@example.org"}, {MCPTTID: "sip:dave@example.org"}},
 		Groups: []Group{
 			{ID: "sip:first@example.org", Members: []string{"sip:alice@example.org", "sip:bob@example.org"}, ProtectMedia: true},
@@ -186,7 +186,7 @@ func TestGroupKeyForGroupBroadcastSubordinateMember(test *testing.T) {
 	handler := newGroupKeyHandler(svc, kms.Client(), time.Hour)
 	for user, want := range map[string]int{"sip:alice@example.org": 200, "sip:bob@example.org": 200, "sip:carol@example.org": 200, "sip:dave@example.org": 403} {
 		request := httptest.NewRequest("GET", "/internal/gktp?group_id=sip%3Aall%40example.org&user_id="+url.QueryEscape(user), nil)
-		request.SetBasicAuth("server", "secret")
+		asNetworkEntity(request, "server", "secret", "sip:mcptt@example.org")
 		recorder := httptest.NewRecorder()
 		handler(recorder, request)
 		if recorder.Code != want {
@@ -203,7 +203,7 @@ func TestGroupKeyForTemporaryGroupMCVideoMember(test *testing.T) {
 	now := time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)
 	kms := testKeyServer(test, nil)
 	defer kms.Close()
-	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
 		Users: []User{{MCPTTID: "sip:alice@example.org", MCVideoID: "sip:alice.video@example.org"},
 			{MCPTTID: "sip:bob@example.org", MCVideoID: "sip:bob.video@example.org"},
 			{MCPTTID: "sip:carol@example.org", MCVideoID: "sip:carol.video@example.org"}},
@@ -218,7 +218,7 @@ func TestGroupKeyForTemporaryGroupMCVideoMember(test *testing.T) {
 	for user, want := range map[string]int{"sip:alice.video@example.org": 200, "sip:bob.video@example.org": 200,
 		"sip:carol.video@example.org": 403, "sip:alice@example.org": 200} {
 		request := httptest.NewRequest("GET", "/internal/gktp?group_id=sip%3At%40example.org&user_id="+url.QueryEscape(user), nil)
-		request.SetBasicAuth("server", "secret")
+		asNetworkEntity(request, "server", "secret", "sip:mcptt@example.org")
 		recorder := httptest.NewRecorder()
 		handler(recorder, request)
 		if recorder.Code != want {
@@ -231,6 +231,100 @@ func TestGroupKeyForTemporaryGroupMCVideoMember(test *testing.T) {
 }
 
 // ------------------------------------------------------------------------------
+// TS 24.481 clauses 7.7.2 (p6 b)) and 7.7.8 with TS 33.180 clause 7.3.3.2: while a group is a constituent group of a
+// temporary group with protected media, its GKTP document carries the temporary group's GMK (the one the temporary
+// group's own GKTP document carries) in an <on-network-regrouped-GKTPs> for it, to a member of the temporary group;
+// the document identifier changes with it, so that a poll with the former one gets the new document. Without the
+// regroup (or with the temporary group unprotected) only the group's own GMK; no MKFC is ever made (TS 33.180 annex
+// H.1).
+func TestGroupKeyRegroupedGKTPs(test *testing.T) {
+	now := time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)
+	kms := testKeyServer(test, nil)
+	defer kms.Close()
+	temporary := Group{ID: "sip:t@example.org", ProtectMedia: true, TemporaryConstituents: []string{"sip:a@example.org", "sip:b@example.org"}}
+	constituent := Group{ID: "sip:a@example.org", Members: []string{"sip:alice@example.org"}, ProtectMedia: true}
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient}, Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"},
+		Users:  []User{{MCPTTID: "sip:alice@example.org"}, {MCPTTID: "sip:bob@example.org"}},
+		Groups: []Group{constituent, {ID: "sip:b@example.org", Members: []string{"sip:bob@example.org"}, ProtectMedia: true}, temporary}}}
+	var operations []map[string]any
+	svc.keyTool = func(in map[string]any) (json.RawMessage, error) {
+		operations = append(operations, in)
+		return json.RawMessage(`{"document":"<group>encrypted-recipient-payload</group>"}`), nil
+	}
+	handler := newGroupKeyHandler(svc, kms.Client(), time.Hour)
+	ask := func(group string, known uint32) (int, map[string]any) {
+		target := "/internal/gktp?group_id=" + url.QueryEscape(group) + "&user_id=sip%3Aalice%40example.org"
+		if known != 0 {
+			target += "&known_document_id=" + strconv.FormatUint(uint64(known), 10)
+		}
+		request := httptest.NewRequest("GET", target, nil)
+		asNetworkEntity(request, "server", "secret", "sip:mcptt@example.org")
+		recorder := httptest.NewRecorder()
+		handler(recorder, request)
+		var body map[string]any
+		_ = json.Unmarshal(recorder.Body.Bytes(), &body)
+		return recorder.Code, body
+	}
+	code, plain := ask("sip:a@example.org", 0)
+	if code != 200 || operations[0]["regrouped"] != nil || plain["document_id"] != plain["key_id"] {
+		test.Fatalf("not regrouped = %d %v %v", code, plain, operations[0]["regrouped"])
+	}
+	// The regroup marks the constituent group (<on-network-regrouped>).
+	svc.cfg.Groups[0].RegroupedBy = regroupMark(temporary, "sip:alice@example.org")
+	code, regrouped := ask("sip:a@example.org", uint32(plain["document_id"].(float64)))
+	if code != 200 || regrouped["key_id"] != plain["key_id"] || regrouped["document_id"] == plain["document_id"] {
+		test.Fatalf("regrouped = %d %v", code, regrouped)
+	}
+	entries, _ := operations[1]["regrouped"].([]map[string]any)
+	if len(entries) != 1 || entries[0]["group_id"] != "sip:t@example.org" || operations[1]["group_id"] != "sip:a@example.org" {
+		test.Fatalf("regrouped GKTPs = %v", operations[1]["regrouped"])
+	}
+	if _, has := operations[1]["mkfc"]; has {
+		test.Fatal("an MKFC was made")
+	}
+	if code, _ := ask("sip:a@example.org", uint32(regrouped["document_id"].(float64))); code != http.StatusNotModified {
+		test.Fatalf("unchanged regrouped poll = %d", code)
+	}
+	// The temporary group's own GKTP document carries the same GMK.
+	if code, _ := ask("sip:t@example.org", 0); code != 200 || operations[2]["key_hex"] != entries[0]["key_hex"] || operations[2]["csb_id"] != entries[0]["csb_id"] {
+		test.Fatalf("temporary group GMK = %d %v", code, operations[2])
+	}
+	// A temporary group without protected media: no regrouped GKTP.
+	svc.cfg.Groups[2].ProtectMedia = false
+	if code, body := ask("sip:a@example.org", 0); code != 200 || operations[3]["regrouped"] != nil || body["document_id"] != body["key_id"] {
+		test.Fatalf("unprotected temporary group = %d %v", code, operations[3]["regrouped"])
+	}
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.481 clause 7.7.11 c), d): the GMK of a group with protected media is generated when its group document is
+// created (an XCAP PUT, a provisioning, the GMS starting with configured groups), before any request for it, and
+// kept by the first request; a group without protected media gets none.
+func TestGroupKeyGeneratedAtGroupCreation(test *testing.T) {
+	now := time.Date(2026, 9, 27, 0, 0, 0, 0, time.UTC)
+	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, cfg: Config{
+		Groups: []Group{{ID: "sip:p@example.org", ProtectMedia: true}, {ID: "sip:c@example.org"}}}}
+	svc.generateStartupGroupKeys()
+	path := groupKeyPath(svc.dataDir, "sip:p@example.org")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		test.Fatalf("no GMK at the group's creation: %v", err)
+	}
+	if _, err := os.Stat(groupKeyPath(svc.dataDir, "sip:c@example.org")); !os.IsNotExist(err) {
+		test.Fatal("a GMK for a group without protected media")
+	}
+	var record groupKeyRecord
+	if json.Unmarshal(raw, &record) != nil || record.GroupID != "sip:p@example.org" {
+		test.Fatalf("GMK record %s", raw)
+	}
+	group, _ := svc.group("sip:p@example.org")
+	epoch, err := groupKeyEpoch(svc.dataDir, group, uint64(now.Add(time.Minute).Unix()), groupKeyLifetime)
+	if err != nil || epoch.ID != record.ID || epoch.Key != record.Key {
+		test.Fatalf("the first request replaced the GMK made at creation: %v", err)
+	}
+}
+
+// ------------------------------------------------------------------------------
 // TS 33.180 clause 5.7.2: GKTP requests may come at once; the KMS client made by the first is shared without a
 // data race (run with -race).
 func TestGroupKeyRequestsShareKMSClient(test *testing.T) {
@@ -238,7 +332,7 @@ func TestGroupKeyRequestsShareKMSClient(test *testing.T) {
 	kms := testKeyServer(test, nil)
 	defer kms.Close()
 	svc := &service{dataDir: test.TempDir(), now: func() time.Time { return now }, gmsKMSClient: kms.Client(),
-		cfg: Config{ServerClientID: "server", ServerSecret: "secret", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient},
+		cfg: Config{ServerClientID: "server", ServerSecret: "secret", ServiceURI: "sip:mcptt@example.org", Issuer: kms.URL, KeyClients: []KeyClient{testGMSKeyClient},
 			Endpoints: Endpoints{KMS: kms.URL, GMS: "https://gms.example.org"}, Users: []User{{MCPTTID: "sip:alice@example.org"}},
 			Groups: []Group{{ID: "sip:group@example.org", Members: []string{"sip:alice@example.org"}, ProtectMedia: true}}}}
 	svc.keyTool = func(map[string]any) (json.RawMessage, error) {
@@ -247,7 +341,7 @@ func TestGroupKeyRequestsShareKMSClient(test *testing.T) {
 	handler := newGroupKeyHandler(svc, nil, time.Hour)
 	request := func(group string) int {
 		httpRequest := httptest.NewRequest("GET", "/internal/gktp?group_id="+url.QueryEscape(group)+"&user_id=sip%3Aalice%40example.org", nil)
-		httpRequest.SetBasicAuth("server", "secret")
+		asNetworkEntity(httpRequest, "server", "secret", "sip:mcptt@example.org")
 		recorder := httptest.NewRecorder()
 		handler(recorder, httpRequest)
 		return recorder.Code

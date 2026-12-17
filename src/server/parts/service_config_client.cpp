@@ -11,6 +11,8 @@
 
 #include "request_values.hpp"
 
+#include <type_traits>
+
 namespace mcx {
 namespace {
 // The subscription's duration asked for (RFC 6665 section 4.1.2.1), refreshed at four fifths of the duration granted.
@@ -83,6 +85,71 @@ Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
     if (availability.default_s) out["default_file_availability_s"] = *availability.default_s;
     out["max_file_availability_s"] = availability.max_s.value_or(max_expires_s);
   }
+  return out;
+}
+
+//------------------------------------------------------------------------------
+FloorArbitratorOptions floor_arbitrator_options(std::string_view service, const Json &settings,
+                                                const Json &service_config) {
+  const auto call_settings = [&] { return service_config.value("call_settings", Json::object()); };
+  FloorArbitratorOptions options;
+  if (service == "mcptt") {
+    // TS 24.380 clause 11 with TS 24.484 clause 8.4: <transmit-time>/<time-limit> (T2), <floor-control-queue> and
+    // <fc-timers-counters> of the MCPTT service configuration document.
+    const auto timers = service_config.value("fc_timers_counters", Json::object());
+    options.max_talk_ms = service_config.value("transmit_time_limit_ms", 30000u);
+    options.media_idle_ms = timers.value("t1", 4000u);
+    options.revoke_grace_ms = timers.value("t3", 3000u);
+    options.revoke_retry_ms = timers.value("t8", 1000u);
+    options.grant_retry_ms = timers.value("t20", 1000u);
+    options.max_grant_transmissions = timers.value("c20", 3u);
+    options.idle_retry_ms = timers.value("t7", 1000u);
+    options.max_idle_transmissions = timers.value("c7", 10u);
+    options.queue_enabled = service_config.value("floor_queue", false);
+    options.queue_depth = service_config.value("floor_queue_depth", 1u);
+    return options;
+  }
+  // MCVideo transmission control (TS 24.581): the MCVideo server's settings.
+  options.max_talk_ms = settings.value("max_talk_ms", 30000u);
+  options.media_idle_ms = settings.value("floor_media_idle_ms", 4000u);
+  options.revoke_grace_ms = settings.value("floor_revoke_grace_ms", 3000u);
+  options.revoke_retry_ms = settings.value("floor_revoke_retry_ms", 1000u);
+  options.grant_retry_ms = settings.value("floor_grant_retry_ms", 1000u);
+  options.max_grant_transmissions = settings.value("floor_grant_transmissions", 3u);
+  options.idle_retry_ms = settings.value("floor_idle_retry_ms", 0u);
+  options.max_idle_transmissions = settings.value("floor_idle_transmissions", 10u);
+  options.queue_enabled = settings.value("floor_queue", false);
+  options.queue_depth = settings.value("floor_queue_depth", 253u);
+  // TS 24.581 clause 11.1.3: T2, T3 and T4 and their counters as the MCVideo service configuration document sets them.
+  const auto timers = call_settings().value("transmission_timers", Json::object());
+  options.revoke_retry_ms = timers.value("t3", options.revoke_retry_ms);
+  options.grant_retry_ms = timers.value("t4", options.grant_retry_ms);
+  options.max_grant_transmissions = timers.value("c4", options.max_grant_transmissions);
+  options.idle_retry_ms = timers.value("t2", options.idle_retry_ms);
+  options.max_idle_transmissions = timers.value("c2", options.max_idle_transmissions);
+  return options;
+}
+
+//------------------------------------------------------------------------------
+MbmsTimers mbms_timers(std::string_view service, const Json &service_config) {
+  MbmsTimers out;
+  const auto take = [](const Json &values, const char *name, auto &value) {
+    const auto set = values.value(name, std::remove_reference_t<decltype(value)>{0});
+    if (set) value = set;
+  };
+  if (service == "mcptt") {
+    const auto timers = service_config.value("fc_timers_counters", Json::object());
+    take(timers, "t15", out.t15);
+    take(timers, "t16", out.t16);
+    take(timers, "t17", out.t17);
+    take(timers, "c17", out.c17);
+    return out;
+  }
+  const auto timers =
+      service_config.value("call_settings", Json::object()).value("transmission_timers", Json::object());
+  take(timers, "t300", out.t15);
+  take(timers, "t301", out.t16);
+  take(timers, "t303", out.t17);
   return out;
 }
 

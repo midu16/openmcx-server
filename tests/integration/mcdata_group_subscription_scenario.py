@@ -60,7 +60,9 @@ def main():
 
     # ------------------------------------------------------------------------------
     def counter(name):
-        """One group document counter of the MCData server."""
+        """One group document counter of the MCData server (its subscription's notifies among them)."""
+        if name == 'notifies':
+            return (documents().get('subscription') or {}).get(name, 0)
         return (documents().get('counters') or {}).get(name, 0)
 
     # ------------------------------------------------------------------------------
@@ -117,7 +119,7 @@ def main():
         sds('first')
         wait(
             'MCS-01 the MCData server subscribes to the group document',
-            lambda: (documents().get('subscriptions') or {}).get(group) is True,
+            lambda: group in ((documents().get('subscription') or {}).get('groups') or []),
         )
         wait(
             'MCS-01 the MCPTT server accepted the MCData server\'s subscription and notified the full state',

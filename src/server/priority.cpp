@@ -41,8 +41,13 @@ std::string McServer::service_request_refusal(const User &user, const McpttInfo 
                ? std::string{}
                : warn(Warning::remote_group_call_not_authorised);
   const auto found = needed.find(type);
-  return found == needed.end() || private_policy_flag(rules, found->second.first) ? std::string{}
-                                                                                  : warn(found->second.second);
+  if (found != needed.end() && !private_policy_flag(rules, found->second.first)) return warn(found->second.second);
+  // TS 24.379 clause 11.1.8.3.1 step 5 (TS 24.484 clause 8.3.2.7, <allow-call-transfer-to-any-user>): a target not on
+  // the user's lists of allowed transfer targets.
+  if (type == "transfer-private-call-request" &&
+      !transfer_target_allowed(rules, info.called_party, info.call_to_functional_alias == true))
+    return warn(Warning::transfer_not_authorised);
+  return {};
 }
 
 //------------------------------------------------------------------------------
@@ -601,45 +606,9 @@ void McServer::negotiate_priority(Leg &leg, const Json &profile, std::optional<s
 }
 
 //------------------------------------------------------------------------------
-// Helper: the floor arbitration options from the service configuration.
+// Helper: the floor arbitration options from the service configuration (floor_arbitrator_options).
 FloorArbitratorOptions McServer::floor_options() const {
-  const auto &settings = cfg_.at(svc_.name);
-  FloorArbitratorOptions options;
-  if (std::string_view(svc_.name) == "mcptt") {
-    // TS 24.380 clause 11 with TS 24.484 clause 8.4: <transmit-time>/<time-limit> (T2), <floor-control-queue> and
-    // <fc-timers-counters> of the MCPTT service configuration document.
-    const auto timers = service_config_.value("fc_timers_counters", Json::object());
-    options.max_talk_ms = service_config_.value("transmit_time_limit_ms", 30000u);
-    options.media_idle_ms = timers.value("t1", 4000u);
-    options.revoke_grace_ms = timers.value("t3", 3000u);
-    options.revoke_retry_ms = timers.value("t8", 1000u);
-    options.grant_retry_ms = timers.value("t20", 1000u);
-    options.max_grant_transmissions = timers.value("c20", 3u);
-    options.idle_retry_ms = timers.value("t7", 1000u);
-    options.max_idle_transmissions = timers.value("c7", 10u);
-    options.queue_enabled = service_config_.value("floor_queue", false);
-    options.queue_depth = service_config_.value("floor_queue_depth", 1u);
-    return options;
-  }
-  // MCVideo transmission control (TS 24.581): the MCVideo server's settings.
-  options.max_talk_ms = settings.value("max_talk_ms", 30000u);
-  options.media_idle_ms = settings.value("floor_media_idle_ms", 4000u);
-  options.revoke_grace_ms = settings.value("floor_revoke_grace_ms", 3000u);
-  options.revoke_retry_ms = settings.value("floor_revoke_retry_ms", 1000u);
-  options.grant_retry_ms = settings.value("floor_grant_retry_ms", 1000u);
-  options.max_grant_transmissions = settings.value("floor_grant_transmissions", 3u);
-  options.idle_retry_ms = settings.value("floor_idle_retry_ms", 0u);
-  options.max_idle_transmissions = settings.value("floor_idle_transmissions", 10u);
-  options.queue_enabled = settings.value("floor_queue", false);
-  options.queue_depth = settings.value("floor_queue_depth", 253u);
-  // TS 24.581 clause 11.1.3: T2, T3 and T4 and their counters as the MCVideo service configuration document sets them.
-  const auto timers = call_settings().value("transmission_timers", Json::object());
-  options.revoke_retry_ms = timers.value("t3", options.revoke_retry_ms);
-  options.grant_retry_ms = timers.value("t4", options.grant_retry_ms);
-  options.max_grant_transmissions = timers.value("c4", options.max_grant_transmissions);
-  options.idle_retry_ms = timers.value("t2", options.idle_retry_ms);
-  options.max_idle_transmissions = timers.value("c2", options.max_idle_transmissions);
-  return options;
+  return floor_arbitrator_options(svc_.name, cfg_.at(svc_.name), service_config_);
 }
 
 } // namespace mcx
