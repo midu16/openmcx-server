@@ -100,6 +100,13 @@ int main() {
       if (kind == "certificate_refused") reported = detail;
     });
     for (const auto &c : cases) {
+      // A platform whose crypto policy refuses SHA-1 signatures (CentOS Stream 10, RHEL 9 and later by default) cannot
+      // make the SHA-1 certificate; it verifies no SHA-1 signature either.
+      if (c.digest == "sha1" && std::system(("cd " + dir + " && openssl req -x509 -sha1 -key ca.key -subj /CN=t -days 1"
+                                               " -out sha1-probe.crt >/dev/null 2>&1").c_str()) != 0) {
+        std::cout << "skipped: " << c.name << ", the platform's crypto policy refuses SHA-1 signatures\n";
+        continue;
+      }
       run(dir, "openssl genpkey " + c.key + " -out " + c.name + ".key && openssl req -new -key " + c.name +
                    ".key -subj '/O=OpenMCS test/CN=profile.test' -out server.csr && printf '%s\\n'"
                    " subjectAltName=DNS:profile.test extendedKeyUsage=serverAuth '" + c.usage + "' '" + c.point +

@@ -74,7 +74,9 @@ digests they leave, so a pinned digest stops resolving after a while: pin the ta
 (`docker buildx imagetools inspect quay.io/centos/centos:stream10`, and `stream10-minimal`) in both places.
 
 The default crypto policy of CentOS Stream 10 refuses SHA-1 signatures, so `test_http_crl` skips its SHA-1 CRL case
-there (it says so); the platform verifies no SHA-1 signature either.
+and `test_certificate_profile` its SHA-1 certificate case there (they say so); the platform verifies no SHA-1
+signature either. Its OpenSSL (3.5) does not check the trust anchor itself against a CRL, as RFC 5280 path validation
+does not; OpenSSL 3.0 of the Ubuntu images does. `test_http_crl` finds out which and expects the matching result.
 
 ```sh
 docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1-centos -f docker/Dockerfile.centos .

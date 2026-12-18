@@ -61,6 +61,22 @@ void expect_rejected(const char *what, const std::function<void()> &call) {
 }
 
 //------------------------------------------------------------------------------
+// Helper: whether this OpenSSL checks the trust anchor itself against a CRL under X509_V_FLAG_CRL_CHECK_ALL.
+// OpenSSL 3.0 does; later versions (3.5 on CentOS Stream 10) leave the trust anchor out, as RFC 5280 section 6.1
+// path validation does: the self-signed CA alone, with no CRL, then verifies.
+bool checks_trust_anchor_crl(X509 *ca) {
+  OpenSsl<X509_STORE, X509_STORE_free> store(X509_STORE_new(), X509_STORE_free);
+  OpenSsl<X509_STORE_CTX, X509_STORE_CTX_free> context(X509_STORE_CTX_new(), X509_STORE_CTX_free);
+  if (!store || !context || X509_STORE_add_cert(store.get(), ca) != 1 ||
+      X509_STORE_set_flags(store.get(), X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1 ||
+      X509_STORE_CTX_init(context.get(), store.get(), ca, nullptr) != 1)
+    throw std::runtime_error("trust anchor probe");
+  const bool verified = X509_verify_cert(context.get()) == 1;
+  ERR_clear_error();
+  return !verified;
+}
+
+//------------------------------------------------------------------------------
 // Helper: a certificate or key read from a PEM file.
 OpenSsl<X509, X509_free> read_certificate(const std::string &path) {
   std::FILE *file = std::fopen(path.c_str(), "r");
@@ -435,10 +451,15 @@ int main() {
     write(crl_file, make_crl(ca_cert.get(), ca_key.get(), {.this_update_s = -7200, .next_update_s = -3600}));
     if (handshake(context.get(), port)) throw std::runtime_error("TLS context: an expired CRL file was accepted");
     // The expired CRL in the file, the distribution point giving a valid CRL: the server's certificate is covered by
-    // the fetch, but the CA's own, which names no distribution point, still needs a current CRL of the file.
+    // the fetch. Where OpenSSL checks the trust anchor too (3.0), the CA's own certificate, which names no
+    // distribution point, still needs a current CRL of the file; where it does not (3.5), the handshake succeeds.
     fresh(200, to_der(valid));
-    if (handshake(context.get(), port) || point.requests() == fetches)
-      throw std::runtime_error("TLS context: the CA certificate passed without a current CRL in the file");
+    const bool anchor_checked = checks_trust_anchor_crl(ca_cert.get());
+    if (!anchor_checked)
+      std::cout << "the trust anchor is not checked against a CRL by this OpenSSL: the CA's own CRL case expects success\n";
+    if (handshake(context.get(), port) == anchor_checked || point.requests() == fetches)
+      throw std::runtime_error(anchor_checked ? "TLS context: the CA certificate passed without a current CRL in the file"
+                                              : "TLS context: the fetched CRL did not cover the server's certificate");
     // The file gone, the distribution point failing too: reported, and no valid CRL fails the handshake.
     fresh(404, {});
     std::remove(crl_file.c_str());
