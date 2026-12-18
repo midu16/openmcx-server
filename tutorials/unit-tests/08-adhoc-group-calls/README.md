@@ -10,7 +10,8 @@ call ends.
 - requests the server refuses (warnings 185, 189, 187) and a list with nobody reachable;
 - manual answer and decline;
 - adding and removing participants of a running call;
-- an emergency ad hoc call ended by its timer TNG2, and an ordinary one ended by the call timer TNG3.
+- an emergency ad hoc call ended by its timer TNG2, and, once client-a has cleared its emergency state, an ordinary one
+  ended by the call timer TNG3.
 
 A capture of the lab network records every SIP message and every speech and floor control packet, so you can follow
 each call in Wireshark.
@@ -98,7 +99,13 @@ on. It takes about two minutes, most of it the two call timers:
   ok: client-a, client-b and client-c in one ad hoc call (client-c without affiliation)
   ok: client-d, not on the list, is not invited
 ...
-10. The call timer (TNG3, 30 s) ends an ordinary ad hoc call
+10. client-a clears its emergency state; the call timer (TNG3, 30 s) ends an ordinary ad hoc call
+  $ client-a: emergency clear
+  ok: client-a is out of its emergency state
+  $ client-a: adhoc sip:bob.mcptt@mcx.test
+  ok: client-a and client-b in an ordinary ad hoc call
+  $ client-a: ptt /speech/alpha.wav
+  ok: still running after 15 s: TNG2 (12 s) does not end it
   ok: TNG3 ends the call
 11. The capture: captures/08-adhoc-group-calls-run.pcap.gz
 ```
@@ -120,12 +127,12 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 | 7 | `client-b: answer-mode manual`; `client-a: adhoc <bob> <client-c>`; `client-b: answer`, then `reject` | client-b rings while client-a and client-c are already connected, and joins when its user answers. The second time client-b declines (480, warning 110); the server keeps that to itself and the call goes on with the others. |
 | 8 | `client-a: adhoc-modify add <client-c>`, `… remove <bob>`; `client-c: adhoc-modify add <client-d>` | client-a changes the participants with a re-INVITE to the session (clauses 17.2.6.1.1, 17.4.5.1.1): the server invites client-c, then sends client-b a BYE. client-c may not modify the call: 403, warning 190. |
 | 9 | `client-b: adhoc emergency <alice>`; `client-a: adhoc emergency <bob> <client-c>` | client-b may not start an emergency ad hoc call: 403 with `<adhoc-emergency-ind>` false (clause 17.4.2.2 step 3B). client-a's emergency call carries `<adhoc-emergency-ind>` true and `Resource-Priority: mcpttp.15`, and so do the invitations (steps 13, 14A). The server starts TNG2 (12 s) and releases the call when it expires (step 14A b) ii)). |
-| 10 | `client-a: adhoc <bob>`, `client-a: ptt` | An ordinary ad hoc call has the call timer TNG3 (30 s): when it expires, the server releases the call (clause 6.3.8.1 item 5). |
+| 10 | `client-a: emergency clear`; `client-a: adhoc <bob>`, `client-a: ptt` | After step 9 client-a stays in its MCPTT emergency state until its user clears it (annex G.1); while it is set, an ad hoc call it starts is an emergency one (clause 17.2.2.1.1 step 15). The clear sends no signalling. The new call is an ordinary one, without `Resource-Priority: mcpttp.15` or `<adhoc-emergency-ind>`; it is still running after 15 s, past TNG2. It has the call timer TNG3 (30 s): when it expires, the server releases the call (clause 6.3.8.1 item 5). |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/08-adhoc-group-calls-run.pcap.gz`. The folder also holds a reference run,
-[`captures/08-adhoc-group-calls-full.pcap.gz`](captures/08-adhoc-group-calls-full.pcap.gz) (211 KB, 3 810 frames): the frame numbers below and in the call
+[`captures/08-adhoc-group-calls-full.pcap.gz`](captures/08-adhoc-group-calls-full.pcap.gz) (212 KB, 3 852 frames): the frame numbers below and in the call
 flow are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.8.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -155,38 +162,39 @@ One thing Wireshark 4.2 shows in a confusing way: the Floor Deny's Reject Cause 
 
 What to look for, in the reference run:
 
-- **The list call** (frames 602 to 639): client-a's INVITE (609) has `<session-type>adhoc</session-type>`
-  and a `resource-lists` part with bob and client-c, and no group. The server invites bob (615) and client-c
-  (625) with `Answer-Mode: Auto`, an `isfocus` Contact, alice as
+- **The list call** (frames 617 to 655): client-a's INVITE (624) has `<session-type>adhoc</session-type>`
+  and a `resource-lists` part with bob and client-c, and no group. The server invites bob (630) and client-c
+  (640) with `Answer-Mode: Auto`, an `isfocus` Contact, alice as
   `<mcptt-calling-user-id>` and the generated `sip:adhoc-…` as `<mcptt-calling-group-id>`. The 200 to client-a
-  (639) follows bob's 200 (621), with no 180 before it (TS 24.379 clause 17.4.2.2). No INVITE goes to client-d.
-- **Floor control** (frames 731 to 1754): client-a's Floor Request (731), Floor Granted (732),
-  Floor Taken to client-b and client-c (733, 735), client-a's speech from 738 (6.7 s, 337 RTP
-  packets to the server and the same to each listener). client-b's Floor Request (789) gets a Floor Deny
-  (790). client-a's Floor Release (1752) and Floor Idle (1754).
-- **Leave and rejoin** (frames 1763 to 1808): client-b's BYE (1763), then its INVITE to the same session
-  URI (1800), answered 200 (1808).
-- **The initiator alone, then gone** (frames 1875 to 1940): client-b's and client-c's BYEs (1875,
-  1908). The server keeps the call with client-a alone (it repeats Floor Idle every second, T7, TS 24.380 clause
-  6.3.4.3.4) until client-a's BYE (1939).
-- **Refusals** (frames 1978 to 2044): 403 with `Warning: 399 mcptt-server "185 …"` (1982), `"189 …"` (2002),
-  `"187 …"` (2020), and 480 for the unknown user (2041, to client-a 2044), each without an INVITE to anyone.
-- **Manual answer** (frames 2067 to 2223): bob rings (180, 2079); client-c answers (2088) and client-a gets
-  its 200 (2099); bob answers later (2156). client-a's BYE (2216) makes the server end the call for
-  client-c (2221) and bob (2223).
-- **Decline** (frames 2281 to 2414): bob's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
-  (2381) stays at the server; client-a and client-c go on, and client-a's BYE (2409) ends the call
-  (2414, to client-c only).
-- **Modification** (frames 2463 to 2701): client-a's re-INVITE to the session (2549) with an `INVITE` entry for
-  client-c makes the server invite client-c (2554); the next (2633), with a `BYE` entry for bob, makes it
-  send bob a BYE (2638). client-c's attempt (2686) gets 403 with warning 190 (2690).
-- **Emergency ad hoc call** (frames 2744 to 2938): client-b's INVITE with `Resource-Priority: mcpttp.15` (2744) gets
-  403 with `<adhoc-emergency-ind>` false (2748). client-a's (2764) is accepted: the invitations to bob (2769)
-  and client-c (2779) carry `<adhoc-emergency-ind>` true and `mcpttp.15`, and the floor messages the D bit
-  (Floor Indicator "Emergency call"). 12 s after the 200 (2795) the server ends the call (BYE 2938): TNG2.
-- **Call timer** (frames 2997 to 3778): in the reference run client-a is still in its emergency state from step 9,
-  so this call is an emergency ad hoc call too (`Resource-Priority: mcpttp.15`, `<adhoc-emergency-ind>` true, the
-  floor messages with the D bit): 200 at 3020, and the server's BYE 12 s later (3778), by TNG2 rather than TNG3.
+  (655) follows bob's 200 (636), with no 180 before it (TS 24.379 clause 17.4.2.2). No INVITE goes to client-d.
+- **Floor control** (frames 756 to 1779): client-a's Floor Request (756), Floor Granted (757),
+  Floor Taken to client-b and client-c (758, 760), client-a's speech from 763 (6.7 s, 337 RTP
+  packets to the server and the same to each listener). client-b's Floor Request (808) gets a Floor Deny
+  (809). client-a's Floor Release (1777) and Floor Idle (1779).
+- **Leave and rejoin** (frames 1788 to 1833): client-b's BYE (1788), then its INVITE to the same session
+  URI (1825), answered 200 (1833).
+- **The initiator alone, then gone** (frames 1900 to 1967): client-b's and client-c's BYEs (1900,
+  1933). The server keeps the call with client-a alone (it repeats Floor Idle every second, T7, TS 24.380 clause
+  6.3.4.3.4) until client-a's BYE (1966).
+- **Refusals** (frames 2005 to 2071): 403 with `Warning: 399 mcptt-server "185 …"` (2009), `"189 …"` (2029),
+  `"187 …"` (2047), and 480 for the unknown user (2068, to client-a 2071), each without an INVITE to anyone.
+- **Manual answer** (frames 2094 to 2248): bob rings (180, 2106); client-c answers (2115) and client-a gets
+  its 200 (2128); bob answers later (2181). client-a's BYE (2241) makes the server end the call for
+  client-c (2246) and bob (2248).
+- **Decline** (frames 2319 to 2439): bob's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
+  (2406) stays at the server; client-a and client-c go on, and client-a's BYE (2434) ends the call
+  (2439, to client-c only).
+- **Modification** (frames 2488 to 2725): client-a's re-INVITE to the session (2572) with an `INVITE` entry for
+  client-c makes the server invite client-c (2578); the next (2656), with a `BYE` entry for bob, makes it
+  send bob a BYE (2662). client-c's attempt (2710) gets 403 with warning 190 (2714).
+- **Emergency ad hoc call** (frames 2768 to 2961): client-b's INVITE with `Resource-Priority: mcpttp.15` (2768) gets
+  403 with `<adhoc-emergency-ind>` false (2772). client-a's (2788) is accepted: the invitations to bob (2793)
+  and client-c (2803) carry `<adhoc-emergency-ind>` true and `mcpttp.15`, and the floor messages the D bit
+  (Floor Indicator "Emergency call"). 12 s after the 200 (2819) the server ends the call (BYE 2961): TNG2.
+- **Call timer** (frames 3022 to 3826): after `emergency clear` (no message on the network) client-a's INVITE
+  (3022) has no `Resource-Priority` and no `<adhoc-emergency-ind>`; the invitation to bob (3028) and the 200 to
+  client-a (3045) carry `mcpttp.0`, and the floor messages say "Normal call". 30 s after the 200 the server ends the
+  call: BYE to client-a (3821), then to bob (3826). TNG3.
 
 ## 5. Stop or start over
 
@@ -282,14 +290,14 @@ is the message on both legs, client to core and core to server, or the other way
 
 | Message | Frames |
 |---|---|
-| A → S INVITE, session-type adhoc, resource-lists B C | 609, 611 |
-| S → B, S → C INVITE with the ad hoc group | 615, 625 |
-| B → S 200 OK; S → A 200 OK | 621; 639 |
-| A → S Floor Request; Floor Granted; Floor Taken to B and C | 731; 732; 733, 735 |
-| AMR-WB RTP from A | from 738 |
-| B → S BYE; B → S INVITE session URI (rejoin); 200 OK | 1763, 1764; 1800, 1802; 1808 |
-| A → S BYE (the initiator leaves; B and C had left before) | 1939, 1940 |
+| A → S INVITE, session-type adhoc, resource-lists B C | 624, 626 |
+| S → B, S → C INVITE with the ad hoc group | 630, 640 |
+| B → S 200 OK; S → A 200 OK | 636; 655 |
+| A → S Floor Request; Floor Granted; Floor Taken to B and C | 756; 757; 758, 760 |
+| AMR-WB RTP from A | from 763 |
+| B → S BYE; B → S INVITE session URI (rejoin); 200 OK | 1788, 1789; 1825, 1827; 1833 |
+| A → S BYE (the initiator leaves; B and C had left before) | 1966, 1967 |
 
 In this run the clients leave one by one (step 5), so the server's own BYEs to the remaining participants, the last
-part of the diagram, appear in step 7 instead, when client-a leaves a call with bob and client-c in it: frames 2221
-and 2223.
+part of the diagram, appear in step 7 instead, when client-a leaves a call with bob and client-c in it: frames 2246
+and 2248.

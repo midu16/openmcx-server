@@ -136,7 +136,7 @@ wait_for 'call released' "idle('client-a', 'client-b')"
 step '3. Video pull: alice pulls bob'"'"'s video'
 mcx client-a mcvideo-pull "$BOB" auto
 wait_for 'alice and bob in a one-to-one video pull call' "active('client-a', 'one-to-one video pull') and active('client-b', 'one-to-one video pull')"
-wait_for 'bob, the called user, transmits without asking; alice does not' "tx('client-b') and not tx('client-a')"
+wait_for 'bob, the called user, transmits (his client asks at once, he does nothing); alice does not' "tx('client-b') and not tx('client-a')"
 wait_for 'alice decodes bob'"'"'s pictures' "frames('client-a') >= 20 and same('client-b', 'client-a')"
 mcx client-a mcvideo-hangup
 wait_for 'call released' "idle('client-a', 'client-b')"
@@ -190,7 +190,7 @@ wait_for 'the group call ends for all' "idle()"
 step '8. Ambient viewing, remotely initiated: alice views bob, whose client may not end the call'
 mcx client-a mcvideo-ambient "$BOB" remote
 wait_for 'alice views bob (remote-init)' "ambient('client-a', 'client-b', 'remote-init')"
-wait_for 'bob transmits without asking; alice decodes his pictures; she does not transmit' "tx('client-b') and not tx('client-a') and frames('client-a') >= 20 and same('client-b', 'client-a')"
+wait_for 'bob transmits (his client asks at once, he does nothing); alice decodes his pictures; she does not transmit' "tx('client-b') and not tx('client-a') and frames('client-a') >= 20 and same('client-b', 'client-a')"
 wait_for 'alice may release the call, bob may not' "st('client-a').get('mcvideo_ambient_release') is True and st('client-b').get('mcvideo_ambient_release') is False"
 mcx client-b mcvideo-hangup
 wait_for 'bob'"'"'s client refuses to release it' "'ambient viewing call release not allowed' in (st('client-b').get('last_error') or '')" 10

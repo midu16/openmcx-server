@@ -103,7 +103,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 ```
 
 The script sends each command to a client and waits until the clients and the server show its result before going
-on. It takes about two and a half minutes. Where video flows, the receiving client compares the pictures it decodes with the
+on. It takes about a minute and a quarter. Where video flows, the receiving client compares the pictures it decodes with the
 ones the sender encoded, by RTP timestamp, so a step passes only if the video arrived intact:
 
 ```
@@ -134,8 +134,8 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 | 5 | `client-a: mcvideo-emergency on`, `client-c: mcvideo-transmit`, `client-a: mcvideo-transmit`, `mcvideo-end`, `mcvideo-emergency off`, `mcvideo-hangup` | alice raises the emergency in the call (clause 9.2.1.4.7 step 6), and client-c, a normal user, starts to transmit. alice then asks to transmit: a request from a user in the emergency state pre-empts (TS 24.581 clause 6.3.4.4). The server revokes client-c's transmission with cause #4 (pre-empted), client-c ends it, and alice is granted; bob decodes her pictures. alice ends her transmission, cancels the emergency and leaves: under the server's policy the call ends for all, as she started it (clause 6.3.8.1). |
 | 6 | `client-a: mcvideo-private <bob> auto emergency` | An emergency private call (clause 10.2.2): `<emergency-ind>` true and `mcpttp.15`, kept in the INVITE to bob (clause 10.2.2.4.1 step 6). |
 | 7 | `client-a: mcvideo-alert on`, `off` | The emergency alert (clause 11.2.1.1): a SIP MESSAGE with `<alert-ind>` true and alice's location in `application/vnd.3gpp.mcvideo-location-info+xml`. The server answers 200, tells bob, client-c and client-d with the location (clause 11.2.3.1), and then sends alice a receipt with `<alert-ind-rcvd>` true (clause 6.3.3.1.19). The cancellation goes the same way with `<alert-ind>` false (clause 11.2.3.2). |
-| 8 | `client-a: mcvideo-adhoc <bob> <client-c>`, `mcvideo-transmit`, `mcvideo-end`, `client-b: mcvideo-transmit`, `client-a: mcvideo-hangup` | An ad hoc group call with a list (clause 22.2.2.1.1): `<session-type>adhoc` and the two MCVideo IDs in a `resource-lists` body. The server assigns the ad hoc group identity (clause 22.4.2) and names it in `<mcvideo-calling-group-id>` of its INVITEs and of alice's 200 OK; client-d is not invited. The transmission goes round as in a group call. alice, the originator, leaves: an MCVideo ad hoc group call goes on without its initiator (clause 6.3.8.1 item 3 is for pre-arranged group calls), so bob and client-c stay in it; the server revokes bob's transmission at its maximum time (15 s) and releases the call when its maximum duration (60 s) expires (clause 6.3.8.1 item 5). |
-| 9 | `client-a: mcvideo-adhoc criteria affiliated:operations`, `client-d: mcvideo-adhoc <alice>` | The participants by criteria, in `<anyExt><call-participants-criteria>` (clause 22.2.2.1.1 step 12): every user affiliated to `operations` is invited. client-d may not make ad hoc group calls: 403 with warning `185` (clause 22.3.2.1.1); nobody is invited. |
+| 8 | `client-a: mcvideo-adhoc <bob> <client-c>`, `mcvideo-transmit`, `mcvideo-end`, `client-b: mcvideo-transmit`, `client-a: mcvideo-hangup`, `client-b: mcvideo-hangup` | An ad hoc group call with a list (clause 22.2.2.1.1): `<session-type>adhoc` and the two MCVideo IDs in a `resource-lists` body. The server assigns the ad hoc group identity (clause 22.4.2) and names it in `<mcvideo-calling-group-id>` of its INVITEs and of alice's 200 OK; client-d is not invited. The transmission goes round as in a group call. alice, the originator, leaves: an MCVideo ad hoc group call goes on without its initiator (clause 6.3.8.1 item 3 is for pre-arranged group calls), so bob and client-c stay in it, and bob goes on transmitting. Then bob leaves: client-c is alone and the server ends the call (clause 6.3.8.1). |
+| 9 | `client-a: mcvideo-adhoc criteria affiliated:operations`, `mcvideo-hangup`, `client-b`, `client-c: mcvideo-hangup`, `client-d: mcvideo-adhoc <alice>` | The participants by criteria, in `<anyExt><call-participants-criteria>` (clause 22.2.2.1.1 step 12): every user affiliated to `operations` is invited. alice leaves, and the call goes on for the other three until they leave: after bob and client-c, client-d is alone and the server ends the call. client-d may not make ad hoc group calls: 403 with warning `185` (clause 22.3.2.1.1); nobody is invited. |
 | 10 | `client-a: mcvideo-adhoc-alert affiliated:operations`, `cancel`; `client-b: mcvideo-adhoc-alert …` | The ad hoc group emergency alert (clause 12.1A.1.1): a SIP MESSAGE with `<adhoc-alert-ind>` true, the criteria and alice's location. The server creates an ad hoc group for it, tells the users meeting the criteria, and sends alice a receipt with `<adhoc-alert-ind-rcvd>` true (clause 12.1A.3.1). alice cancels it (clause 12.1A.3.2): the users are told, and after the 200 OK the server sends alice a receipt with `<adhoc-alert-ind>` false, `<adhoc-alert-ind-rcvd>` true and her `<mcvideo-client-id>` (clause 12.1A.3.2 step 4 g)); her client stays cancel pending (AH-MEA 4) until it arrives. bob may not raise one: his MCVideo user profile has no `<allow-activate-adhoc-group-emergency-alert>`, so his client refuses it and sends nothing (clause 6.2.8.1.27); the server would answer 403 with `<adhoc-alert-ind>` false. |
 | 11 | `client-b: mcvideo-regroup create …`, `client-a: mcvideo-regroup create <video-rg1> <video-regroup> groups operations,video-closed` | bob has no `<allow-regroup>`: 403 with warning `160` (clause 21.2.2.2). alice's request is accepted (clause 21.2.3.1): 200, and every affiliated member of both groups is told with a SIP MESSAGE (clause 21.2.2.4): a multipart body with a copy of alice's `application/vnd.3gpp.mcvideo-info+xml` body first, then the regroup body, and both Accept-Contact header fields of her request (step 3 b) and d)). Each member told is affiliated with the regroup (step 3 h)). |
 | 12 | `client-a: mcvideo-call group=<video-rg1>`, `mcvideo-transmit`, `mcvideo-hangup` | The notice made every member affiliated with the regroup (clause 21.2.1.3 step 4), so nobody sends an affiliation request for it. alice's call names the group she calls from, `operations`, in `<associated-group-id>` (clause 9.2.1.2.1.1 step 14 d) i)). The server invites the members of both groups; each INVITE names the regroup in `<mcvideo-calling-group-id>` and the member's constituent group in `<associated-group-id>` (clause 6.3.4.1.2 steps 6a and 6b). Her video reaches client-c. |
@@ -145,7 +145,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/19-mcvideo-emergency-adhoc-regroup-run.pcap.gz`. The folder also holds a
-reference run, [`captures/19-mcvideo-emergency-adhoc-regroup-full.pcap.gz`](captures/19-mcvideo-emergency-adhoc-regroup-full.pcap.gz) (296 KB, 3 318 frames): the frame
+reference run, [`captures/19-mcvideo-emergency-adhoc-regroup-full.pcap.gz`](captures/19-mcvideo-emergency-adhoc-regroup-full.pcap.gz) (262 KB, 2 971 frames): the frame
 numbers below and in the call flows are those of the reference. Wireshark opens the compressed file directly (or
 `gunzip` it first).
 
@@ -182,69 +182,69 @@ Useful display filters:
 
 What to look for, in the reference run:
 
-- **Emergency group call** (frames 720 to 761): alice's INVITE (720) with `Resource-Priority: mcpttp.15`,
-  `<emergency-ind>` true and `<alert-ind>` false. The server's INVITEs to bob (726), client-c (736)
-  and client-d (744) carry the same priority and indication; alice's 200 OK (761) too.
-- **Cancellation** (frames 892 to 909): alice's re-INVITE (892) with `<emergency-ind>` false and
-  `mcpttp.0`, the 200 OK (897), and the server's re-INVITEs to bob (902), client-c (905) and
-  client-d (909).
-- **Refused upgrade** (frames 948 to 955): client-c's re-INVITE (948) at `mcpttp.15`; the 403 (952,
-  to client-c 955) with `<emergency-ind>` false and `<alert-ind>` false. No re-INVITE goes to the others.
-- **Imminent peril** (frames 967 to 1038): bob's re-INVITE (967) with `<imminentperil-ind>` true and
-  `mcpttp.10`, the re-INVITEs to alice (973), client-c (978) and client-d (981); bob's
-  re-INVITE back to `mcpttp.0` (1018) and its re-INVITEs (1026 to 1038).
-- **Pre-emption** (frames 1071 to 1321): alice's emergency re-INVITE (1071) and the server's re-INVITEs
-  (1079 to 1090); client-c's Transmission Request (`MCV0` 0, 1118) and Granted (1119).
-  alice's Transmission Request (1163) makes the server revoke client-c (`MCV1` 4, 1164); client-c ends its
-  transmission (`MCV2` 0, 1166), the server tells alice (1168), bob (1170) and client-d (1173) that it has
-  ended (`MCV1` 14), and only then is alice granted (1169). Her video reaches the server
-  (1175) and bob (1180). alice's cancellation (1262) and her BYE (1312), then the server's BYEs to bob
-  (1321), client-d (1316) and client-c (1319).
-- **Emergency private call** (frames 1405 to 1439): alice's INVITE (1405) with `<session-type>private`,
-  `<emergency-ind>` true and `mcpttp.15`; the server's INVITE to bob (1411) keeps both.
-- **Emergency alert** (frames 1458 to 1531): alice's MESSAGE (1458) with `<alert-ind>` true and the
-  `mcvideo-location-info` body; the 200 OK (1462); the MESSAGEs to bob (1465), client-c (1473) and
-  client-d (1480) with alice in `<mcvideo-calling-user-id>` and her location; the receipt to alice
-  (1482) with `<alert-ind-rcvd>` true. The cancellation (1500, 200 OK 1503) goes to alice herself (1505)
-  and the same three (1507 to 1512), and its receipt (1518) has `<alert-ind>` false and `<alert-ind-rcvd>`
+- **Emergency group call** (frames 708 to 749): alice's INVITE (708) with `Resource-Priority: mcpttp.15`,
+  `<emergency-ind>` true and `<alert-ind>` false. The server's INVITEs to bob (714), client-c (724)
+  and client-d (732) carry the same priority and indication; alice's 200 OK (749) too.
+- **Cancellation** (frames 871 to 886): alice's re-INVITE (871) with `<emergency-ind>` false and
+  `mcpttp.0`, the 200 OK (876), and the server's re-INVITEs to bob (878), client-c (883) and
+  client-d (886).
+- **Refused upgrade** (frames 925 to 933): client-c's re-INVITE (925) at `mcpttp.15`; the 403 (930,
+  to client-c 933) with `<emergency-ind>` false and `<alert-ind>` false. No re-INVITE goes to the others.
+- **Imminent peril** (frames 945 to 1012): bob's re-INVITE (945) with `<imminentperil-ind>` true and
+  `mcpttp.10`, the re-INVITEs to alice (954), client-c (956) and client-d (959); bob's
+  re-INVITE back to `mcpttp.0` (996) and its re-INVITEs (1007 to 1012).
+- **Pre-emption** (frames 1048 to 1290): alice's emergency re-INVITE (1048) and the server's re-INVITEs
+  (1057 to 1065); client-c's Transmission Request (`MCV0` 0, 1095) and Granted (1096).
+  alice's Transmission Request (1140) makes the server revoke client-c (`MCV1` 4, 1141); client-c ends its
+  transmission (`MCV2` 0, 1143), the server tells alice (1145), bob (1147) and client-d (1150) that it has
+  ended (`MCV1` 14), and only then is alice granted (1146). Her video reaches the server
+  (1152) and bob (1157). alice's cancellation (1231) and her BYE (1281), then the server's BYEs to bob
+  (1290), client-d (1288) and client-c (1285).
+- **Emergency private call** (frames 1374 to 1408): alice's INVITE (1374) with `<session-type>private`,
+  `<emergency-ind>` true and `mcpttp.15`; the server's INVITE to bob (1380) keeps both.
+- **Emergency alert** (frames 1427 to 1500): alice's MESSAGE (1427) with `<alert-ind>` true and the
+  `mcvideo-location-info` body; the 200 OK (1431); the MESSAGEs to bob (1434), client-c (1442) and
+  client-d (1449) with alice in `<mcvideo-calling-user-id>` and her location; the receipt to alice
+  (1451) with `<alert-ind-rcvd>` true. The cancellation (1469, 200 OK 1472) goes to alice herself (1474)
+  and the same three (1476 to 1481), and its receipt (1483) has `<alert-ind>` false and `<alert-ind-rcvd>`
   true.
-- **Ad hoc group call** (frames 1551 to 2286): alice's INVITE (1551) with `<session-type>adhoc` and bob and
-  client-c in `resource-lists`. The server's INVITEs to bob (1557) and client-c (1567) name the ad hoc
-  group `sip:adhoc-s-8CJSRNxyNX26Cm8skmogWVLtA1mNMWIge4lWkSVrA@mcx.test` in `<mcvideo-calling-group-id>`, as does alice's 200 OK (1576). alice is granted
-  (1672) and her video reaches client-c (1683); then bob is granted (1735). alice's BYE
-  (1781) leaves bob and client-c in the call: the server revokes bob (`MCV1` 4, 2275) 15 s after his grant, and
-  sends its BYEs to bob (2281) and client-c (2286) 60 s after alice's INVITE. No INVITE goes to client-d.
-- **By criteria** (frames 2324 to 2585): alice's INVITE (2324) with
-  `<anyExt><call-participants-criteria>affiliated:sip:operations@mcx.test`; INVITEs to bob (2330), client-c
-  (2340) and client-d (2347). alice's BYE (2481) leaves the other three in the call until the server's BYEs,
-  60 s after her INVITE (2520 to 2525). client-d's own ad hoc INVITE (2577) gets 403 with
-  `Warning: 399 mcvideo-server "185 user is not authorised to initiate the adhoc group call"` (2585).
-- **Ad hoc group emergency alert** (frames 2594 to 2657): alice's MESSAGE (2594) with
-  `<adhoc-alert-ind>` true, the criteria and her location; the MESSAGEs to bob (2598),
-  client-c (2606) and client-d (2613) with the alert's ad hoc group `sip:adhoc-2cSf4mMGcK1bYcqowRtpohUQZ7MJ10d89BaIbQpsLSM@mcx.test`; the 200 OK (2615); the receipt to
-  alice (2616) with `<adhoc-alert-ind-rcvd>` true. The cancellation (2635) and its MESSAGEs to alice herself and the
-  three others (2638 to 2646), then, after its 200 OK (2641), the receipt to alice (2657) with `<adhoc-alert-ind>` false,
+- **Ad hoc group call** (frames 1520 to 1906): alice's INVITE (1520) with `<session-type>adhoc` and bob and
+  client-c in `resource-lists`. The server's INVITEs to bob (1526) and client-c (1536) name the ad hoc
+  group `sip:adhoc-ze7RN0C87QPjJIQ4lrlJ3zki8EXWhnqaBVq4HPLDOj8@mcx.test` in `<mcvideo-calling-group-id>`, as does alice's 200 OK (1545). alice is granted
+  (1641) and her video reaches client-c (1651); then bob is granted (1704). alice's BYE
+  (1750) leaves bob and client-c in the call, bob still transmitting; bob's BYE (1895) leaves client-c alone, and
+  the server sends its BYE to client-c (1906). No INVITE goes to client-d.
+- **By criteria** (frames 1939 to 2228): alice's INVITE (1939) with
+  `<anyExt><call-participants-criteria>affiliated:sip:operations@mcx.test`; INVITEs to bob (1945), client-c
+  (1955) and client-d (1962). alice's BYE (2103) leaves the other three in the call until bob (2145) and
+  client-c (2178) leave and the server sends its BYE to client-d (2189). client-d's own ad hoc INVITE (2220) gets 403 with
+  `Warning: 399 mcvideo-server "185 user is not authorised to initiate the adhoc group call"` (2228).
+- **Ad hoc group emergency alert** (frames 2249 to 2312): alice's MESSAGE (2249) with
+  `<adhoc-alert-ind>` true, the criteria and her location; the MESSAGEs to bob (2253),
+  client-c (2261) and client-d (2268) with the alert's ad hoc group `sip:adhoc-EdBkZft7slbV4K1E-H2UXVregkill2RlCLIWZs3QvBI@mcx.test`; the 200 OK (2270); the receipt to
+  alice (2271) with `<adhoc-alert-ind-rcvd>` true. The cancellation (2290) and its MESSAGEs to alice herself and the
+  three others (2293 to 2301), then, after its 200 OK (2296), the receipt to alice (2312) with `<adhoc-alert-ind>` false,
   `<adhoc-alert-ind-rcvd>` true, the alert's ad hoc group and her `<mcvideo-client-id>`.
   bob's client refuses his alert itself and sends no MESSAGE.
-- **Group regroup** (frames 2677 to 2719): bob's request (2677) refused with warning `160` (2681). alice's
-  MESSAGE (2689) with `application/vnd.3gpp.mcvideo-regroup+xml`: `<mcvideo-regroup-uri>` `video-rg1`,
-  `<preconfigured-group>` `video-regroup`, `<groups-for-regroup>` and `<regroup-action>create`; the 200 OK (2693);
-  the notices to alice (2696), bob (2698), client-c (2703) and client-d
-  (2710). Each notice is a multipart body, a copy of alice's mcvideo-info body (her `<mcvideo-client-id>`) first and
+- **Group regroup** (frames 2332 to 2372): bob's request (2332) refused with warning `160` (2336). alice's
+  MESSAGE (2344) with `application/vnd.3gpp.mcvideo-regroup+xml`: `<mcvideo-regroup-uri>` `video-rg1`,
+  `<preconfigured-group>` `video-regroup`, `<groups-for-regroup>` and `<regroup-action>create`; the 200 OK (2348);
+  the notices to alice (2351), bob (2353), client-c (2355) and client-d
+  (2359). Each notice is a multipart body, a copy of alice's mcvideo-info body (her `<mcvideo-client-id>`) first and
   then the regroup body, with both Accept-Contact header fields of her request, `+g.3gpp.mcvideo` and the MCVideo ICSI.
   The copy after a refused call and the removal notices below are built the same way.
-- **The call on the regroup** (frames 2749 to 2974): no affiliation request precedes it. alice's INVITE (2749) with
+- **The call on the regroup** (frames 2402 to 2629): no affiliation request precedes it. alice's INVITE (2402) with
   `video-rg1` in `<mcvideo-request-uri>` and `operations` in `<associated-group-id>`; the server's INVITEs to bob
-  (2756), client-c (2766) and client-d (2773) with `video-rg1` in `<mcvideo-calling-group-id>` and `operations` in
-  `<associated-group-id>`; alice's video reaches client-c (2927).
-- **While regrouped** (frames 3069 to 3135): bob's call on `operations` (3069) gets 403 with warning `148`
-  (3073), then a copy of the regroup notice (3075). bob's removal (3093) gets 403 with warning `161`
-  (3097). alice's removal (3105, 200 OK 3109) and the notices (3112 to 3120) with
+  (2409), client-c (2419) and client-d (2426) with `video-rg1` in `<mcvideo-calling-group-id>` and `operations` in
+  `<associated-group-id>`; alice's video reaches client-c (2578).
+- **While regrouped** (frames 2722 to 2782): bob's call on `operations` (2722) gets 403 with warning `148`
+  (2726), then a copy of the regroup notice (2728). bob's removal (2746) gets 403 with warning `161`
+  (2750). alice's removal (2758, 200 OK 2762) and the notices (2765 to 2773) with
   `<regroup-action>remove` and no `<groups-for-regroup>`.
-- **User regroup** (frames 3148 to 3308): alice's request (3148) with `<users-for-regroup>`; notices to bob
-  (3154) and client-c (3157) only. bob's call (3179) reaches client-c (3185); bob's BYE
-  (3258) and the server's BYE to client-c (3262). The removal (3295) tells bob (3301) and client-c
-  (3304).
+- **User regroup** (frames 2801 to 2961): alice's request (2801) with `<users-for-regroup>`; notices to bob
+  (2807) and client-c (2810) only. bob's call (2832) reaches client-c (2838); bob's BYE
+  (2911) and the server's BYE to client-c (2915). The removal (2948) tells bob (2954) and client-c
+  (2956).
 
 ## 5. Stop or start over
 
@@ -374,8 +374,9 @@ sequenceDiagram
     S->>B: Video
     S->>C: Video
     A->>S: BYE
-    Note over S: The call goes on without A until its maximum duration
-    S->>B: BYE
+    Note over S: The call goes on without A
+    B->>S: BYE
+    Note over S: C is alone: the call ends
     S->>C: BYE
 ```
 
@@ -407,19 +408,19 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| Emergency group call: INVITE; to bob, client-c, client-d; 200 OK to alice | 720; 726, 736, 744; 761 |
-| Cancellation: re-INVITE; 200 OK; re-INVITEs to bob, client-c, client-d | 892; 897; 902, 905, 909 |
-| Refused upgrade: client-c's re-INVITE; 403 | 948; 952 |
-| Imminent peril: bob's re-INVITE; re-INVITEs to alice, client-c, client-d; bob's end | 967; 973, 978, 981; 1018 |
-| Pre-emption: alice's emergency re-INVITE; client-c's request, Granted; alice's request; Revoked to client-c; client-c's end request; End Notify to alice, bob, client-d; Granted to alice | 1071; 1118, 1119; 1163; 1164; 1166; 1168, 1170, 1173; 1169 |
-| Call end: alice's BYE; BYEs to bob, client-c, client-d | 1312; 1321, 1319, 1316 |
-| Emergency private call: INVITE; to bob | 1405; 1411 |
-| Emergency alert: MESSAGE; 200 OK; to bob, client-c, client-d; receipt | 1458; 1462; 1465, 1473, 1480; 1482 |
-| Alert cancellation: MESSAGE; 200 OK; to alice, bob, client-c, client-d; receipt | 1500; 1503; 1505, 1507, 1511, 1512; 1518 |
-| Ad hoc call: INVITE; to bob, client-c; 200 OK; Granted to alice; alice's BYE; BYEs to bob, client-c | 1551; 1557, 1567; 1576; 1672; 1781; 2281, 2286 |
-| By criteria: INVITE; to bob, client-c, client-d; client-d's INVITE; 403 (185) | 2324; 2330, 2340, 2347; 2577; 2581 |
-| Ad hoc alert: MESSAGE; 200 OK; to bob, client-c, client-d; receipt; cancellation; its 200 OK; its receipt | 2594; 2615; 2598, 2606, 2613; 2616; 2635; 2641; 2657 |
-| Group regroup: bob's 403 (160); alice's MESSAGE; 200 OK; notices to alice, bob, client-c, client-d | 2681; 2689; 2693; 2696, 2698, 2703, 2710 |
-| Call on the regroup: INVITE; to bob, client-c, client-d; 200 OK to alice | 2749; 2756, 2766, 2773; 2790 |
-| While regrouped: bob's INVITE; 403 (148); notice copy; bob's removal 403 (161); alice's removal; notices | 3069; 3073; 3075; 3097; 3105; 3112, 3114, 3116, 3120 |
-| User regroup: MESSAGE; notices to bob, client-c; bob's INVITE; to client-c; removal; notices | 3148; 3154, 3157; 3179; 3185; 3295; 3301, 3304 |
+| Emergency group call: INVITE; to bob, client-c, client-d; 200 OK to alice | 708; 714, 724, 732; 749 |
+| Cancellation: re-INVITE; 200 OK; re-INVITEs to bob, client-c, client-d | 871; 876; 878, 883, 886 |
+| Refused upgrade: client-c's re-INVITE; 403 | 925; 930 |
+| Imminent peril: bob's re-INVITE; re-INVITEs to alice, client-c, client-d; bob's end | 945; 954, 956, 959; 996 |
+| Pre-emption: alice's emergency re-INVITE; client-c's request, Granted; alice's request; Revoked to client-c; client-c's end request; End Notify to alice, bob, client-d; Granted to alice | 1048; 1095, 1096; 1140; 1141; 1143; 1145, 1147, 1150; 1146 |
+| Call end: alice's BYE; BYEs to bob, client-c, client-d | 1281; 1290, 1285, 1288 |
+| Emergency private call: INVITE; to bob | 1374; 1380 |
+| Emergency alert: MESSAGE; 200 OK; to bob, client-c, client-d; receipt | 1427; 1431; 1434, 1442, 1449; 1451 |
+| Alert cancellation: MESSAGE; 200 OK; to alice, bob, client-c, client-d; receipt | 1469; 1472; 1474, 1476, 1478, 1481; 1483 |
+| Ad hoc call: INVITE; to bob, client-c; 200 OK; Granted to alice; alice's BYE; bob's BYE; BYE to client-c | 1520; 1526, 1536; 1545; 1641; 1750; 1895; 1906 |
+| By criteria: INVITE; to bob, client-c, client-d; alice's BYE; bob's, client-c's BYEs; BYE to client-d; client-d's INVITE; 403 (185) | 1939; 1945, 1955, 1962; 2103; 2145, 2178; 2189; 2220; 2224 |
+| Ad hoc alert: MESSAGE; 200 OK; to bob, client-c, client-d; receipt; cancellation; its 200 OK; its receipt | 2249; 2270; 2253, 2261, 2268; 2271; 2290; 2296; 2312 |
+| Group regroup: bob's 403 (160); alice's MESSAGE; 200 OK; notices to alice, bob, client-c, client-d | 2336; 2344; 2348; 2351, 2353, 2355, 2359 |
+| Call on the regroup: INVITE; to bob, client-c, client-d; 200 OK to alice | 2402; 2409, 2419, 2426; 2443 |
+| While regrouped: bob's INVITE; 403 (148); notice copy; bob's removal 403 (161); alice's removal; notices | 2722; 2726; 2728; 2750; 2758; 2765, 2767, 2769, 2773 |
+| User regroup: MESSAGE; notices to bob, client-c; bob's INVITE; to client-c; removal; notices | 2801; 2807, 2810; 2832; 2838; 2948; 2954, 2956 |

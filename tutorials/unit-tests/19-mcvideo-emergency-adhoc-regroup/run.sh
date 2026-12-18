@@ -208,13 +208,23 @@ wait_for 'alice released the transmission' "not tx('client-a')"
 mcx client-b mcvideo-transmit
 wait_for 'bob transmits in turn; client-c decodes his pictures' "tx('client-b') and same('client-b', 'client-c', 5)"
 mcx client-a mcvideo-hangup
-wait_for 'alice, the originator, leaves: the call ends for all' "idle()"
+# TS 24.281 clause 6.3.8.1 item 3 lets the server end a call when its originator leaves only for a pre-arranged group
+# call: an MCVideo ad hoc group call goes on without alice (src/server/adhoc.cpp), until the others leave or the
+# call's maximum duration.
+wait_for 'alice, the originator, leaves' "idle('client-a')"
+sleep 3
+wait_for 'the call goes on for bob and client-c, 3 s later' "adhoc('client-b', 'client-c')" 1
+mcx client-b mcvideo-hangup
+wait_for 'bob leaves; client-c is alone and the server ends the call' "idle()"
 
 step '9. Ad hoc group call by criteria: everyone affiliated to operations; client-d may not call'
 mcx client-a mcvideo-adhoc criteria "affiliated:$GROUP"
 wait_for 'all four in one ad hoc group call' "adhoc(*ROLES)"
 mcx client-a mcvideo-hangup
-wait_for 'the call ended' "idle()"
+wait_for 'alice leaves; the call goes on for the others' "idle('client-a') and adhoc('client-b', 'client-c', 'client-d')"
+mcx client-b mcvideo-hangup
+mcx client-c mcvideo-hangup
+wait_for 'bob and client-c leave; client-d is alone and the server ends the call' "idle()"
 refused 'client-d'"'"'s ad hoc group call: 403 with warning 185' client-d 403 185 mcvideo-adhoc "$ALICE"
 
 step '10. Ad hoc group emergency alert: alice raises it to everyone affiliated to operations, then cancels it'

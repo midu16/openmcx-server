@@ -178,11 +178,16 @@ wait_for 'emergency ad hoc call with client-b and client-c' "adhoc_active('clien
 wait_for 'the invitees know it is an emergency' "all(st(r).get('adhoc_priority') == 'emergency' for r in ('client-b', 'client-c'))"
 wait_for 'TNG2 ends the call' "idle()" 25
 
-step '10. The call timer (TNG3, 30 s) ends an ordinary ad hoc call'
+step '10. client-a clears its emergency state; the call timer (TNG3, 30 s) ends an ordinary ad hoc call'
+# TS 24.379 annex G.1: the MCPTT emergency state of step 9 stays set after the call ends, until the user clears it
+# (no signalling); while it is set, an ad hoc call is an emergency one (clause 17.2.2.1.1 step 15), ended by TNG2.
+mcx client-a emergency clear
+wait_for 'client-a is out of its emergency state' "not st('client-a').get('emergency_state')"
 mcx client-a adhoc sip:bob.mcptt@mcx.test
-wait_for 'client-a and client-b in an ad hoc call' "adhoc_active('client-a', 'client-b')"
+wait_for 'client-a and client-b in an ordinary ad hoc call' "adhoc_active('client-a', 'client-b') and adhoc()[0].get('priority') != 'emergency' and st('client-b').get('adhoc_priority') != 'emergency'"
 mcx client-a ptt /speech/alpha.wav
-wait_for 'TNG3 ends the call' "idle()" 45
+holds 'still running after 15 s: TNG2 (12 s) does not end it' "adhoc_active('client-a', 'client-b')" 15
+wait_for 'TNG3 ends the call' "idle()" 30
 
 step "11. The capture: $OUT"
 sleep 1
