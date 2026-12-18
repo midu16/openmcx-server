@@ -37,7 +37,7 @@ and `tests/integration/private_no_floor_scenario.py`, and uses the same images.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -77,6 +77,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.3.102 | client-b, user `bob` |
 | 172.31.3.103 | client-c, user `client-c` |
 | 172.31.3.104 | client-d, user `client-d` |
+| 172.31.3.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 
 ## 3. Run the steps
 
@@ -125,7 +126,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/03-private-calls-run.pcap.gz`. The folder also holds a reference run,
-[`captures/03-private-calls-full.pcap.gz`](captures/03-private-calls-full.pcap.gz) (148 KB, 3 710 frames): the frame numbers below and in the call flow are
+[`captures/03-private-calls-full.pcap.gz`](captures/03-private-calls-full.pcap.gz) (164 KB, 3 902 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.3.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -134,7 +135,7 @@ The capture filter is `ip and not host 172.31.3.1 and (tcp port 5060 or (udp and
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.3.1) are left out.
+DNS, the encrypted HTTPS, the CRL fetches (8080/tcp) and the host's own traffic on the bridge (172.31.3.1) are left out.
 
 Useful display filters:
 
@@ -151,35 +152,35 @@ permission" (TS 24.380 clause 8.2.6.2).
 
 What to look for, in the reference run:
 
-- **Automatic commencement** (frames 422 to 456): client-a's INVITE (429, after the SIP core's `407` challenge to
-  422) has `Answer-Mode: Auto`, an `application/resource-lists+xml` body naming `bob`, the MCPTT XML with
+- **Automatic commencement** (frames 593 to 627): client-a's INVITE (600, after the SIP core's `407` challenge to
+  593) has `Answer-Mode: Auto`, an `application/resource-lists+xml` body naming `bob`, the MCPTT XML with
   `<session-type>private</session-type>`, and an SDP with `m=audio` and `m=application 5000 udp MCPTT`. The server
-  invites client-b (435, 439) and answers client-a's INVITE with 200 OK (446, 452) once client-b has answered (441).
+  invites client-b (606, 610) and answers client-a's INVITE with 200 OK (617, 624) once client-b has answered (612).
   client-a gets no 180 Ringing, since client-b never rings: the server sends one only when the callee's arrives
   (TS 24.379 clause 11.1.1.4.2). The server's 200 OK carries `P-Asserted-Identity` (the MCPTT service) and the
   option tags `tdialog`, `norefersub`, `explicitsub` and `nosub` in `Supported` (clause 6.3.3.2.3.2). Floor Idle
-  goes to both (448, 456). There is no conference subscription: a private call has none.
-- **Floor control** (frames 462 to 1865): client-a's Floor Request (462), Floor Granted (463), Floor Taken to client-b
-  (464), speech from 467. client-b's Floor Request (501) gets a Floor Deny (502). client-a's Floor Release (1144),
-  client-b's Floor Request (1150) and Floor Granted (1151), its Floor Release (1865).
-- **Release by the callee** (frames 1871 to 1881): client-b's BYE (1871), and the server's BYE to client-a (1881).
-- **Manual commencement** (frames 1888 to 1935): the INVITE has `Answer-Mode: Manual` (1894); client-b's 180 Ringing
-  (1906), which the server passes on to client-a (1909, 1912), and its 200 OK when the user answers (1915).
-- **Declined** (frames 1953 to 1990): client-b's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
-  (1981), relayed to client-a (1990).
-- **Forced automatic answer** (frames 1997 to 2013): the INVITE has `Priv-Answer-Mode: Auto` (2003, 2011), and client-b
-  answers 200 OK (2013) without a 180 Ringing.
-- **Cancelled** (frames 2054 to 2095): client-b rings (2073); client-a's CANCEL (2082), the CANCEL to client-b (2092)
-  and 487 to client-a (2095).
-- **Not answered** (frames 2110 to 2142): client-b rings (2126); 5 s later the server answers client-a 408 (2137,
-  2142) and cancels client-b's invitation (2141).
-- **Refused** (frames 2159 to 2191): client-d's INVITE gets 403 with Warning 107 (2173), client-a's INVITE to client-d
-  403 with Warning 144 (2191). Neither reaches the called user.
-- **Busy** (frames 2196 to 2248): while client-a and client-b are in a call, client-c's INVITE (2241) gets 486 Busy
-  Here from the server (2245, 2248); no INVITE goes to client-b.
-- **Without floor control** (frames 2271 to 3694): client-a's INVITE (2278) offers only `m=audio 4000 RTP/AVP 96`, and
-  client-b's 200 OK (2290) answers the same. No floor message at all. Speech from client-a starts at 2307 and from
-  client-b at 2319, and the two run at the same time (337 and 355 packets). client-b's BYE (3694) ends the call.
+  goes to both (619, 627). There is no conference subscription: a private call has none.
+- **Floor control** (frames 633 to 2036): client-a's Floor Request (633), Floor Granted (634), Floor Taken to client-b
+  (635), speech from 638. client-b's Floor Request (682) gets a Floor Deny (683). client-a's Floor Release (1315),
+  client-b's Floor Request (1321) and Floor Granted (1322), its Floor Release (2036).
+- **Release by the callee** (frames 2042 to 2052): client-b's BYE (2042), and the server's BYE to client-a (2052).
+- **Manual commencement** (frames 2059 to 2106): the INVITE has `Answer-Mode: Manual` (2065); client-b's 180 Ringing
+  (2077), which the server passes on to client-a (2080, 2083), and its 200 OK when the user answers (2086).
+- **Declined** (frames 2124 to 2161): client-b's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
+  (2152), relayed to client-a (2161).
+- **Forced automatic answer** (frames 2180 to 2197): the INVITE has `Priv-Answer-Mode: Auto` (2186, 2195), and client-b
+  answers 200 OK (2197) without a 180 Ringing.
+- **Cancelled** (frames 2236 to 2276): client-b rings (2255); client-a's CANCEL (2264), the CANCEL to client-b (2274)
+  and 487 to client-a (2276).
+- **Not answered** (frames 2292 to 2324): client-b rings (2308); 5 s later the server answers client-a 408 (2319,
+  2324) and cancels client-b's invitation (2323).
+- **Refused** (frames 2353 to 2386): client-d's INVITE gets 403 with Warning 107 (2368), client-a's INVITE to client-d
+  403 with Warning 144 (2386). Neither reaches the called user.
+- **Busy** (frames 2391 to 2443): while client-a and client-b are in a call, client-c's INVITE (2436) gets 486 Busy
+  Here from the server (2440, 2443); no INVITE goes to client-b.
+- **Without floor control** (frames 2466 to 3886): client-a's INVITE (2473) offers only `m=audio 4000 RTP/AVP 96`, and
+  client-b's 200 OK (2485) answers the same. No floor message at all. Speech from client-a starts at 2502 and from
+  client-b at 2520, and the two run at the same time (337 and 355 packets). client-b's BYE (3886) ends the call.
 
 ## 5. Stop or start over
 
@@ -197,11 +198,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -303,16 +304,16 @@ both legs, through the SIP core:
 
 | Message | Frames |
 |---|---|
-| Step 2: A INVITE (Answer-Mode Auto); 200 OK to A | 429, 431; 446, 452 |
-| Step 2: INVITE to B; B 200 OK; 200 OK to A | 435, 439; 441; 452 |
-| Step 2: Floor Idle to B and A; A Floor Request; Floor Granted; Floor Taken to B | 448, 456; 462; 463; 464 |
-| Step 2: B Floor Request; Floor Deny; A Floor Release; B Floor Request; Floor Granted; B Floor Release | 501; 502; 1144; 1150; 1151; 1865 |
-| Step 2: B BYE; BYE to A | 1871; 1881 |
-| Step 3: A INVITE (Answer-Mode Manual); to B; B 180 Ringing; 180 Ringing to A; B 200 OK; A BYE | 1894; 1904; 1906; 1909, 1912; 1915; 1935 |
-| Step 4: A INVITE; B 480 (Warning 110); 480 to A | 1960; 1981; 1990 |
-| Step 5: A INVITE (Priv-Answer-Mode Auto); to B; B 200 OK | 2003; 2011; 2013 |
-| Step 6: A INVITE; B 180 Ringing; A CANCEL; CANCEL to B; 487 to A | 2061; 2073; 2082; 2092; 2095 |
-| Step 7: A INVITE; B 180 Ringing; 408 to A; CANCEL to B | 2116; 2126; 2137, 2142; 2141 |
-| Step 8: client-d INVITE; 403 (107); A INVITE to client-d; 403 (144) | 2166; 2173; 2184; 2191 |
-| Step 9: client-c INVITE to B; 486 Busy Here | 2241; 2245, 2248 |
-| Step 10: A INVITE (m=audio only); to B; B 200 OK; 200 OK to A; A's and B's speech; B BYE | 2278; 2288; 2290; 2300; from 2307 and 2319; 3694 |
+| Step 2: A INVITE (Answer-Mode Auto); 200 OK to A | 600, 602; 617, 624 |
+| Step 2: INVITE to B; B 200 OK; 200 OK to A | 606, 610; 612; 624 |
+| Step 2: Floor Idle to B and A; A Floor Request; Floor Granted; Floor Taken to B | 619, 627; 633; 634; 635 |
+| Step 2: B Floor Request; Floor Deny; A Floor Release; B Floor Request; Floor Granted; B Floor Release | 682; 683; 1315; 1321; 1322; 2036 |
+| Step 2: B BYE; BYE to A | 2042; 2052 |
+| Step 3: A INVITE (Answer-Mode Manual); to B; B 180 Ringing; 180 Ringing to A; B 200 OK; A BYE | 2065; 2075; 2077; 2080, 2083; 2086; 2106 |
+| Step 4: A INVITE; B 480 (Warning 110); 480 to A | 2131; 2152; 2161 |
+| Step 5: A INVITE (Priv-Answer-Mode Auto); to B; B 200 OK | 2186; 2195; 2197 |
+| Step 6: A INVITE; B 180 Ringing; A CANCEL; CANCEL to B; 487 to A | 2243; 2255; 2264; 2274; 2276 |
+| Step 7: A INVITE; B 180 Ringing; 408 to A; CANCEL to B | 2298; 2308; 2319, 2324; 2323 |
+| Step 8: client-d INVITE; 403 (107); A INVITE to client-d; 403 (144) | 2360; 2368; 2379; 2386 |
+| Step 9: client-c INVITE to B; 486 Busy Here | 2436; 2440, 2443 |
+| Step 10: A INVITE (m=audio only); to B; B 200 OK; 200 OK to A; A's and B's speech; B BYE | 2473; 2483; 2485; 2495; from 2502 and 2520; 3886 |

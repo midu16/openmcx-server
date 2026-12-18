@@ -9,7 +9,7 @@
 #   ./kind-cluster.sh delete     the cluster and everything in it
 #
 # The node publishes the ports the phones use on HOST_IP, as tutorial 3's Compose file does: SIP over TLS (5061),
-# IdMS, HTTP proxy, KMS, MCX Admin and Credential Service (8443-8447), and the MCPTT and MCVideo servers' media
+# IdMS, HTTP proxy, KMS, MCX Admin and Credential Service (8443-8447), the CRL distribution point (8081), and the MCPTT and MCVideo servers' media
 # (UDP 4000-4099, 5000-5099, 7000-7099, 7200-7299, 7400-7499). The OpenMCS chart binds them in the node (hostPort).
 set -eu
 NAME=openmcx
@@ -21,7 +21,7 @@ config() {
   echo 'nodes:'
   echo '- role: control-plane'
   echo '  extraPortMappings:'
-  for port in 5061 8443 8444 8445 8446 8447; do
+  for port in 5061 8443 8444 8445 8446 8447 8081; do
     echo "  - {containerPort: $port, hostPort: $port, protocol: TCP}"
   done
   for base in 4000 5000 7000 7200 7400; do

@@ -1,0 +1,58 @@
+{{- /*
+The CRL distribution point the certificates name (http://crl:8080/lab.crl, TS 33.310 clause 7.6): the servers and
+the clients refuse a certificate whose CRL they cannot fetch. As in the Compose files, openmcx-common serves the
+configuration's lab.crl over HTTP; the phones reach it on expose.ports.crl. A configuration made before 1.1 has no
+lab.crl (its certificates name no CRL): the pod then serves an empty directory.
+*/ -}}
+{{- $edge := ne .Values.expose.type "none" }}
+---
+{{ include "openmcx.service" (dict "root" . "name" "crl" "ports" (list (dict "name" "http" "port" 8080))) }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crl
+  labels:
+    {{- include "openmcx.componentLabels" (dict "root" . "name" "crl" "edge" $edge) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "openmcx.selector" (dict "root" . "name" "crl") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "openmcx.componentLabels" (dict "root" . "name" "crl" "edge" $edge) | nindent 8 }}
+    spec:
+      {{- include "openmcx.podSpec" (dict "root" . "name" "crl" "edge" $edge) | nindent 6 }}
+      containers:
+        - name: crl
+          image: {{ include "openmcx.image" (dict "root" . "program" "openmcx-common") }}
+          imagePullPolicy: {{ .Values.images.pullPolicy }}
+          command: [python3, -u, -m, http.server, "8080", --directory, /crl]
+          ports:
+            {{- if $edge }}
+            {{- include "openmcx.edgePorts" (dict "root" . "ports" (list (dict "name" "ext-crl" "containerPort" 8080 "external" .Values.expose.ports.crl))) | nindent 12 }}
+            {{- else }}
+            - {name: http, containerPort: 8080, protocol: TCP}
+            {{- end }}
+          readinessProbe:
+            # The directory, not lab.crl: a configuration made before 1.1 has none.
+            httpGet:
+              path: /
+              port: 8080
+            periodSeconds: 3
+            timeoutSeconds: 3
+            failureThreshold: 3
+          volumeMounts:
+            - {name: crl, mountPath: /crl, readOnly: true}
+          {{- include "openmcx.containerExtras" (dict "root" . "name" "crl") | nindent 10 }}
+      volumes:
+        - name: crl
+          secret:
+            secretName: {{ include "openmcx.configSecret" . }}
+            defaultMode: 0444
+            optional: true
+            items:
+              - key: lab.crl
+                path: lab.crl

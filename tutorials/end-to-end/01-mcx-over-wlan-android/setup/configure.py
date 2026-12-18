@@ -35,6 +35,8 @@ OUT = WORK / 'config'
 
 # The host ports docker-compose-basic-mcx.yaml publishes (host port -> container port 8443 for the HTTPS services).
 SIP_PORT, IDMS_PORT, PROXY_PORT, KMS_PORT, ADMIN_PORT, CREDENTIALS_PORT = 5061, 8443, 8444, 8445, 8446, 8447
+# The CRL distribution point of the certificates (crl:8080), published on 8081 (8080 is the dispatcher's web UI).
+CRL_PORT = 8081
 # The MCVideo server's audio, transmission control and video ports, off the MCPTT server's (4000 and 5000 up).
 MCVIDEO_BASES = {'rtp_port': 7000, 'floor_port': 7200, 'video_port': 7400}
 
@@ -222,6 +224,7 @@ def main():
             'kms:8443': f'{host}:{KMS_PORT}',
             'credentials:8443': f'{host}:{CREDENTIALS_PORT}',
             'mcxadmin:8443': f'{host}:{ADMIN_PORT}',
+            'crl:8080': f'{host}:{CRL_PORT}',
         }
         cfg['console']['authorize_url'] = https(IDMS_PORT) + '/authorize'
         cfg['console']['redirect_uri'] = https(ADMIN_PORT) + '/ui/callback'

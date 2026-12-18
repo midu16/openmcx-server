@@ -28,7 +28,7 @@ first-to-answer call of `tests/integration/first_to_answer_emergency_scenario.py
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -67,6 +67,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.4.10 | SIP core (Kamailio) |
 | 172.31.4.20 | MCPTT server |
 | 172.31.4.21 | MCData server (running, not used here) |
+| 172.31.4.51 | CRL distribution point (`crl`, serves `http://crl:8080/lab.crl`) |
 | 172.31.4.101 | client-a, user `alice` |
 | 172.31.4.102 | client-b, user `bob` |
 | 172.31.4.103 | client-c, user `client-c` |
@@ -91,7 +92,7 @@ on. It takes about a minute:
 8. Forwarding on no answer: client-d forwards to client-a when it does not answer within 3 s
   $ client-b: private sip:client-d.mcptt@mcx.test manual
   ok: client-d rings
-  ok: after 3 s: client-d stops ringing and client-b reaches client-a
+  ok: after 3 s: client-d stops ringing, and client-a rings (or answers)
 ...
 10. The capture: captures/04-private-call-services-run.pcap.gz
 ```
@@ -114,15 +115,15 @@ user.
 | 3 | `client-a: remote-call <bob> <client-d> auto` | client-a asks client-b's device to call client-d (clause 11.1.7). client-b places the call and reports the outcome, which the server relays to client-a. |
 | 4 | `client-a: private <bob> auto`, `client-a: transfer <client-d>` | client-a sends a transfer request for its call (clause 11.1.8.2.1). client-b keeps the call with client-a, calls client-d and reports success (clause 11.1.8.2.2); only then does client-a end its call with client-b. Had the call to client-d failed, client-a and client-b would still be talking. For this, a user may be in two private calls at a time (the lab's limit N10 is 2). |
 | 5 | `client-a: transfer <client-d> announced`, then `… complete` | Announced transfer (clause 11.1.8.2.3): client-a puts client-b on hold (re-INVITE `sendonly`) and calls client-d. The transfer request then carries client-d's dialog in `<replaces-header-value>`; client-b's INVITE to client-d has a `Replaces` header (RFC 3891), and client-d's call with client-a is replaced. |
-| 6 | `client-a: private <bob> manual`, `client-b: forward <client-d>` | Forwarding by hand while the call rings (clause 11.1.9.2.1): client-b sends a forwarding request and answers the INVITE with 480 and warning 175 "call is forwarded". client-a gets the request with the target and calls client-d (clause 11.1.9.2.2) with `Priv-Answer-Mode: Manual`, the commencement mode of the call it continues (clause 11.1.1.2.1.1 14C a)). The server keeps that as `Answer-Mode: Manual`, so client-d rings and the tutorial answers on it (`client-d: answer`); client-a then tells client-b it worked. (The 1.0.0 images sent the forwarded call `Auto`, and client-d answered at once, as in the reference capture.) |
+| 6 | `client-a: private <bob> manual`, `client-b: forward <client-d>` | Forwarding by hand while the call rings (clause 11.1.9.2.1): client-b sends a forwarding request and answers the INVITE with 480 and warning 175 "call is forwarded". client-a gets the request with the target and calls client-d (clause 11.1.9.2.2) with `Priv-Answer-Mode: Manual`, the commencement mode of the call it continues (clause 11.1.1.2.1.1 14C a)). The server keeps that as `Answer-Mode: Manual`, so client-d rings; client-a tells client-b it worked as soon as client-d rings, and the tutorial answers on client-d (`client-d: answer`). |
 | 7 | `client-a: private <client-c> auto` | Immediate forwarding: the server never rings client-c; it answers client-a 480 with warning 175 and a forwarding request to bob (clause 11.1.1.3.2 step 4). |
-| 8 | `client-b: private <client-d> manual` | Forwarding on no answer: client-d rings, and when TNP1 runs out (3 s, clause 6.3.2.5) the server cancels the INVITE and forwards client-b to alice. client-b's new call keeps manual commencement (clause 11.1.1.2.1.1 14C a)), so alice rings and the tutorial answers on it (`client-a: answer`; the 1.0.0 images answered at once). |
+| 8 | `client-b: private <client-d> manual` | Forwarding on no answer: client-d rings, and when TNP1 runs out (3 s, clause 6.3.2.5) the server cancels the INVITE and forwards client-b to alice. client-b's new call keeps manual commencement (clause 11.1.1.2.1.1 14C a)), so alice rings and the tutorial answers on it (`client-a: answer`). |
 | 9 | `client-a: first-to-answer <bob> <client-d>`, `client-b: answer` | First-to-answer (clause 11.1.1.4.1): the server invites both, each with `Priv-Answer-Mode: Manual`, and sends 183 Session Progress to client-a at the first ringing. client-b answers first and gets the call; client-d's INVITE is cancelled. |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/04-private-call-services-run.pcap.gz`. The folder also holds a reference
-run, [`captures/04-private-call-services-full.pcap.gz`](captures/04-private-call-services-full.pcap.gz) (121 KB, 1 551 frames): the frame numbers below and in the call
+run, [`captures/04-private-call-services-full.pcap.gz`](captures/04-private-call-services-full.pcap.gz) (138 KB, 1 791 frames): the frame numbers below and in the call
 flows are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.4.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -147,43 +148,46 @@ client sends it again with its credentials. The frames below name the second one
 
 What to look for, in the reference run:
 
-- **Call-back** (frames 407 to 515): client-a's MESSAGE with
-  `<request-type>private-call-call-back-request</request-type>` and `<urgency-ind>high</urgency-ind>` (407) reaches
-  client-b (415). client-b's call-back response (424) reaches
-  client-a (431). client-b's INVITE (446) reaches client-a with `Answer-Mode: Manual` (456), and client-a's 200 OK
-  (467) comes after its user answered. client-c's request is answered 403 with
-  `Warning: 399 mcptt-server "151 user not authorised to make a private call call-back request"` (513, to client-c 515).
-- **Remotely initiated call** (frames 521 to 586): client-a's request (521) names client-d in `<mcptt-called-party-id>`
-  and asks for `<ric-commencement-mode>auto-mode</ric-commencement-mode>`. client-b gets it (529) and places the call
-  (542, to client-d 550). Its response with `<remotely-initiated-call-outcome>success</…>` (572) reaches client-a
-  (586).
-- **Transfer** (frames 617 to 730): client-a calls client-b (617). The transfer request (653) reaches client-b (661).
-  client-b, still in its call with client-a, calls client-d (672, to client-d 680) and reports
-  `<transfer-call-outcome>success</…>` (703, to client-a 717). Only then does client-a end its call with client-b
-  (BYE 725, to client-b 730), as TS 24.379 clause 11.1.8.2.1 step 2 says.
+- **Call-back** (frames 603 to 711): client-a's MESSAGE with
+  `<request-type>private-call-call-back-request</request-type>` and `<urgency-ind>high</urgency-ind>` (603) reaches
+  client-b (608). client-b's call-back response (620) reaches
+  client-a (625). client-b's INVITE (642) reaches client-a with `Answer-Mode: Manual` (652), and client-a's 200 OK
+  (663) comes after its user answered. client-c's request is answered 403 with
+  `Warning: 399 mcptt-server "151 user not authorised to make a private call call-back request"` (709, to client-c 711).
+- **Remotely initiated call** (frames 717 to 780): client-a's request (717) names client-d in `<mcptt-called-party-id>`
+  and asks for `<ric-commencement-mode>auto-mode</ric-commencement-mode>`. client-b gets it (722) and places the call
+  (738, to client-d 746). Its response with `<remotely-initiated-call-outcome>success</…>` (772) reaches client-a
+  (780).
+- **Transfer** (frames 814 to 928): client-a calls client-b (814). The transfer request (850) reaches client-b (856).
+  client-b, still in its call with client-a, calls client-d (869, to client-d 877) and reports
+  `<transfer-call-outcome>success</…>` (904, to client-a 913). Only then does client-a end its call with client-b
+  (BYE 923, to client-b 928), as TS 24.379 clause 11.1.8.2.1 step 2 says.
 
-- **Announced transfer** (frames 761 to 939): client-a's call with client-b (761), the hold re-INVITE with
-  `a=sendonly` (800), client-a's call to client-d (820). The transfer request (857) carries `<replaces-header-value>`.
-  client-b, keeping the held call, calls client-d with a `Replaces` header (876, to client-d 884); client-d ends the
-  replaced call with client-a (BYE 890). client-b's response (914) reaches client-a (927), and client-a ends the held
-  call with client-b (BYE 934, to client-b 939).
-In the reference capture (the 1.0.0 images), the forwarded calls of steps 6 and 8 carry `Answer-Mode: Auto` (frames
-1035 and 1265); later images carry `Priv-Answer-Mode: Manual` and `Answer-Mode: Manual`, and the target rings.
+- **Announced transfer** (frames 959 to 1137): client-a's call with client-b (959), the hold re-INVITE with
+  `a=sendonly` (1000), client-a's call to client-d (1017). The transfer request (1054) carries `<replaces-header-value>`.
+  client-b, keeping the held call, calls client-d with a `Replaces` header (1073, to client-d 1081); client-d ends the
+  replaced call with client-a (BYE 1090). client-b's response (1117) reaches client-a (1123), and client-a ends the held
+  call with client-b (BYE 1130, to client-b 1137).
+The forwarded calls of steps 6 and 8 carry `Priv-Answer-Mode: Manual` (frames 1234 and 1479) and reach the target
+with `Answer-Mode: Manual` (1242 and 1487): the target rings, and the forward response goes out at its 180 Ringing,
+before the user answers.
 
-- **Forwarding by hand** (frames 973 to 1077): client-a's INVITE reaches client-b with `Answer-Mode: Manual` (983).
-  client-b's forwarding request with `<forwarding-reason>manual-input</forwarding-reason>` (998) reaches client-a
-  (1009) with `<forwarding-target-id>`, and client-b answers 480 with warning 175 (1007, to client-a 1021). client-a
-  calls client-d (1035, to client-d 1044) and sends the forward response (1064, to client-b 1077).
-- **Immediate forwarding** (frames 1109 to 1178): the server answers client-a's INVITE to client-c with 480 and
-  warning 175 itself (1113) and sends client-a a forwarding request with `<forwarding-reason>immediate</…>` (1117).
-  client-a calls bob (1135, to bob 1144); client-c never gets an INVITE, only the forward response (1178).
-- **Forwarding on no answer** (frames 1209 to 1308): client-d's INVITE (1219) is cancelled 3.0 s later (CANCEL
-  1230): TNP1 has run out. client-b gets 480 with warning 175 (1237) and a forwarding request with
-  `<forwarding-reason>no-answer</…>` (1245), calls alice (1265, to client-a 1273) and tells client-d (1308).
-- **First-to-answer** (frames 1339 to 1533): client-a's INVITE (1339) becomes INVITEs to bob (1350) and client-d
-  (1354), both with `Priv-Answer-Mode: Manual`. client-a gets 183 Session Progress (1366). client-b's 200 OK (1368)
-  makes the call (200 OK to client-a 1377), and client-d's INVITE is cancelled (CANCEL 1387, 487 1391). client-a's
-  speech starts at 1407; the call ends with client-a's BYE (1533).
+- **Forwarding by hand** (frames 1171 to 1283): client-a's INVITE reaches client-b with `Answer-Mode: Manual` (1181).
+  client-b's forwarding request with `<forwarding-reason>manual-input</forwarding-reason>` (1196) reaches client-a
+  (1202) with `<forwarding-target-id>`, and client-b answers 480 with warning 175 (1211, to client-a 1220). client-a
+  calls client-d (1234, to client-d 1242) and, when client-d rings, sends the forward response (1258, to client-b
+  1263); client-d's 200 OK reaches client-a after its user answered (1283).
+- **Immediate forwarding** (frames 1318 to 1387): the server answers client-a's INVITE to client-c with 480 and
+  warning 175 itself (1322) and sends client-a a forwarding request with `<forwarding-reason>immediate</…>` (1327).
+  client-a calls bob (1345, to bob 1354); client-c never gets an INVITE, only the forward response (1387).
+- **Forwarding on no answer** (frames 1422 to 1527): client-d's INVITE (1432) is cancelled 3.0 s later (CANCEL
+  1443): TNP1 has run out. client-b gets 480 with warning 175 (1447) and a forwarding request with
+  `<forwarding-reason>no-answer</…>` (1457), calls alice (1479, to client-a 1487) and, when alice rings, tells
+  client-d (1508); alice's 200 OK reaches client-b after the tutorial answered (1527).
+- **First-to-answer** (frames 1563 to 1773): client-a's INVITE (1563) becomes INVITEs to bob (1575) and client-d
+  (1579), both with `Priv-Answer-Mode: Manual`. client-a gets 183 Session Progress (1592). client-b's 200 OK (1594)
+  makes the call (200 OK to client-a 1604), and client-d's INVITE is cancelled (CANCEL 1613, 487 1617). client-a's
+  speech starts at 1634; the call ends with client-a's BYE (1773).
 
 ## 5. Stop or start over
 
@@ -201,11 +205,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -302,11 +306,12 @@ sequenceDiagram
     S-->>A: 480, warning 175
     A->>S: INVITE D, Priv-Answer-Mode Manual
     S->>D: INVITE, Answer-Mode Manual
-    Note over D: rings; the user answers
-    D-->>S: 200 OK
-    S-->>A: 200 OK
+    Note over D: rings
     A->>S: MESSAGE forward-private-call-response, success
     S->>B: MESSAGE forward-private-call-response, success
+    Note over D: the user answers
+    D-->>S: 200 OK
+    S-->>A: 200 OK
 ```
 
 **First-to-answer (step 9)**, from `tests/mcptt/PRIVATE_CALL_TEST.md`; in this tutorial the invitees are bob (B) and
@@ -337,11 +342,11 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| Call-back: request A → S, S → B; response B → S, S → A | 407, 415; 424, 431 |
-| Call-back: INVITE B → S, S → A (Manual); 200 OK from A | 446, 456; 467 |
-| Transfer: request A → S, S → B; B's INVITE to D, S → D | 653, 661; 672, 680 |
-| Transfer: response B → S, S → A; A's BYE, S → B | 703, 717; 725, 730 |
-| Forwarding: INVITE A → S, S → B; request B → S, S → A | 973, 983; 998, 1009 |
-| Forwarding: 480 from B, to A; INVITE A → S, S → D; response A → S, S → B | 1007, 1021; 1035, 1044; 1064, 1077 |
-| First-to-answer: INVITE A → S; S → B, S → D; 183 to A | 1339; 1350, 1354; 1366 |
-| First-to-answer: 200 OK from B, to A; CANCEL to D; 487 from D | 1368, 1377; 1387; 1391 |
+| Call-back: request A → S, S → B; response B → S, S → A | 603, 608; 620, 625 |
+| Call-back: INVITE B → S, S → A (Manual); 200 OK from A | 642, 652; 663 |
+| Transfer: request A → S, S → B; B's INVITE to D, S → D | 850, 856; 869, 877 |
+| Transfer: response B → S, S → A; A's BYE, S → B | 904, 913; 923, 928 |
+| Forwarding: INVITE A → S, S → B; request B → S, S → A | 1171, 1181; 1196, 1202 |
+| Forwarding: 480 from B, to A; INVITE A → S, S → D; response A → S, S → B | 1211, 1220; 1234, 1242; 1258, 1263 |
+| First-to-answer: INVITE A → S; S → B, S → D; 183 to A | 1563; 1575, 1579; 1592 |
+| First-to-answer: 200 OK from B, to A; CANCEL to D; 487 from D | 1594, 1604; 1613; 1617 |

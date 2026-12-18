@@ -27,7 +27,7 @@ This is the first of the unit test tutorials. Each one is built on a scenario of
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -66,6 +66,7 @@ is in the capture.
 | 172.31.1.102 | client-b, user `bob` |
 | 172.31.1.103 | client-c, user `client-c` |
 | 172.31.1.104 | client-d, user `client-d` |
+| 172.31.1.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 
 ## 3. Run the steps
 
@@ -111,7 +112,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/01-group-call-run.pcap.gz`. The folder also holds a reference run,
-[`captures/01-group-call-full.pcap.gz`](captures/01-group-call-full.pcap.gz) (155 KB, 3 143 frames): the frame numbers below and in the call flow are
+[`captures/01-group-call-full.pcap.gz`](captures/01-group-call-full.pcap.gz) (164 KB, 3 299 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.1.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -120,7 +121,7 @@ The capture filter is `ip and not host 172.31.1.1 and (tcp port 5060 or (udp and
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.1.1) are left out.
+DNS, the encrypted HTTPS, the CRL fetches (8080/tcp) and the host's own traffic on the bridge (172.31.1.1) are left out.
 
 Useful display filters:
 
@@ -135,31 +136,32 @@ Useful display filters:
 
 What to look for, in the reference run:
 
-- **Registration and service authorisation** (frames 4 to 435): each client registers with the SIP core
-  (REGISTER, `401` challenge, REGISTER, `200`). Then it subscribes to its configuration and affiliates (PUBLISH and
-  SUBSCRIBE to `mcptt@mcx.test`); the SIP core challenges those with `407` first. The client's access token from the
-  IdMS travels in SIP for service authorisation, so it is in the capture. In the reference run it comes from a
-  throwaway system: its signing key and users no longer exist and the tokens expired after an hour. Treat a capture
-  of your own system as secret.
-- **The group call** (frames 436 to 524): client-a's INVITE to the MCPTT service (443) carries a multipart body.
+- **Registration and service authorisation** (frames 4 to 588): each client registers with the SIP core
+  (REGISTER, `401` challenge, REGISTER, `200`) and subscribes to its registration state (`reg` event). Then it
+  subscribes to its configuration and affiliates (PUBLISH and SUBSCRIBE to `mcptt@mcx.test`); the SIP core
+  challenges those with `407` first. The client's access token from the IdMS travels in SIP for service
+  authorisation, so it is in the capture. In the reference run it comes from a throwaway system: its signing key and
+  users no longer exist and the tokens expired after an hour. Treat a capture of your own
+  system as secret.
+- **The group call** (frames 589 to 679): client-a's INVITE to the MCPTT service (596) carries a multipart body.
   It has the SDP offer and the MCPTT XML with the group. In the SDP, `m=audio 4000 RTP/AVP 96` offers AMR-WB speech
   (`a=rtpmap:96 AMR-WB/16000/1`) with RTCP on 4001, and `m=application 5000 udp MCPTT` with
-  `a=fmtp:MCPTT mc_floor_ssrc=…;mc_priority=0` offers floor control. The server's answer (466) gives 172.31.1.20 for
-  both. The server invites client-b (449, 453) with `Answer-Mode: Auto`, so client-b answers at once.
+  `a=fmtp:MCPTT mc_floor_ssrc=…;mc_priority=0` offers floor control. The server's answer (619) gives 172.31.1.20 for
+  both. The server invites client-b (602, 606) with `Answer-Mode: Auto`, so client-b answers at once.
   client-a gets no `180 Ringing`: the controlling function of a group call sends none (TS 24.379 clause 10.1.1.4.2),
   and answers `200` once client-b has. Its `200` carries `P-Asserted-Identity` (the MCPTT service) and the option
   tags `tdialog`, `norefersub`, `explicitsub` and `nosub` in `Supported` (clause 6.3.3.2.3.2).
-- **Floor control and speech** (frames 520 to 1203): Floor Request (520), Floor Granted to client-a (521), Floor
-  Taken to client-b (522), each confirmed with a Floor Ack. Then about 6.7 s of speech, 337 RTP packets each way
-  through the server (client-a → server, server → client-b), and Floor Release (1199) and Floor Idle (1201, 1202).
-- **Late entry** (frame 1222): the MCPTT server sends an INVITE to client-c on its own, just after client-c's
+- **Floor control and speech** (frames 675 to 1359): Floor Request (675), Floor Granted to client-a (676), Floor
+  Taken to client-b (677), each confirmed with a Floor Ack. Then about 6.7 s of speech, 337 RTP packets each way
+  through the server (client-a → server, server → client-b), and Floor Release (1354) and Floor Idle (1356, 1357).
+- **Late entry** (frame 1377): the MCPTT server sends an INVITE to client-c on its own, just after client-c's
   affiliation. client-c did not call.
-- **Leave and rejoin** (frames 1285 to 1355): client-b's BYE, then its INVITE to the session URI
-  (`mcptt-session=…`, 1322 and 1329).
-- **Release by the initiator** (from frame 1395): client-a's BYE (1395, challenged with `407`, again 1398),
-  then the server's BYEs to client-b (1402, 1407) and client-c (1404, 1414) and the final conference NOTIFYs.
-- **Two groups** (frames 1494 to 3131): two calls with different session URIs. Two floors are granted 0.1 s apart
-  (1663, 1679) and four speech streams run at once, each only within its own group.
+- **Leave and rejoin** (frames 1446 to 1502): client-b's BYE, then its INVITE to the session URI
+  (`mcptt-session=…`, 1479 and 1486).
+- **Release by the initiator** (from frame 1552): client-a's BYE (1552, challenged with `407`, again 1555),
+  then the server's BYEs to client-c (1559, 1563) and client-b (1561, 1570) and the final conference NOTIFYs.
+- **Two groups** (frames 1645 to 3280): two calls with different session URIs. Two floors are granted 0.2 s apart
+  (1817, 1839) and four speech streams run at once, each only within its own group.
 
 ## 5. Stop or start over
 
@@ -177,11 +179,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -261,19 +263,19 @@ server, or the other way:
 
 | Message | Frames |
 |---|---|
-| A → S INVITE group and SDP | 443, 445 |
-| S → B INVITE (target B, calling group, `Answer-Mode: Auto`) | 449, 453 |
-| B → S 200 OK and SDP | 455, 457 |
-| S → B ACK | 459, 463 |
-| S → A 200 OK (session URI, SDP) | 460, 466 |
-| A → S ACK | 469, 474 |
-| S → B, S → A Floor Idle, and their Floor Acks | 462, 468; 475, 487 |
-| B → S SUBSCRIBE conference, 200 OK, NOTIFY roster, 200 OK | 472, 478, 479, 480, 483, 486, 488, 489 |
-| A → S SUBSCRIBE conference, 200 OK, NOTIFY roster, 200 OK | 494, 496, 498, 501, 504, 510, 512, 518 |
-| A → S Floor Request; S → A Floor Granted; S → B Floor Taken; Acks | 520; 521; 522; 524, 523 |
-| AMR-WB RTP, A → S and S → B | 525 onwards, until 1198 |
-| A → S Floor Release; S → A Floor Ack; Floor Idle to A and B; Acks | 1199; 1200; 1201, 1202; 1203, 1204 |
-| A → S BYE, 200 OK (after late entry and rejoin, step 6) | 1398, 1399; 1400, 1403 |
+| A → S INVITE group and SDP | 596, 598 |
+| S → B INVITE (target B, calling group, `Answer-Mode: Auto`) | 602, 606 |
+| B → S 200 OK and SDP | 608, 610 |
+| S → B ACK | 612, 615 |
+| S → A 200 OK (session URI, SDP) | 613, 619 |
+| A → S ACK | 622, 625 |
+| S → B, S → A Floor Idle, and their Floor Acks | 616, 621; 628, 629 |
+| B → S SUBSCRIBE conference, 200 OK, NOTIFY roster, 200 OK | 626, 632, 633, 634, 637, 640, 641, 642 |
+| A → S SUBSCRIBE conference, 200 OK, NOTIFY roster, 200 OK | 647, 652, 654, 656, 660, 664, 668, 672 |
+| A → S Floor Request; S → A Floor Granted; S → B Floor Taken; Acks | 675; 676; 677; 678, 679 |
+| AMR-WB RTP, A → S and S → B | 680 onwards, until 1353 |
+| A → S Floor Release; S → A Floor Ack; Floor Idle to A and B; Acks | 1354; 1355; 1356, 1357; 1358, 1359 |
+| A → S BYE, 200 OK (after late entry and rejoin, step 6) | 1555, 1556; 1557, 1560 |
 
 The conference subscription and the Floor Idle can come in another order than in the diagram, since they are
 independent. In the capture, client-b subscribes before client-a.

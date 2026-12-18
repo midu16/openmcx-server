@@ -46,7 +46,7 @@ longitude 2.0° is `93206` (2²⁴ × 2 / 360).
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -86,6 +86,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.16.10 | SIP core (Kamailio) |
 | 172.31.16.20 | MCPTT server |
 | 172.31.16.21 | MCData server |
+| 172.31.16.51 | CRL distribution point (`crl`): the certificates' revocation list, which the servers and clients fetch over HTTP |
 | 172.31.16.101 | client-a, user `alice` |
 | 172.31.16.102 | client-b, user `bob` |
 | 172.31.16.103 | client-c, user `client-c` |
@@ -131,12 +132,12 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/16-location-run.pcap.gz`. The folder also holds a reference run,
-[`captures/16-location-full.pcap.gz`](captures/16-location-full.pcap.gz) (132 KB, 1 396 frames): the frame numbers below and in the call flow are
+[`captures/16-location-full.pcap.gz`](captures/16-location-full.pcap.gz) (140 KB, 1 512 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.16.1 and (tcp port 5060 or (udp and not port 53) or icmp)`: SIP on
 5060/tcp with every TCP segment (Wireshark rebuilds a message split over two), every UDP flow and ICMP. All of
-location management is in SIP; DNS, the encrypted HTTPS and the host's own traffic are left out.
+location management is in SIP; DNS, the encrypted HTTPS, the CRL fetches (HTTP to `crl`) and the host's own traffic are left out.
 
 Useful display filters:
 
@@ -154,37 +155,37 @@ A client request often appears twice, because the SIP core first challenges it w
 
 What to look for, in the reference run:
 
-- **Configuration and log-on** (frames 174 to 529): the MCPTT server's configurations to
-  alice (336), bob (334), client-c (338) and client-d (332), and the
-  MCData server's to each of them (alice 213). The log-on reports with `<TriggerId>t1</TriggerId>` from
-  alice (508), bob (502) and client-c (516); client-d's (505) gets 403 (520, relayed 521) with `399 mcptt-server
-  "100 function not allowed due to user authorisation: location reporting not authorised"`. The 200s to alice and
-  client-c share one TCP segment (526). client-d's MCData report is refused too (468, relayed 470), with no
+- **Configuration and log-on** (frames 84 to 666): the MCPTT server's configurations to
+  alice (522), bob (383), client-c (84) and client-d (230), and the
+  MCData server's to each of them (alice 533). The log-on reports with `<TriggerId>t1</TriggerId>` from
+  alice (655), bob (639) and client-c (607); client-d's (623) gets 403 (625, relayed 627) with `399 mcptt-server
+  "100 function not allowed due to user authorisation: location reporting not authorised"`. client-d's MCData
+  report is refused too (632, relayed 634), with no
   Warning: TS 24.282 table 4.9.2-2 has no code for it, and the Warning is optional (clause 4.9.1).
-- **Triggers** (frames 539 to 776): alice's reports on t3 (539), t4 (556), t5 (571), t6 (586,
-  with `<Ecgi>` of the new cell) and, after her group call INVITE (597), t2 (776). Each report also goes to MCData.
-- **A request** (frames 872 to 891): alice's `<Request>` naming bob (872), the 200 (876), the server's request
-  to bob (879), bob's report (889), and the report to alice (891) with her RequestId as `ReportID` and
-  `<mcptt-reporting-uri>` bob. With refresh (905) the same: the request to bob (912), the report to alice
-  (924).
-- **Filters and sharing** (frames 939 to 988): the request with the filter "in" (939) gets no report; with "out"
-  (951) bob's report reaches alice (970); the request for client-c (984) is accepted (988) and nothing
+- **Triggers** (frames 672 to 905): alice's reports on t3 (672), t4 (687), t5 (702), t6 (718,
+  with `<Ecgi>` of the new cell) and, after her group call INVITE (732), t2 (905). Each report also goes to MCData.
+- **A request** (frames 999 to 1018): alice's `<Request>` naming bob (999), the 200 (1003), the server's request
+  to bob (1006), bob's report (1016), and the report to alice (1018) with her RequestId as `ReportID` and
+  `<mcptt-reporting-uri>` bob. With refresh (1032) the same: the request to bob (1039), the report to alice
+  (1051).
+- **Filters and sharing** (frames 1065 to 1113): the request with the filter "in" (1065) gets no report; with "out"
+  (1076) bob's report reaches alice (1095); the request for client-c (1109) is accepted (1113) and nothing
   follows.
-- **Refusals** (frames 995 to 1020): 403 with warning 193 (999), 192 (1008) and 194 (1020).
-- **A configuration change** (frames 1028 to 1056): alice's `<Configuration ConfigScope="Update">` with
-  `<PeriodicReport TriggerId="every-2s">2</PeriodicReport>` (1028), the 200 (1032), the update to bob (1035), and his
-  reports every 2 s (1047, 1056, …).
-- **The group area** (frames 1068 to 1194): the notices to client-c with `<group-geo-area-ind>` true (1068), false
-  (1127), then client-c's de-affiliation (PUBLISH with `Expires: 0`, 1140), and true again (1194) followed by its
-  affiliation (1207).
-- **The emergency alert area** (frames 1267 to 1387): the notice to bob with `<emergency-alert-area-ind>` true
-  (1267); bob's emergency alert, a `<Report>` with `<alert-ind>` true (1279); the alert to alice (1284), client-c
-  (1287) and client-d (1291), and the confirmation to bob with `<alert-ind-rcvd>` (1297); bob's
-  `ReportType="Emergency"` report on t7 (1319); alice's cancellation (1328); and the notice that bob has left the
-  area (1387).
+- **Refusals** (frames 1120 to 1145): 403 with warning 193 (1124), 192 (1133) and 194 (1145).
+- **A configuration change** (frames 1153 to 1181): alice's `<Configuration ConfigScope="Update">` with
+  `<PeriodicReport TriggerId="every-2s">2</PeriodicReport>` (1153), the 200 (1157), the update to bob (1160), and his
+  reports every 2 s (1172, 1181, …).
+- **The group area** (frames 1193 to 1317): the notices to client-c with `<group-geo-area-ind>` true (1193), false
+  (1237), then client-c's de-affiliation (PUBLISH with `Expires: 0`, 1250), and true again (1304) followed by its
+  affiliation (1317).
+- **The emergency alert area** (frames 1378 to 1503): the notice to bob with `<emergency-alert-area-ind>` true
+  (1378); bob's emergency alert, a `<Report>` with `<alert-ind>` true (1390); the alert to alice (1396), client-c
+  (1403) and client-d (1410), and the confirmation to bob with `<alert-ind-rcvd>` (1412); bob's
+  `ReportType="Emergency"` report on t7 (1430); alice's cancellation (1439); and the notice that bob has left the
+  area (1503).
 
 > **bob's client checks its own MCData rights.** The MCData server also tells bob that he has entered the
-> emergency alert area (1252). TS 24.282 clause 16.2.1.5 has the client start an MCData emergency alert, but clause
+> emergency alert area (1363). TS 24.282 clause 16.2.1.5 has the client start an MCData emergency alert, but clause
 > 16.2.1.1 has it check first whether the user may send one (clause 6.2.8.1.6) and, if not, tell the user and stop.
 > bob may not, so his client checks his MCData user profile and sends no MCData alert: the capture has no MESSAGE
 > from bob to the MCData server here and no 403. In this lab only bob's client checks its own profiles
@@ -206,11 +207,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services and the CRL distribution point (`crl`) |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -295,13 +296,13 @@ In this tutorial client-c plays the group area part and bob the emergency alert 
 
 | Message | Frames |
 |---|---|
-| Configuration from the MCPTT server to alice, bob, client-c, client-d | 336, 334, 338, 332 |
-| Log-on reports (t1) from alice, bob, client-c; client-d's, refused 403 (MCPTT; MCData) | 508, 502, 516; 505, 520; 468 |
-| Trigger reports t3, t4, t5, t6, t2 from alice | 539, 556, 571, 586, 776 |
-| alice's request for bob; 200; request to bob; bob's report; report to alice | 872; 876; 879; 889; 891 |
-| With refresh: alice's request; request to bob; report to alice | 905; 912; 924 |
-| Refusals 193, 192, 194 | 999, 1008, 1020 |
-| alice's configuration update; 200; update to bob; bob's periodic reports | 1028; 1032; 1035; 1047, 1056 |
-| Group area notices to client-c: in, out, in | 1068, 1127, 1194 |
-| Emergency alert area notice to bob; bob's alert; alert to alice, client-c, client-d; confirmation to bob | 1267; 1279; 1284, 1287, 1291; 1297 |
-| bob's Emergency report (t7); alice's cancellation; the notice that bob left the area | 1319; 1328; 1387 |
+| Configuration from the MCPTT server to alice, bob, client-c, client-d | 522, 383, 84, 230 |
+| Log-on reports (t1) from alice, bob, client-c; client-d's, refused 403 (MCPTT; MCData) | 655, 639, 607; 623, 625; 632 |
+| Trigger reports t3, t4, t5, t6, t2 from alice | 672, 687, 702, 718, 905 |
+| alice's request for bob; 200; request to bob; bob's report; report to alice | 999; 1003; 1006; 1016; 1018 |
+| With refresh: alice's request; request to bob; report to alice | 1032; 1039; 1051 |
+| Refusals 193, 192, 194 | 1124, 1133, 1145 |
+| alice's configuration update; 200; update to bob; bob's periodic reports | 1153; 1157; 1160; 1172, 1181 |
+| Group area notices to client-c: in, out, in | 1193, 1237, 1304 |
+| Emergency alert area notice to bob; bob's alert; alert to alice, client-c, client-d; confirmation to bob | 1378; 1390; 1396, 1403, 1410; 1412 |
+| bob's Emergency report (t7); alice's cancellation; the notice that bob left the area | 1430; 1439; 1503 |

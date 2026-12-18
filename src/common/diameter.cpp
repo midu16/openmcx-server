@@ -553,10 +553,43 @@ RxDictionary &DiameterCore::rx() {
   return rx_;
 }
 
+namespace {
 //------------------------------------------------------------------------------
-// Helper: shuts the core down and waits for it.
+// Helper: whether a peer is still setting up its connection (RFC 6733 section 5.6: the transport connection, the TLS
+// handshake or the capabilities exchange under way).
+bool connecting(int state) {
+  return state == STATE_WAITCNXACK || state == STATE_WAITCNXACK_ELEC || state == STATE_WAITCEA ||
+         state == STATE_OPEN_HANDSHAKE;
+}
+
+//------------------------------------------------------------------------------
+// Helper: waits, at most timeout, until no peer of the core is setting up its connection. freeDiameter 1.5.0 tears a
+// connection still in its TLS-over-SCTP setup down from two threads at once on fd_core_shutdown() (gnutls_bye() in its
+// receiver thread and in fd_cnx_destroy(), RFC 3436), and the process crashes: a server that fails just after its
+// start (a key provisioning refused, say) would end with a segmentation fault instead of its error.
+void wait_for_settled_peers(std::chrono::milliseconds timeout) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    bool busy = false;
+    if (pthread_rwlock_rdlock(&fd_g_peers_rw) != 0) return;
+    for (struct fd_list *item = fd_g_peers.next; item != &fd_g_peers; item = item->next)
+      if (connecting(fd_peer_get_state(static_cast<struct peer_hdr *>(item->o)))) {
+        busy = true;
+        break;
+      }
+    (void)pthread_rwlock_unlock(&fd_g_peers_rw);
+    if (!busy || std::chrono::steady_clock::now() >= deadline) return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+  }
+}
+} // namespace
+
+//------------------------------------------------------------------------------
+// Helper: shuts the core down and waits for it; a peer still setting up its connection first gets up to 3 seconds
+// to finish (wait_for_settled_peers).
 void DiameterCore::shutdown() noexcept {
   if (!initialized_) return;
+  if (started_) wait_for_settled_peers(std::chrono::seconds(3));
   (void)fd_core_shutdown();
   (void)fd_core_wait_shutdown_complete();
   initialized_ = false;

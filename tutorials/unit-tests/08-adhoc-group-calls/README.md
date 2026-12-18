@@ -41,7 +41,7 @@ comparison.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -77,6 +77,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.8.10 | SIP core (Kamailio) |
 | 172.31.8.20 | MCPTT server |
 | 172.31.8.21 | MCData server (running, not used here) |
+| 172.31.8.51 | CRL distribution point (`crl`): the certificate revocation list the servers and clients fetch |
 | 172.31.8.101 | client-a, user `alice` |
 | 172.31.8.102 | client-b, user `bob` |
 | 172.31.8.103 | client-c, user `client-c` |
@@ -111,7 +112,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 | Step | Command | What happens (TS 24.379 unless noted) |
 |---|---|---|
 | 1 | `answer-mode auto` on every client, `client-c: deaffiliate` | Each client answers incoming calls automatically; client-c is affiliated to no group. |
-| 2 | `client-a: adhoc <bob> <client-c>` | The INVITE to the MCPTT service has `<session-type>adhoc</session-type>` and a `resource-lists` body with the two users, and no group (clause 17.2.2.1.1). The server checks the request, generates the ad hoc group and invites the two users with it as calling group and alice as calling user (clauses 17.4.2.2, 17.4.2.1.1). client-c is invited although it is not affiliated: the invitees are implicitly affiliated. client-a gets 180, then 200 once the first invitee answers. client-d, not on the list, is not invited. |
+| 2 | `client-a: adhoc <bob> <client-c>` | The INVITE to the MCPTT service has `<session-type>adhoc</session-type>` and a `resource-lists` body with the two users, and no group (clause 17.2.2.1.1). The server checks the request, generates the ad hoc group and invites the two users with it as calling group and alice as calling user (clauses 17.4.2.2, 17.4.2.1.1). client-c is invited although it is not affiliated: the invitees are implicitly affiliated. client-a gets 200 once the first invitee answers, with no 180 before it. client-d, not on the list, is not invited. |
 | 3 | `client-a: ptt`, `client-b: ptt` | Floor control as in a group call (TS 24.380): client-a is granted the floor, client-b's request meanwhile is denied. |
 | 4 | `client-b: hangup`, `client-b: rejoin` | client-b leaves with BYE and the call goes on; it rejoins with an INVITE to the session URI (clauses 17.2.5.1.1, 17.4.4.1.1). |
 | 5 | `client-b: hangup`, `client-c: hangup`, `client-a: hangup` | With client-a alone the call goes on: releasing a call that has one participant left (clause 6.3.8.1 item 2) does not apply to ad hoc calls. When client-a, the initiator, leaves, the server releases the call (item 3) and deletes the ad hoc group. |
@@ -124,7 +125,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/08-adhoc-group-calls-run.pcap.gz`. The folder also holds a reference run,
-[`captures/08-adhoc-group-calls-full.pcap.gz`](captures/08-adhoc-group-calls-full.pcap.gz) (192 KB, 3 618 frames): the frame numbers below and in the call
+[`captures/08-adhoc-group-calls-full.pcap.gz`](captures/08-adhoc-group-calls-full.pcap.gz) (211 KB, 3 810 frames): the frame numbers below and in the call
 flow are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.8.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -133,7 +134,8 @@ The capture filter is `ip and not host 172.31.8.1 and (tcp port 5060 or (udp and
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.8.1) are left out.
+DNS, the encrypted HTTPS, the CRL downloads from `crl` (HTTP on 8080/tcp) and the host's own traffic on the bridge
+(172.31.8.1) are left out.
 
 Each request a client sends appears twice, because the SIP core challenges it with `407` first and the client sends
 it again with its credentials; the frame numbers below are those of the second one.
@@ -153,37 +155,38 @@ One thing Wireshark 4.2 shows in a confusing way: the Floor Deny's Reject Cause 
 
 What to look for, in the reference run:
 
-- **The list call** (frames 418 to 460): client-a's INVITE (425) has `<session-type>adhoc</session-type>`
-  and a `resource-lists` part with bob and client-c, and no group. The server invites bob (431) and client-c
-  (441) with `Answer-Mode: Auto`, an `isfocus` Contact, alice as
+- **The list call** (frames 602 to 639): client-a's INVITE (609) has `<session-type>adhoc</session-type>`
+  and a `resource-lists` part with bob and client-c, and no group. The server invites bob (615) and client-c
+  (625) with `Answer-Mode: Auto`, an `isfocus` Contact, alice as
   `<mcptt-calling-user-id>` and the generated `sip:adhoc-…` as `<mcptt-calling-group-id>`. The 200 to client-a
-  (460) follows bob's 200 (437), with no 180 before it (TS 24.379 clause 17.4.2.2). No INVITE goes to client-d.
-- **Floor control** (frames 553 to 1576): client-a's Floor Request (553), Floor Granted (554),
-  Floor Taken to client-b and client-c (555, 556), client-a's speech from 559 (6.7 s, 337 RTP
-  packets to the server and the same to each listener). client-b's Floor Request (594) gets a Floor Deny
-  (595). client-a's Floor Release (1574) and Floor Idle (1576).
-- **Leave and rejoin** (frames 1585 to 1630): client-b's BYE (1585), then its INVITE to the same session
-  URI (1622), answered 200 (1630).
-- **The initiator alone, then gone** (frames 1691 to 1760): client-b's and client-c's BYEs (1691,
-  1728). The server keeps the call with client-a alone (it repeats Floor Idle every second, T7, TS 24.380 clause
-  6.3.4.3.4) until client-a's BYE (1759).
-- **Refusals** (frames 1798 to 1864): 403 with `Warning: 399 mcptt-server "185 …"` (1802), `"189 …"` (1822),
-  `"187 …"` (1840), and 480 for the unknown user (1861, to client-a 1864), each without an INVITE to anyone.
-- **Manual answer** (frames 1875 to 2029): bob rings (180, 1886); client-c answers (1895) and client-a gets
-  its 200 (1907); bob answers later (1963). client-a's BYE (2023) makes the server end the call for
-  client-c (2029) and bob (2028).
-- **Decline** (frames 2088 to 2207): bob's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
-  (2175) stays at the server; client-a and client-c go on, and client-a's BYE (2203) ends the call
-  (2207, to client-c only).
-- **Modification** (frames 2245 to 2482): client-a's re-INVITE to the session (2329) with an `INVITE` entry for
-  client-c makes the server invite client-c (2335); the next (2413), with a `BYE` entry for bob, makes it
-  send bob a BYE (2419). client-c's attempt (2467) gets 403 with warning 190 (2471).
-- **Emergency ad hoc call** (frames 2525 to 2728): client-b's INVITE with `Resource-Priority: mcpttp.15` (2525) gets
-  403 with `<adhoc-emergency-ind>` false (2529). client-a's (2545) is accepted: the invitations to bob (2550)
-  and client-c (2560) carry `<adhoc-emergency-ind>` true and `mcpttp.15`, and the floor messages the D bit
-  (Floor Indicator "Emergency call"). 12 s after the 200 (2582) the server ends the call (BYE 2728): TNG2.
-- **Call timer** (frames 2789 to 3586): an ordinary ad hoc call, 200 at 2812, and the server's BYE 30 s later
-  (3586): TNG3.
+  (639) follows bob's 200 (621), with no 180 before it (TS 24.379 clause 17.4.2.2). No INVITE goes to client-d.
+- **Floor control** (frames 731 to 1754): client-a's Floor Request (731), Floor Granted (732),
+  Floor Taken to client-b and client-c (733, 735), client-a's speech from 738 (6.7 s, 337 RTP
+  packets to the server and the same to each listener). client-b's Floor Request (789) gets a Floor Deny
+  (790). client-a's Floor Release (1752) and Floor Idle (1754).
+- **Leave and rejoin** (frames 1763 to 1808): client-b's BYE (1763), then its INVITE to the same session
+  URI (1800), answered 200 (1808).
+- **The initiator alone, then gone** (frames 1875 to 1940): client-b's and client-c's BYEs (1875,
+  1908). The server keeps the call with client-a alone (it repeats Floor Idle every second, T7, TS 24.380 clause
+  6.3.4.3.4) until client-a's BYE (1939).
+- **Refusals** (frames 1978 to 2044): 403 with `Warning: 399 mcptt-server "185 …"` (1982), `"189 …"` (2002),
+  `"187 …"` (2020), and 480 for the unknown user (2041, to client-a 2044), each without an INVITE to anyone.
+- **Manual answer** (frames 2067 to 2223): bob rings (180, 2079); client-c answers (2088) and client-a gets
+  its 200 (2099); bob answers later (2156). client-a's BYE (2216) makes the server end the call for
+  client-c (2221) and bob (2223).
+- **Decline** (frames 2281 to 2414): bob's 480 with `Warning: 399 mcx "110 user declined the call invitation"`
+  (2381) stays at the server; client-a and client-c go on, and client-a's BYE (2409) ends the call
+  (2414, to client-c only).
+- **Modification** (frames 2463 to 2701): client-a's re-INVITE to the session (2549) with an `INVITE` entry for
+  client-c makes the server invite client-c (2554); the next (2633), with a `BYE` entry for bob, makes it
+  send bob a BYE (2638). client-c's attempt (2686) gets 403 with warning 190 (2690).
+- **Emergency ad hoc call** (frames 2744 to 2938): client-b's INVITE with `Resource-Priority: mcpttp.15` (2744) gets
+  403 with `<adhoc-emergency-ind>` false (2748). client-a's (2764) is accepted: the invitations to bob (2769)
+  and client-c (2779) carry `<adhoc-emergency-ind>` true and `mcpttp.15`, and the floor messages the D bit
+  (Floor Indicator "Emergency call"). 12 s after the 200 (2795) the server ends the call (BYE 2938): TNG2.
+- **Call timer** (frames 2997 to 3778): in the reference run client-a is still in its emergency state from step 9,
+  so this call is an emergency ad hoc call too (`Resource-Priority: mcpttp.15`, `<adhoc-emergency-ind>` true, the
+  floor messages with the D bit): 200 at 3020, and the server's BYE 12 s later (3778), by TNG2 rather than TNG3.
 
 ## 5. Stop or start over
 
@@ -201,11 +204,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services (and the `crl` service, on `openmcx-common`) |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -279,14 +282,14 @@ is the message on both legs, client to core and core to server, or the other way
 
 | Message | Frames |
 |---|---|
-| A → S INVITE, session-type adhoc, resource-lists B C | 425, 427 |
-| S → B, S → C INVITE with the ad hoc group | 431, 441 |
-| B → S 200 OK; S → A 200 OK | 437; 460 |
-| A → S Floor Request; Floor Granted; Floor Taken to B and C | 553; 554; 555, 556 |
-| AMR-WB RTP from A | from 559 |
-| B → S BYE; B → S INVITE session URI (rejoin); 200 OK | 1585, 1586; 1622, 1624; 1630 |
-| A → S BYE (the initiator leaves; B and C had left before) | 1759, 1760 |
+| A → S INVITE, session-type adhoc, resource-lists B C | 609, 611 |
+| S → B, S → C INVITE with the ad hoc group | 615, 625 |
+| B → S 200 OK; S → A 200 OK | 621; 639 |
+| A → S Floor Request; Floor Granted; Floor Taken to B and C | 731; 732; 733, 735 |
+| AMR-WB RTP from A | from 738 |
+| B → S BYE; B → S INVITE session URI (rejoin); 200 OK | 1763, 1764; 1800, 1802; 1808 |
+| A → S BYE (the initiator leaves; B and C had left before) | 1939, 1940 |
 
 In this run the clients leave one by one (step 5), so the server's own BYEs to the remaining participants, the last
-part of the diagram, appear in step 7 instead, when client-a leaves a call with bob and client-c in it: frames 2028
-and 2029.
+part of the diagram, appear in step 7 instead, when client-a leaves a call with bob and client-c in it: frames 2221
+and 2223.

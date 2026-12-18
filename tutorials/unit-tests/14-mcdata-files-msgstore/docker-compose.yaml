@@ -21,7 +21,7 @@ x-logging: &logging
 services:
   setup:
     logging: *logging
-    image: docker.io/openmcx/openmcx-setup:1.0.0
+    image: docker.io/openmcx/openmcx-setup:develop
     profiles: [setup]
     entrypoint: [sh, -c]
     command:
@@ -46,15 +46,16 @@ services:
     - '0'
     - -w
     - /captures/14-mcdata-files-msgstore-full.pcap
-    - ip and not host 172.31.14.1 and ((tcp and not port 8443 and not port 3306) or (udp and not port 53) or icmp or (tcp
-      port 8443 and tcp[tcpflags] & tcp-syn != 0 and (host 172.31.14.45 or host 172.31.14.46 or host 172.31.14.47)))
+    - ip and not host 172.31.14.1 and ((tcp and not port 8443 and not port 9443 and not port 8080 and not port 3306) or (udp
+      and not port 53) or icmp or (tcp port 8443 and tcp[tcpflags] & tcp-syn != 0 and (host 172.31.14.45 or host 172.31.14.46
+      or host 172.31.14.47)))
     volumes: ['captures:/captures']
     depends_on:
       sip-core:
         condition: service_started
   sip-core:
     logging: *logging
-    image: docker.io/openmcx/openmcx-kamailio:1.0.0
+    image: docker.io/openmcx/openmcx-kamailio:develop
     command: [-DD, -E, -A, SIP_DEBUG_NO_TLS, -f, /config/kamailio.cfg]
     healthcheck:
       test: [CMD-SHELL, nc -z 127.0.0.1 5060]
@@ -72,11 +73,13 @@ services:
     - ./config/tls/sip-core.crt:/config/tls/sip-core.crt:ro
     - ./config/tls/sip-core.key:/config/tls/sip-core.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
   mcptt-server:
     logging: *logging
-    image: docker.io/openmcx/openmcx-mcptt-server:1.0.0
+    image: docker.io/openmcx/openmcx-mcptt-server:develop
     entrypoint: [/usr/local/bin/openmcx-mcptt-server]
     command: [--config, /config/mcptt-server.json, --disable-tls]
     environment:
@@ -109,15 +112,19 @@ services:
         condition: service_healthy
       gms:
         condition: service_healthy
+      http-proxy:
+        condition: service_healthy
       idms:
         condition: service_healthy
       mcx-user-db:
         condition: service_healthy
       sip-core:
         condition: service_healthy
+      crl:
+        condition: service_healthy
   mcdata-server:
     logging: *logging
-    image: docker.io/openmcx/openmcx-mcdata-server:1.0.0
+    image: docker.io/openmcx/openmcx-mcdata-server:develop
     entrypoint: [/usr/local/bin/openmcx-mcdata-server]
     command: [--config, /config/mcdata-server.json, --disable-tls]
     environment:
@@ -151,9 +158,13 @@ services:
         condition: service_healthy
       gms:
         condition: service_healthy
+      http-proxy:
+        condition: service_healthy
       idms:
         condition: service_healthy
       sip-core:
+        condition: service_healthy
+      crl:
         condition: service_healthy
   sip-db:
     logging: *logging
@@ -179,9 +190,12 @@ services:
     - ./config/mysql-password:/run/secrets/mysql-password:ro
     - ./config/mysql-root-password:/run/secrets/mysql-root-password:ro
     - ./config/sip-db.sql:/docker-entrypoint-initdb.d/01-subscriber.sql:ro
+    depends_on:
+      crl:
+        condition: service_healthy
   mcx-user-db:
     logging: *logging
-    image: docker.io/openmcx/openmcx-user-db:1.0.0
+    image: docker.io/openmcx/openmcx-user-db:develop
     entrypoint: [/usr/local/bin/mcx-user-db]
     command:
     - --config
@@ -209,9 +223,12 @@ services:
     - ./config/tls/ca.crt:/config/tls/ca.crt:ro
     - ./config/tls/mcx-user-db.crt:/config/tls/mcx-user-db.crt:ro
     - ./config/tls/mcx-user-db.key:/config/tls/mcx-user-db.key:ro
+    depends_on:
+      crl:
+        condition: service_healthy
   idms:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -253,9 +270,12 @@ services:
     - ./config/tls/idms.key:/config/tls/idms.key:ro
     - ./config/oidc-private.pem:/config/oidc-private.pem:ro
     - idms:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   gms:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -297,9 +317,12 @@ services:
     - ./config/tls/gms.key:/config/tls/gms.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - gms:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   cms:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -341,9 +364,12 @@ services:
     - ./config/tls/cms.key:/config/tls/cms.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - cms:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   kms:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -385,9 +411,12 @@ services:
     - ./config/tls/kms.key:/config/tls/kms.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - kms:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   lms:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -429,9 +458,12 @@ services:
     - ./config/tls/lms.key:/config/tls/lms.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - lms:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   http-proxy:
     logging: *logging
-    image: docker.io/openmcx/openmcx-http-proxy:1.0.0
+    image: docker.io/openmcx/openmcx-http-proxy:develop
     entrypoint: [/usr/local/bin/mcx-http-proxy]
     command:
     - --config
@@ -442,6 +474,8 @@ services:
     - /config/tls/http-proxy.key
     - --ca-file
     - /config/tls/ca.crt
+    - --trusted-listen
+    - :9443
     environment:
       MCX_LOG: ${MCX_LOG:-info}
     init: true
@@ -472,6 +506,8 @@ services:
         condition: service_healthy
       content-server:
         condition: service_healthy
+      crl:
+        condition: service_healthy
       gms:
         condition: service_healthy
       lms:
@@ -482,7 +518,7 @@ services:
         condition: service_healthy
   content-server:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -526,9 +562,12 @@ services:
     - ./config/tls/content-server.key:/config/tls/content-server.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - content:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   message-store:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -572,9 +611,12 @@ services:
     - ./config/tls/message-store.key:/config/tls/message-store.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - msgstore:/data
+    depends_on:
+      crl:
+        condition: service_healthy
   notification-server:
     logging: *logging
-    image: docker.io/openmcx/openmcx-common:1.0.0
+    image: docker.io/openmcx/openmcx-common:develop
     entrypoint: [/usr/local/bin/mcx-common]
     command:
     - --role
@@ -616,9 +658,38 @@ services:
     - ./config/tls/notification-server.key:/config/tls/notification-server.key:ro
     - ./config/oidc-public.pem:/config/oidc-public.pem:ro
     - notification:/data
+    depends_on:
+      crl:
+        condition: service_healthy
+  crl:
+    logging: *logging
+    image: docker.io/openmcx/openmcx-common:develop
+    entrypoint: [python3, -u, -m, http.server, '8080', --directory, /crl]
+    command: []
+    environment:
+      MCX_LOG: ${MCX_LOG:-info}
+    init: true
+    tmpfs: [/run/mcx]
+    healthcheck:
+      test:
+      - CMD
+      - curl
+      - --fail
+      - --silent
+      - --output
+      - /dev/null
+      - http://127.0.0.1:8080/lab.crl
+      timeout: 3s
+      interval: 3s
+      retries: 30
+      start_period: 10s
+    networks:
+      mcx:
+        ipv4_address: 172.31.14.51
+    volumes: ['./config/crl-point:/crl:ro']
   client-a:
     logging: *logging
-    image: docker.io/openmcx/openmcx-client:1.0.0
+    image: docker.io/openmcx/openmcx-client:develop
     entrypoint: [/usr/local/bin/mcx-client]
     command: [--config, /config/client-a.json, --disable-tls]
     environment:
@@ -654,11 +725,13 @@ services:
         condition: service_healthy
       mcptt-server:
         condition: service_healthy
+      crl:
+        condition: service_healthy
       capture:
         condition: service_started
   client-b:
     logging: *logging
-    image: docker.io/openmcx/openmcx-client:1.0.0
+    image: docker.io/openmcx/openmcx-client:develop
     entrypoint: [/usr/local/bin/mcx-client]
     command: [--config, /config/client-b.json, --disable-tls]
     environment:
@@ -694,9 +767,11 @@ services:
         condition: service_healthy
       mcptt-server:
         condition: service_healthy
+      crl:
+        condition: service_healthy
   client-c:
     logging: *logging
-    image: docker.io/openmcx/openmcx-client:1.0.0
+    image: docker.io/openmcx/openmcx-client:develop
     entrypoint: [/usr/local/bin/mcx-client]
     command: [--config, /config/client-c.json, --disable-tls]
     environment:
@@ -732,9 +807,11 @@ services:
         condition: service_healthy
       mcptt-server:
         condition: service_healthy
+      crl:
+        condition: service_healthy
   client-d:
     logging: *logging
-    image: docker.io/openmcx/openmcx-client:1.0.0
+    image: docker.io/openmcx/openmcx-client:develop
     entrypoint: [/usr/local/bin/mcx-client]
     command: [--config, /config/client-d.json, --disable-tls]
     environment:
@@ -769,6 +846,8 @@ services:
       mcdata-server:
         condition: service_healthy
       mcptt-server:
+        condition: service_healthy
+      crl:
         condition: service_healthy
 networks:
   mcx:

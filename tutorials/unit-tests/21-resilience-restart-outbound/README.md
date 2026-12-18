@@ -77,7 +77,7 @@ Contact's address.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer. The speech is a WAV file in
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer. The speech is a WAV file in
   `speech/`.
 - This tutorial's folder: step 7 runs `outbound_flow_client.py`, a small SIP client in Python (a copy of
   `tests/integration/outbound_flow_client.py`), in client-b's container.
@@ -116,6 +116,7 @@ sign in as they start.
 | 172.31.21.10 | SIP core (Kamailio) |
 | 172.31.21.20 | MCPTT server |
 | 172.31.21.21 | MCData server (the clients authorise for MCData too; it does not restart) |
+| 172.31.21.51 | CRL distribution point (`crl`, serves `lab.crl`) |
 | 172.31.21.101 | client-a, user `alice` |
 | 172.31.21.102 | client-b, user `bob`; in step 7 the client without a listener, on the same address |
 | 172.31.21.103, .104 | client-c, client-d |
@@ -133,7 +134,7 @@ about a minute and a half, most of it in step 6, which waits for the next token 
 4. The MCPTT server restarts: it starts again with no service authorisation and no affiliation
   $ docker compose restart mcptt-server
   ok: a new MCPTT server instance, with nobody authorised or affiliated
-  ok: the clients still count themselves signed in
+  ok: the clients still count themselves signed in: nothing told them
 
 5. client-a calls the group: the server does not know client-a any more and refuses the call
   $ client-a: call
@@ -168,12 +169,12 @@ about a minute and a half, most of it in step 6, which waits for the next token 
 | 4 | `docker compose restart mcptt-server` | A new MCPTT server instance, with no binding and no affiliation. Nothing goes to the clients: the restart does not show on the wire. |
 | 5 | `client-a: call` | The server cannot find a binding for alice: it refuses the INVITE with `404 (Not Found)` and the warning `141 user unknown to the participating function` (TS 24.379 clause 10.1.1.3.1.1 step 2a), and invites nobody. |
 | 6 | (wait), then `client-a: call`, `ptt`, `hangup` | Each client renews its access token and sends it in a PUBLISH with `SIP-If-Match` (a modification of its publication). The new MCPTT server does not know the entity tag: `412 (Conditional Request Failed)`, RFC 3903 section 6. The client considers itself not authorised (TS 24.379 clause 7.2.2), sends a new PUBLISH without `SIP-If-Match` (RFC 3903 section 5), is authorised, subscribes to its affiliation status and affiliates again; it does not register again. The MCData server, which did not restart, answers `200 OK` to the same renewal. alice's group call works again. |
-| 7 | `docker compose stop client-b`, the flow client, `client-a: private <bob> manual` twice | bob's flow client clears bob's registrations, has a Contact with an `alias` parameter refused (`400`), registers over its flow (`+sip.instance`, `reg-id=1`, `ob`; the SIP core answers with `Require: outbound`), is authorised and subscribes to its affiliation status. The server's NOTIFY (a request in a dialog) and alice's private call INVITE (an initial request to bob's AoR) reach it over the flow, at the port it sent from. It answers `486` and closes the flow. alice's next call to bob fails at once: the SIP core has no flow for the binding, does not connect to its address and answers the MCPTT server `430 (Flow Failed)`. |
+| 7 | `docker compose stop client-b`, the flow client, `client-a: private <bob> manual` twice | bob's flow client clears bob's registrations (the SIP core deregisters him at the MCPTT and MCData servers with third-party REGISTERs; their NOTIFYs that end his old subscriptions cannot reach the stopped client-b: `478`), has a Contact with an `alias` parameter refused (`400`), registers over its flow (`+sip.instance`, `reg-id=1`, `ob`; the SIP core answers with `Require: outbound`), is authorised and subscribes to its affiliation status. The server's NOTIFY (a request in a dialog) and alice's private call INVITE (an initial request to bob's AoR) reach it over the flow, at the port it sent from. It answers `486` and closes the flow. alice's next call to bob fails at once: the SIP core has no flow for the binding, does not connect to its address and answers the MCPTT server `430 (Flow Failed)`. |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/21-resilience-run.pcap.gz`. The folder also holds a reference run,
-[`captures/21-resilience-full.pcap.gz`](captures/21-resilience-full.pcap.gz) (202 KB, 4 295 frames, 77 s): the frame numbers below and in the call flow are
+[`captures/21-resilience-full.pcap.gz`](captures/21-resilience-full.pcap.gz) (215 KB, 4 488 frames, 83 s): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.21.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -183,64 +184,69 @@ The capture filter is `ip and not host 172.31.21.1 and (tcp port 5060 or (udp an
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS (sign-in, token renewal) and the host's own traffic on the bridge (172.31.21.1) are left
-out.
+DNS, the encrypted HTTPS (sign-in, token renewal), the CRL fetches (HTTP on 8080/tcp) and the host's own traffic on the
+bridge (172.31.21.1) are left out.
 
 Useful display filters:
 
 | Filter | Shows |
 |---|---|
-| `sip.Method == "REGISTER"` | Each client's registration: at the start, client-a's after its restart (6.7 s), and the flow client's (75.7 s). After the server restart nobody registers again. |
+| `sip.Method == "REGISTER"` | Each client's registration: at the start, client-a's after its restart (13.0 s), and the flow client's (82.5 s), with the SIP core's third-party REGISTERs to the servers when it clears bob's bindings. After the server restart nobody registers again. |
 | `sip.Event == "poc-settings"` | Every service authorisation PUBLISH: at sign-in, the renewals of step 6, their `412` from the MCPTT server and the new publications that follow. |
-| `sip.Status-Code >= 400 && !(sip.Status-Code in {401 407})` | The refusals: the `404` of step 5, the `412`s of step 6, the `400`, `486`, `430` and `480` of step 7. |
+| `sip.Status-Code >= 400 && !(sip.Status-Code in {401 407})` | The refusals: the `481`s of step 2 (NOTIFYs on the subscriptions of client-a's old instance), the `404` of step 5, the `412`s of step 6, the `400`, `478`, `486`, `430` and `480` of step 7. |
 | `sip.Warning` | The `404` of step 5 and its warning `141`. |
-| `ip.addr == 172.31.21.102 && frame.number > 4185` | The flow client: every message to it goes to the port it sent its REGISTER from. |
-| `tcp.port == 48116` | The flow itself (the port of the reference run; yours differs). |
+| `ip.addr == 172.31.21.102 && frame.number > 4370` | The flow client: every message to it goes to the port it sent its REGISTER from. |
+| `tcp.port == 41748` | The flow itself (the port of the reference run; yours differs). |
 | `rtcp.app.name == "MCPT"` | Floor control of the two group calls. |
 
 What to look for, in the reference run (times from the first SIP message):
 
-- **The sign-in** (frames 67 to 362, alice's): her REGISTER (67, `401`, 78, `200 OK` 86), her service authorisation
-  PUBLISH (87, `407`, 92; at the server 100; `200 OK` 126) and her affiliation (252, 265; at the server 282; `200 OK`
-  362). The other three clients do the same in the same half second.
-- **client-a restarts** (frames 402 to 483, at 6.7 s): a new REGISTER (402, `401`, 406, `200 OK` 407), a new service
-  authorisation PUBLISH (408, `407`, 411; at the server 413; `200 OK` 415) without `SIP-If-Match`, and a new
-  affiliation (465, 479; 481; 483). No other client registers again.
-- **The first call** (frames 493 to 2043, at 7.2 s): alice's INVITE (493, `407`, 500), at the server (502); the
-  server's INVITEs to bob (510), client-c (520) and client-d (526), their `200 OK`s (512, 522, 528) and alice's (546).
-  Floor Request (668), Floor Granted (669), Floor Taken to the three others (670 to 672), alice's speech from 675, 337
-  RTP packets, Floor Release (2025), BYE (2035, `407`, 2038; `200 OK` 2043).
-- **The server restarts** between frames 2119 and 2127 (between 14.7 s and 16.0 s). Nothing on the wire shows it.
-- **The refused call** (frames 2127 to 2144, at 16.0 s): alice's INVITE (2127, `407`, 2134), at the server (2138),
-  `404 Not Found` from the server (2140) in 0.4 ms, with `Warning: 399 mcptt-server "141 user unknown to the
+- **The sign-in** (frames 286 to 432, alice's): her REGISTER (286, `401`, 290, `200 OK` 291), her subscription to her
+  registration state (`Event: reg`, 292 to 295), her service authorisation PUBLISH (311, `407`, 315; at the server
+  317; `200 OK` 319) and her affiliation (391, 407; at the server 415; `200 OK` 432). The other three clients do the
+  same in the same half second.
+- **client-a restarts** (frames 562 to 664, at 13.0 s): a new REGISTER (562, `401`, 566, `200 OK` 567), a new service
+  authorisation PUBLISH (583, `407`, 587; at the server 589; `200 OK` 591) without `SIP-If-Match`, and a new
+  affiliation (655, 660; 662; 664). The SIP core's NOTIFY on the registration subscription of the old instance (577)
+  and the MCPTT server's on its affiliation status subscription (666) get `481` (578, 668): the new instance does not
+  know those dialogs. No other client registers again.
+- **The first call** (frames 678 to 2224, at 13.6 s): alice's INVITE (678, `407`, 685), at the server (687); the
+  server's INVITEs to bob (695), client-c (704) and client-d (711), their `200 OK`s (697, 706, 713) and alice's (729).
+  Floor Request (850), Floor Granted (851), Floor Taken to the three others (852 to 855), alice's speech from 859, 337
+  RTP packets, Floor Release (2207), BYE (2217, `407`, 2220; `200 OK` 2224).
+- **The server restarts** between frames 2303 and 2313 (between 21.2 s and 22.8 s). Nothing on the wire shows it.
+- **The refused call** (frames 2313 to 2329, at 22.8 s): alice's INVITE (2313, `407`, 2320), at the server (2324),
+  `404 Not Found` from the server (2326) in 0.7 ms, with `Warning: 399 mcptt-server "141 user unknown to the
   participating function"` (TS 24.379 clause 4.4.2: warn-code 399, then the MCPTT warning code and its text), passed
-  to alice (2144). The server invites nobody.
-- **The renewals** (frames 2151 to 2539, from 60.0 s to 66.7 s): client-d first. Its PUBLISH to the MCPTT server
-  (2151, `407`, 2156) carries `SIP-If-Match` and a new access token; at the server (2161) it gets
-  `412 Conditional Request Failed` (2165, to client-d 2166). At once client-d publishes anew, without
-  `SIP-If-Match` (2167, `407`, 2174; at the server 2178; `200 OK` 2182, with a new `SIP-ETag`), and affiliates again
-  (2215, 2221; at the server 2230; `200 OK` 2247). Its renewal to the MCData server (2153, 2159) gets `200 OK` (2171).
-  bob (from 2227, at 60.0 s) and client-c (from 2258, at 60.1 s) the same; alice last, at 66.6 s, as her token is
-  the one of her restart: her renewal (2452, 2457; at the server 2462), `412` (2466, to alice 2468), her new
-  publication (2469, 2477; 2481; `200 OK` 2485), her affiliation status subscription (2489, 2506; `200 OK` 2515) and
-  her affiliation (2516, 2524; 2531; `200 OK` 2539). Nobody registers again.
-- **The second call** (frames 2558 to 4102, at 67.1 s): as the first. alice's INVITE (2558, 2565; 2567), the
-  server's INVITEs (2575, 2585, 2591), Floor Granted (2728), 337 RTP packets from 2736, BYE (4094, 4097).
-- **bob's flow** (frames 4189 to 4223, at 75.7 s): a REGISTER with `Contact: *` and `Expires: 0` (4189, `401`, 4193,
-  `200 OK` 4194) clears the old bindings; a REGISTER with an `alias` parameter in its Contact (4195, 4197) is refused,
-  `400 Contact alias parameter not allowed` (4198); the REGISTER over the flow (4199, 4201), from port 48116, with
-  `Contact: <sip:bob@….invalid;transport=tcp;ob>;+sip.instance=…;reg-id=1` and `Supported: outbound, path`. The SIP
-  core's `200 OK` (4202) has `Require: outbound` (RFC 5626 section 6) and lists the binding with
-  `received="sip:172.31.21.102:48116;transport=tcp"`: the flow. Then bob's service authorisation (4203, 4206;
-  `200 OK` 4212) and his subscription to his affiliation status (4213, 4215; at the server 4216). The server's NOTIFY
-  (4218) reaches bob over the flow (4223): to port 48116, with the Request-URI of his Contact,
-  `sip:bob@….invalid;transport=tcp;ob`.
-- **The call over the flow** (frames 4229 to 4261): alice's private call (4229, 4236; at the server 4238), the
-  server's INVITE to `sip:bob@mcx.test` (4242), and the SIP core's INVITE to bob (4246) over the flow, to port 48116.
-  bob's `486 Busy Here` (4248) goes back to alice (4261). bob closes the connection.
-- **The call to a closed flow** (frames 4267 to 4290, at 76.4 s): alice calls again (4267, 4273; 4275); the server's
-  INVITE to bob (4278) gets `430 Flow Failed` from the SIP core (4284, RFC 5626 section 5.3.1) without anything sent
-  towards bob, and alice gets `480 Temporarily Unavailable` (4290), 62 ms after her INVITE.
+  to alice (2329). The server invites nobody.
+- **The renewals** (frames 2334 to 2713, from 65.7 s to 73.0 s): bob first. His PUBLISH to the MCPTT server
+  (2334, `407`, 2340) carries `SIP-If-Match` and a new access token; at the server (2345) it gets
+  `412 Conditional Request Failed` (2359, to bob 2360). At once bob publishes anew, without
+  `SIP-If-Match` (2361, `407`, 2376; at the server 2378; `200 OK` 2380, with a new `SIP-ETag`), and affiliates again
+  (2409, 2414; at the server 2423; `200 OK` 2425). His renewal to the MCData server (2336, 2343) gets `200 OK` (2351).
+  client-d (from 2444, at 65.9 s) and client-c (from 2544, at 66.2 s) the same; alice last, at 73.0 s, as her token is
+  the one of her restart: her renewal (2644, 2649; at the server 2654), `412` (2661, to alice 2665), her new
+  publication (2666, 2671; 2675; `200 OK` 2677), her affiliation status subscription (2681, 2685; `200 OK` 2692) and
+  her affiliation (2694, 2700; 2704; `200 OK` 2713). Nobody registers again.
+- **The second call** (frames 2744 to 4288, at 73.6 s): as the first. alice's INVITE (2744, 2751; 2753), the
+  server's INVITEs (2761, 2770, 2777), Floor Granted (2915), 337 RTP packets from 2923, BYE (4281, 4284).
+- **bob's flow** (frames 4371 to 4416, at 82.5 s): a REGISTER with `Contact: *` and `Expires: 0` (4371, `401`, 4375,
+  `200 OK` 4376) clears the old bindings. The SIP core passes the deregistration on to the MCPTT and MCData servers in
+  third-party REGISTERs with `Expires: 0` (4378, 4382); each ends bob's old subscriptions with a NOTIFY to client-b's
+  old Contact (4379, 4385), which the SIP core cannot reach: `478` (4390, 4394). A REGISTER with an `alias` parameter
+  in its Contact (4377, 4384) is refused, `400 Contact alias parameter not allowed` (4388); the REGISTER over the
+  flow (4389, 4393), from port 41748, with `Contact: <sip:bob@….invalid;transport=tcp;ob>;+sip.instance=…;reg-id=1`
+  and `Supported: outbound, path`. The SIP core's `200 OK` (4396) has `Require: outbound` (RFC 5626 section 6) and
+  lists the binding with `received="sip:172.31.21.102:41748;transport=tcp"`: the flow. Then bob's service
+  authorisation (4397, 4400; `200 OK` 4405) and his subscription to his affiliation status (4406, 4408; at the
+  server 4409). The server's NOTIFY (4412) reaches bob over the flow (4416): to port 41748, with the Request-URI of
+  his Contact, `sip:bob@….invalid;transport=tcp;ob`.
+- **The call over the flow** (frames 4422 to 4454): alice's private call (4422, 4429; at the server 4431), the
+  server's INVITE to `sip:bob@mcx.test` (4435), and the SIP core's INVITE to bob (4439) over the flow, to port 41748.
+  bob's `486 Busy Here` (4441) goes back to alice (4454). bob closes the connection.
+- **The call to a closed flow** (frames 4460 to 4483, at 83.1 s): alice calls again (4460, 4466; 4468); the server's
+  INVITE to bob (4471) gets `430 Flow Failed` from the SIP core (4477, RFC 5626 section 5.3.1) without anything sent
+  towards bob, and alice gets `480 Temporarily Unavailable` (4483), 66 ms after her INVITE.
 
 ## 5. Stop or start over
 
@@ -258,11 +264,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository); step 7 runs the flow client in it too |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services and the CRL distribution point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository); step 7 runs the flow client in it too |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -350,6 +356,10 @@ sequenceDiagram
     participant A as client-a (alice)
     B->>K: REGISTER Contact: *, Expires: 0
     K-->>B: 200 OK
+    K->>S: REGISTER (third party), Expires: 0
+    S-->>K: 200 OK
+    S->>K: NOTIFY terminated, to client-b's old Contact
+    K-->>S: 478 (client-b is stopped)
     B->>K: REGISTER, Contact with ;alias=
     K-->>B: 400 Contact alias parameter not allowed
     B->>K: REGISTER, Contact ….invalid;ob, +sip.instance, reg-id=1, Supported: outbound (opens the flow)
@@ -377,24 +387,25 @@ before and after the SIP core's challenge; "at S" is the message the SIP core pa
 
 | Message | Frames |
 |---|---|
-| Step 1: A REGISTER; 401; REGISTER; 200 OK | 67; 76; 78; 86 |
-| Step 1: A PUBLISH poc-settings; at S; 200 OK | 87, 92; 100; 126 |
-| Step 1: A PUBLISH presence (affiliation); at S; 200 OK | 252, 265; 282; 362 |
-| Step 2: A REGISTER; 401; REGISTER; 200 OK | 402; 404; 406; 407 |
-| Step 2: A PUBLISH poc-settings; at S; 200 OK | 408, 411; 413; 415 |
-| Step 2: A PUBLISH presence; at S; 200 OK | 465, 479; 481; 483 |
-| Step 3: A INVITE; at S; INVITE to B, C, D; their 200 OK; 200 OK to A | 493, 500; 502; 510, 520, 526; 512, 522, 528; 546 |
-| Step 3: Floor Request; Granted; Taken to B, C, D; A's speech; Floor Release; BYE; 200 OK | 668; 669; 670 to 672; 675; 2025; 2035, 2038; 2043 |
-| Step 5: A INVITE; at S; 404 with Warning 141; 404 to A | 2127, 2134; 2138; 2140; 2144 |
-| Step 6: D renewal to MCPTT; at S; 412; to D. To MCData; 200 OK | 2151, 2156; 2161; 2165; 2166. 2153, 2159; 2171 |
-| Step 6: D new PUBLISH poc-settings; at S; 200 OK. PUBLISH presence; at S; 200 OK | 2167, 2174; 2178; 2182. 2215, 2221; 2230; 2247 |
-| Step 6: B, C renewal to MCPTT; 412 to the client; new PUBLISH; 200 OK; affiliation 200 OK at S | 2227, 2234; 2271; 2272, 2278; 2311; 2382. 2258, 2263; 2297; 2301, 2306; 2339; 2416 |
-| Step 6: A renewal to MCPTT; at S; 412; to A | 2452, 2457; 2462; 2466; 2468 |
-| Step 6: A new PUBLISH poc-settings; at S; 200 OK; SUBSCRIBE presence; 200 OK; PUBLISH presence; at S; 200 OK | 2469, 2477; 2481; 2485; 2489, 2506; 2515; 2516, 2524; 2531; 2539 |
-| Step 6: A INVITE; at S; INVITE to B, C, D; 200 OK to A; Floor Granted; A's speech; BYE | 2558, 2565; 2567; 2575, 2585, 2591; 2606; 2728; 2736; 4094, 4097 |
-| Step 7: B REGISTER Contact *; 200 OK | 4189, 4193; 4194 |
-| Step 7: B REGISTER with alias; 400 | 4195, 4197; 4198 |
-| Step 7: B REGISTER over the flow; 200 OK with Require: outbound | 4199, 4201; 4202 |
-| Step 7: B PUBLISH poc-settings; 200 OK. SUBSCRIBE presence; at S; NOTIFY from S; NOTIFY to B | 4203, 4206; 4212. 4213, 4215; 4216; 4218; 4223 |
-| Step 7: A INVITE; at S; INVITE from S; INVITE to B; B 486; 486 to A | 4229, 4236; 4238; 4242; 4246; 4248; 4261 |
-| Step 7: A INVITE; at S; INVITE from S; 430 from the SIP core; 480 to A | 4267, 4273; 4275; 4278; 4284; 4290 |
+| Step 1: A REGISTER; 401; REGISTER; 200 OK | 286; 288; 290; 291 |
+| Step 1: A PUBLISH poc-settings; at S; 200 OK | 311, 315; 317; 319 |
+| Step 1: A PUBLISH presence (affiliation); at S; 200 OK | 391, 407; 415; 432 |
+| Step 2: A REGISTER; 401; REGISTER; 200 OK | 562; 564; 566; 567 |
+| Step 2: A PUBLISH poc-settings; at S; 200 OK | 583, 587; 589; 591 |
+| Step 2: A PUBLISH presence; at S; 200 OK | 655, 660; 662; 664 |
+| Step 3: A INVITE; at S; INVITE to B, C, D; their 200 OK; 200 OK to A | 678, 685; 687; 695, 704, 711; 697, 706, 713; 729 |
+| Step 3: Floor Request; Granted; Taken to B, C, D; A's speech; Floor Release; BYE; 200 OK | 850; 851; 852 to 855; 859; 2207; 2217, 2220; 2224 |
+| Step 5: A INVITE; at S; 404 with Warning 141; 404 to A | 2313, 2320; 2324; 2326; 2329 |
+| Step 6: B renewal to MCPTT; at S; 412; to B. To MCData; 200 OK | 2334, 2340; 2345; 2359; 2360. 2336, 2343; 2351 |
+| Step 6: B new PUBLISH poc-settings; at S; 200 OK. PUBLISH presence; at S; 200 OK | 2361, 2376; 2378; 2380. 2409, 2414; 2423; 2425 |
+| Step 6: D, C renewal to MCPTT; 412 to the client; new PUBLISH; 200 OK; affiliation 200 OK at S | 2444, 2449; 2464; 2465, 2470; 2476; 2513. 2544, 2549; 2564; 2565, 2570; 2576; 2613 |
+| Step 6: A renewal to MCPTT; at S; 412; to A | 2644, 2649; 2654; 2661; 2665 |
+| Step 6: A new PUBLISH poc-settings; at S; 200 OK; SUBSCRIBE presence; 200 OK; PUBLISH presence; at S; 200 OK | 2666, 2671; 2675; 2677; 2681, 2685; 2692; 2694, 2700; 2704; 2713 |
+| Step 6: A INVITE; at S; INVITE to B, C, D; 200 OK to A; Floor Granted; A's speech; BYE | 2744, 2751; 2753; 2761, 2770, 2777; 2791; 2915; 2923; 4281, 4284 |
+| Step 7: B REGISTER Contact *; 200 OK | 4371, 4375; 4376 |
+| Step 7: third-party REGISTER to the MCPTT and MCData servers; their NOTIFYs to client-b's old Contact; 478 | 4378, 4382; 4379, 4385; 4390, 4394 |
+| Step 7: B REGISTER with alias; 400 | 4377, 4384; 4388 |
+| Step 7: B REGISTER over the flow; 200 OK with Require: outbound | 4389, 4393; 4396 |
+| Step 7: B PUBLISH poc-settings; 200 OK. SUBSCRIBE presence; at S; NOTIFY from S; NOTIFY to B | 4397, 4400; 4405. 4406, 4408; 4409; 4412; 4416 |
+| Step 7: A INVITE; at S; INVITE from S; INVITE to B; B 486; 486 to A | 4422, 4429; 4431; 4435; 4439; 4441; 4454 |
+| Step 7: A INVITE; at S; INVITE from S; 430 from the SIP core; 480 to A | 4460, 4466; 4468; 4471; 4477; 4483 |

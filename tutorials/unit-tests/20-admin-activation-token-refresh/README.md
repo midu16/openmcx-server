@@ -33,7 +33,7 @@ and password, an authorisation code, and in exchange three tokens:
 
 - the **ID token**, for the client itself: who signed in;
 - the **access token**, for the servers: a signed JSON Web Token naming the user (`mcptt_id`), the client
-  (`client_id`) and the services, valid until its `exp` time. The client gives it to each server it uses in the SIP
+  (`mc_client_id`) and the services, valid until its `exp` time. The client gives it to each server it uses in the SIP
   PUBLISH of **service authorisation** (`Event: poc-settings`, TS 24.379 and TS 24.282 clause 7.2.2); the server checks
   the signature and keeps the client authorised only until the token expires;
 - the **refresh token**, kept by the client: with it the client gets a new access token from the IdMS without the
@@ -62,7 +62,7 @@ what the 3GPP servers read. Activation is its way to set up a device without typ
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer. The speech is a WAV file in
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer. The speech is a WAV file in
   `speech/`.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
@@ -74,7 +74,7 @@ docker compose run --rm setup
 ```
 
 The setup container runs the generator of the regression lab (`tools/prepare-prearranged-test.py --debug-sip --admin
---admin-image openmcx-admin:1.0.0 --private-call --token-ttl 120`). It writes `./config` with these parts:
+--admin-image openmcx-admin:develop --private-call --token-ttl 120`). It writes `./config` with these parts:
 
 - a new certificate authority with the servers' and clients' certificates;
 - the users `alice` (client-a), `bob` (client-b), `client-c` and `client-d`, with their passwords in the clients'
@@ -106,6 +106,7 @@ client-d sign in with their passwords as they start. client-e is not started yet
 | 172.31.20.40 | IdMS |
 | 172.31.20.49 | Credential Service |
 | 172.31.20.50 | MCX Admin |
+| 172.31.20.51 | CRL distribution point (`crl`, serves `lab.crl`) |
 | 172.31.20.101 | client-a, user `alice` (also where `admin.py` runs, as alice's computer) |
 | 172.31.20.102 | client-b, user `bob` |
 | 172.31.20.103, .104 | client-c, client-d (signed in, renew their tokens, otherwise not used) |
@@ -123,14 +124,14 @@ step 4, which watches the clients past the expiry of their tokens:
 ```
 3. alice issues erin's activation URL; erin's device (client-e) activates with it and signs in
   $ alice: an activation URL (and its QR code) for erin
-  https://mcxadmin:8443/activate/pvOmuGE8vk_R3f2guqtKsb0Y4yeEauLGDGfM6D0KU3Q#pin=-XPBAf4GkZeP_CFs8KQ10sHDa2h7o4fbXpC5ZAe5DGI
+  https://mcxadmin:8443/activate/KzWjO1KV75U1F8CmG0FGW1RwQuKxmeBp6xJKEu_2sCI#pin=D-xVkIVPl1Kpvh7e0DT5uixdg-5UBvOSqm7qyolqPJw
   $ docker compose --profile activation up -d client-e
   ok: client-e activated: registered and authorised as erin
   ok: client-e never used erin's password for the access token: it signed in with the refresh token
   ok: the activation URL works only once (404 the second time)
 
 4. The tokens expire: each client renews its own with the refresh token and publishes the new one
-  (watching the three clients for 131 s, until 15 s after the last of their current tokens expires)
+  (watching the three clients for 133 s, until 15 s after the last of their current tokens expires)
   ok: alice, bob and erin stay registered and authorised all along
   ok: each renewed its token at least once, by the refresh token, never with the password again
 ...
@@ -150,17 +151,17 @@ docker compose exec -T client-a python3 - activation < admin.py
 
 | Step | What happens |
 |---|---|
-| 1 | client-a to client-d register at the SIP core and sign in at the IdMS with their passwords. Each sends its access token to the MCPTT server and to the MCData server in a service authorisation PUBLISH (TS 24.379 and TS 24.282 clause 7.2.2), and subscribes to its configuration and affiliates. Each token is valid for 120 s. |
+| 1 | client-a to client-d register at the SIP core (and subscribe to their registration state, `Event: reg`) and sign in at the IdMS with their passwords. Each sends its access token to the MCPTT server and to the MCData server in a service authorisation PUBLISH (TS 24.379 and TS 24.282 clause 7.2.2), and subscribes to its configuration and affiliates. Each token is valid for 120 s. |
 | 2 | alice creates `erin` in MCX Admin (`PUT /v1/users/erin`, a copy of bob's profile and rights with erin's own identities and client ID). She gets a one-time set-password link from MCX Admin (`POST /v1/users/erin/password-link`), and erin sets her password at the IdMS with it. All HTTPS: nothing in the capture. |
 | 3 | alice issues the activation URL (`POST /v1/users/erin/activation`: the URL and a QR code). `run.sh` writes it, and erin's password, to `config/activate-e/`, and starts client-e with `--activate`. client-e fetches the bootstrap package, signs in at the IdMS with erin's password, gets its SIP credential and device certificate from the Credential Service, and saves its configuration with the refresh token instead of the password. Then, on the wire: its REGISTER, challenged with `401` and accepted with the new credential (TS 24.229 clause 5.1.1.2), and its service authorisation PUBLISH. A second GET of the URL gets `404`. |
 | 4 | About 60 s after each sign-in, each client uses its refresh token at the IdMS (HTTPS) and gets a new access token. It sends it in a PUBLISH with `SIP-If-Match` to the MCPTT server and, if it has MCData, to the MCData server; the `200 OK` carries a new entity tag for the next renewal. No client registers again, and none loses its authorisation when its first token expires. |
-| 5 | erin calls alice: a private call with automatic commencement (TS 24.379 clause 11.1.1), allowed by bob's ruleset that erin got. erin asks for the floor, talks, releases it and hangs up. alice's first token expired 34 s before, erin's 19 s before. |
+| 5 | erin calls alice: a private call with automatic commencement (TS 24.379 clause 11.1.1), allowed by bob's ruleset that erin got. erin asks for the floor, talks, releases it and hangs up. alice's first token expired 23 s before, erin's 16 s before. |
 | 6 | client-e restarts. It starts from its saved configuration: no activation URL, no password. It gets an access token with its refresh token, registers again (`401`, then `200`) and publishes the token in a new publication, without `SIP-If-Match`. |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/20-admin-activation-token-refresh-run.pcap.gz`. The folder also holds a
-reference run, [`captures/20-admin-activation-token-refresh-full.pcap.gz`](captures/20-admin-activation-token-refresh-full.pcap.gz) (112 KB, 1 682 frames, 157 s): the frame
+reference run, [`captures/20-admin-activation-token-refresh-full.pcap.gz`](captures/20-admin-activation-token-refresh-full.pcap.gz) (130 KB, 1 781 frames, 166 s): the frame
 numbers below and in the call flow are those of the reference. Wireshark opens the compressed file directly (or
 `gunzip` it first).
 
@@ -170,8 +171,9 @@ The capture filter is `ip and not host 172.31.20.1 and (tcp port 5060 or (udp an
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS (activation, sign-in, refresh) and the host's own traffic on the bridge (172.31.20.1) are left
-out: of the token renewal, the capture shows the result, the new token in a PUBLISH.
+DNS, the encrypted HTTPS (activation, sign-in, refresh), the CRL fetches (HTTP on 8080/tcp) and the host's own traffic
+on the bridge (172.31.20.1) are left out: of the token renewal, the capture shows the result, the new token in a
+PUBLISH.
 
 Useful display filters:
 
@@ -187,50 +189,54 @@ Useful display filters:
 **Reading a token.** In a service authorisation PUBLISH, open the `application/vnd.3gpp.mcptt-info+xml` part: the
 `<mcptt-access-token>` element holds the token, three base64url parts separated by dots. The middle part decoded
 (for example with `base64 -d`, after adding `=` to a multiple of 4 characters) is the token's claims. erin's first
-token, in frame 453:
+token, in frame 560:
 
 ```json
 {"iss": "https://idms:8443", "sub": "sip:erin.mcptt@mcx.test", "aud": "mcx-lab-server",
- "exp": 1791500276, "iat": 1791500156, "jti": "U-cRqQtHs4VwRKmq_4rACrYZocSjizr5zr4xsAzyXYo",
+ "exp": 1797574411, "iat": 1797574291, "jti": "C5DqCRkUoE-G3TwV9NeXbVvGxqRanUw_RDlWZPQoGw0",
  "mc_id": "sip:erin.mc@mcx.test", "mcptt_id": "sip:erin.mcptt@mcx.test", "sip_uri": "sip:erin@mcx.test",
- "client_id": "urn:uuid:5d3c9a1e-6f0b-4c1e-9a55-0000000000e5", "token_type": "access",
- "scope": "openid 3gpp:mc:ptt_service 3gpp:mc:ptt_key_management_service ..."}
+ "client_id": "mcx-lab-client", "mc_client_id": "urn:uuid:5d3c9a1e-6f0b-4c1e-9a55-0000000000e5",
+ "token_type": "access",
+ "scope": "openid 3gpp:mc:ptt_service 3gpp:mc:ptt_config_management_service 3gpp:mc:ptt_group_management_service"}
 ```
 
-`exp` minus `iat` is the 120 s lifetime; `client_id` is also in the `<mcptt-client-id>` element next to the token.
+`exp` minus `iat` is the 120 s lifetime; `mc_client_id` is also in the `<mcptt-client-id>` element next to the token
+(`client_id` names the IdMS client, the same for every device).
 Each renewal carries a token with a new `jti`, an `iat` before the old token's `exp`, and an `exp` 120 s later.
 
 What to look for, in the reference run (times from the start of the capture):
 
-- **alice signs in** (frames 232 to 270, at 5.4 s): her REGISTER (232), the SIP core's `401` (234), the REGISTER
-  with credentials (236) and `200 OK` (237). Her service authorisation PUBLISH to `sip:mcptt@mcx.test` (238, `407`
-  challenge, then 241) with `P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mcptt`, `Event: poc-settings`,
+- **alice signs in** (frames 295 to 462, at 14.6 s): her REGISTER (295), the SIP core's `401` (297), the REGISTER
+  with credentials (299) and `200 OK` (300), then her subscription to her registration state (`Event: reg`, 301 to
+  314). Her service authorisation PUBLISH to `sip:mcptt@mcx.test` (425, `407` challenge, then 429) with
+  `P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mcptt`, `Event: poc-settings`,
   `Expires: 4294967295` and a multipart body: the `mcptt-info` part with her access token and client ID, and the
   `poc-settings` part with her answer mode and selected user profile. The SIP core passes it on to the MCPTT server
-  (243), and the `200 OK` (247) carries an `ETag`. The same to `sip:mcdata@mcx.test` (248, 255), with the MCData ICSI
-  and an `mcdata-info` part (262 at the MCData server, `200 OK` 270). Her token: `iat` at 4.8 s, `exp` at 124.8 s.
-- **erin's device activates** (frames 444 to 491, at 14.5 s): the HTTPS before it is not in the capture. Her first
-  REGISTER (444) gets `401` (446); the second (448), with the digest credential the Credential Service issued, gets
-  `200 OK` (449). Then her service authorisation PUBLISH (450, `407`, 453), at the MCPTT server (455), `200 OK`
-  (459); her token's `sub` and `mcptt_id` are erin's. She subscribes to her configuration (460 to 491). She has no
-  MCData ID and never publishes to the MCData server.
-- **alice's first renewal** (frames 592 to 617, at 65.4 s, 60 s after she signed in): a PUBLISH to the MCPTT server
-  (592, `407`, 597) with `SIP-If-Match` set to the `ETag` of frame 247, and a new token (`iat` 64.8 s, `exp` 184.8 s),
-  at the MCPTT server (602), `200 OK` with a new `ETag` (608). The same to the MCData server (594, 600; 604; 612),
-  with the `ETag` of frame 270. Her MCData client then refreshes its MCData affiliation too, with `SIP-If-Match`
-  (614, 617). Her second renewal is at 125.4 s (780, 785), as her first token expires.
-- **erin's renewals** (frames 670 to 680 at 74.5 s, 858 to 868 at 134.5 s): the same pattern; each `SIP-If-Match` is
-  the `ETag` of the previous `200 OK` (459, then 680). Her first token expired at 133.8 s.
-- **The call** (frames 872 to 1612, from 148.8 s): erin's INVITE (872, `407`, 879) to `sip:mcptt@mcx.test`, at the
-  MCPTT server (881); the server's INVITE to alice (888, 892); alice's `200 OK` (894), the server's to erin (899, 905),
-  with no `180 Ringing`. Floor Idle to alice (901) and erin (909); the server would repeat it every second
-  (timer T7), but erin asks for the floor within half a second. erin's Floor Request (915), Floor
-  Granted (916), Floor Taken to alice (917), erin's speech from 920 (at alice from 921), 337 RTP packets. Floor
-  Release (1596), erin's BYE (1602, `407`, 1605), the BYE to alice (1612).
-- **erin's device restarts** (frames 1633 to 1648, at 157.2 s): nothing from client-e between the call and the
-  restart. Then a new REGISTER (1633, `401`, 1637, `200 OK` 1638) and a new service authorisation PUBLISH (1639,
-  `407`, 1642), without `SIP-If-Match`: a new publication. Its token was issued at 156.8 s, just before the REGISTER:
-  by the refresh grant, since the device has no password.
+  (431), and the `200 OK` (435) carries an `ETag`. The same to `sip:mcdata@mcx.test` (436, 447), with the MCData ICSI
+  and an `mcdata-info` part (455 at the MCData server, `200 OK` 462). Her token: `iat` at 14.4 s, `exp` at 134.4 s.
+- **erin's device activates** (frames 540 to 597, at 22.3 s): the HTTPS before it is not in the capture. Her first
+  REGISTER (540) gets `401` (542); the second (544), with the digest credential the Credential Service issued, gets
+  `200 OK` (545). She subscribes to her registration state (546 to 556). Then her service authorisation PUBLISH (557,
+  `407`, 560), at the MCPTT server (562), `200 OK` (566); her token's `sub` and `mcptt_id` are erin's. She subscribes
+  to her configuration (567 to 597). She has no MCData ID and never publishes to the MCData server.
+- **alice's first renewal** (frames 736 to 761, at 74.8 s, 60 s after she signed in): a PUBLISH to the MCPTT server
+  (736, `407`, 741) with `SIP-If-Match` set to the `ETag` of frame 435, and a new token (`iat` 74.4 s, `exp` 194.4 s),
+  at the MCPTT server (746), `200 OK` with a new `ETag` (757). The same to the MCData server (738, 744; 748; 754),
+  with the `ETag` of frame 462. Her MCData client then refreshes its MCData affiliation too, with `SIP-If-Match`
+  (755, 761). Her second renewal is at 134.8 s (911, 916), as her first token expires.
+- **erin's renewals** (frames 775 to 785 at 82.4 s, 949 to 959 at 142.4 s): the same pattern; each `SIP-If-Match` is
+  the `ETag` of the previous `200 OK` (566, then 785). Her first token expired at 141.4 s.
+- **The call** (frames 963 to 1700, from 157.0 s): erin's INVITE (963, `407`, 970) to `sip:mcptt@mcx.test`, at the
+  MCPTT server (972); the server's INVITE to alice (976, 980); alice's `200 OK` (982), the server's to erin (987, 994),
+  with no `180 Ringing`. Floor Idle to alice (990) and erin (997); the server would repeat it every second
+  (timer T7), but erin asks for the floor within 0.6 s. erin's Floor Request (1003), Floor
+  Granted (1004), Floor Taken to alice (1005), erin's speech from 1008 (at alice from 1009), 337 RTP packets. Floor
+  Release (1684), erin's BYE (1690, `407`, 1693), the BYE to alice (1700).
+- **erin's device restarts** (frames 1717 to 1748, at 165.6 s): nothing from client-e between the call and the
+  restart. Then a new REGISTER (1717, `401`, 1721, `200 OK` 1722), a new subscription to her registration state (the
+  SIP core's NOTIFY on the subscription of her previous run gets `481`, 1733) and a new service authorisation PUBLISH
+  (1737, `407`, 1741), without `SIP-If-Match`: a new publication. Its token was issued at 165.4 s, just before the
+  REGISTER: by the refresh grant, since the device has no password.
 - **Never in the capture**: a second REGISTER of alice or bob, a PUBLISH with `Expires: 0` (logging off), or a
   PUBLISH answered with anything but `407` or `200 OK`.
 
@@ -249,13 +255,13 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0` | The MCPTT server |
-| `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCData server |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the IdMS and the Credential Service |
-| `docker.io/openmcx/openmcx-admin:1.0.0` | MCX Admin (`openMCS/openmcs-admin` repository) |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop` | The MCPTT server |
+| `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCData server |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the IdMS, the Credential Service and the CRL distribution point |
+| `docker.io/openmcx/openmcx-admin:develop` | MCX Admin (`openMCS/openmcs-admin` repository) |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The database of the SIP core and MCX Admin |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -281,7 +287,7 @@ To use images you built yourself, change the `image:` lines in `docker-compose.y
 ## How it is put together
 
 - `docker-compose.yaml`: the regression lab of `prepare-prearranged-test.py --debug-sip --admin --admin-image
-  openmcx-admin:1.0.0 --private-call --token-ttl 120`, written for the published images by `tools/tutorial-compose.py`.
+  openmcx-admin:develop --private-call --token-ttl 120`, written for the published images by `tools/tutorial-compose.py`.
   Each container has a fixed address, so the capture reads by role. The status files are in a volume, and the
   capture runs on the lab's bridge. client-e is in the compose profile `activation`: its entrypoint passes
   `--activate` with the URL and the password file of `config/activate-e/`, which it reads only until it is activated.
@@ -298,7 +304,7 @@ To use images you built yourself, change the `image:` lines in `docker-compose.y
 
 Drawn from the reference capture and the clients' logs. The HTTPS messages (dashed) are not in the capture. Each
 SIP arrow passes through the SIP core, which is left out except where it challenges; ACKs, TCP acknowledgements and
-the configuration subscriptions are left out too.
+the registration and configuration subscriptions are left out too.
 
 Activation of erin's device (steps 2 and 3):
 
@@ -371,18 +377,18 @@ SIP core's challenge; "at S" is the message the SIP core passes on to the server
 
 | Message | Frames |
 |---|---|
-| Step 1: A REGISTER; 401; REGISTER; 200 OK | 232; 234; 236; 237 |
-| Step 1: A PUBLISH to MCPTT; at S; 200 OK (ETag) | 238, 241; 243; 247 |
-| Step 1: A PUBLISH to MCData; at the MCData server; 200 OK (ETag) | 248, 255; 262; 270 |
-| Step 3: E REGISTER; 401; REGISTER; 200 OK | 444; 446; 448; 449 |
-| Step 3: E PUBLISH to MCPTT; at S; 200 OK | 450, 453; 455; 459 |
-| Step 4: A renewal 1 to MCPTT; at S; 200 OK | 592, 597; 602; 608 |
-| Step 4: A renewal 1 to MCData; at the MCData server; 200 OK; MCData affiliation refresh | 594, 600; 604; 612; 614, 617 |
-| Step 4: A renewal 2, to MCPTT and MCData | 780, 785; 782, 788 |
-| Step 4: E renewal 1; at S; 200 OK | 670, 674; 676; 680 |
-| Step 4: E renewal 2; at S; 200 OK | 858, 862; 864; 868 |
-| Step 5: E INVITE; at S; INVITE to A; A 200 OK; 200 OK to E | 872, 879; 881; 888, 892; 894; 899, 905 |
-| Step 5: Floor Idle to E; E Floor Request; Granted; Taken to A; E's speech; at A | 909; 915; 916; 917; 920; 921 |
-| Step 5: E Floor Release; E BYE; BYE to A | 1596; 1602, 1605; 1612 |
-| Step 6: E REGISTER; 401; REGISTER; 200 OK | 1633; 1635; 1637; 1638 |
-| Step 6: E PUBLISH (new publication); at S; 200 OK | 1639, 1642; 1644; 1648 |
+| Step 1: A REGISTER; 401; REGISTER; 200 OK | 295; 297; 299; 300 |
+| Step 1: A PUBLISH to MCPTT; at S; 200 OK (ETag) | 425, 429; 431; 435 |
+| Step 1: A PUBLISH to MCData; at the MCData server; 200 OK (ETag) | 436, 447; 455; 462 |
+| Step 3: E REGISTER; 401; REGISTER; 200 OK | 540; 542; 544; 545 |
+| Step 3: E PUBLISH to MCPTT; at S; 200 OK | 557, 560; 562; 566 |
+| Step 4: A renewal 1 to MCPTT; at S; 200 OK | 736, 741; 746; 757 |
+| Step 4: A renewal 1 to MCData; at the MCData server; 200 OK; MCData affiliation refresh | 738, 744; 748; 754; 755, 761 |
+| Step 4: A renewal 2, to MCPTT and MCData | 911, 916; 913, 919 |
+| Step 4: E renewal 1; at S; 200 OK | 775, 779; 781; 785 |
+| Step 4: E renewal 2; at S; 200 OK | 949, 953; 955; 959 |
+| Step 5: E INVITE; at S; INVITE to A; A 200 OK; 200 OK to E | 963, 970; 972; 976, 980; 982; 987, 994 |
+| Step 5: Floor Idle to E; E Floor Request; Granted; Taken to A; E's speech; at A | 997; 1003; 1004; 1005; 1008; 1009 |
+| Step 5: E Floor Release; E BYE; BYE to A | 1684; 1690, 1693; 1700 |
+| Step 6: E REGISTER; 401; REGISTER; 200 OK | 1717; 1719; 1721; 1722 |
+| Step 6: E PUBLISH (new publication); at S; 200 OK | 1737, 1741; 1744; 1748 |

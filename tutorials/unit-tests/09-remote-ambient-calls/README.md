@@ -40,7 +40,7 @@ The tutorial is built on the scenarios `tests/integration/remote_group_call_scen
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -76,6 +76,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.9.10 | SIP core (Kamailio) |
 | 172.31.9.20 | MCPTT server |
 | 172.31.9.21 | MCData server (running, not used here) |
+| 172.31.9.51 | CRL distribution point (`crl`): the certificate revocation list the servers and clients fetch |
 | 172.31.9.101 | client-a, user `alice` |
 | 172.31.9.102 | client-b, user `bob` |
 | 172.31.9.103 | client-c, user `client-c` |
@@ -125,12 +126,12 @@ docker compose exec mcptt-server openmcx-mcptt-server --config /config/mcptt-ser
 | 9 | `client-b: ambient local <alice>`, `hangup` | client-b asks client-a to listen to it (`local-init`); client-a is told and may end it, and so may client-b. |
 | 10 | `ambient-release` (server); `client-b: call`; `client-c: private <bob>`; the timer | The server ends the call (clause 11.1.6.4.3): BYE to client-b, then BYE to client-a with the `<release-reason>` `administrator-action`, `call-request-initiated-by-listened-to-client`, `call-request-for-listened-to-client`, or, after 30 s, `private-call-expiry`. |
 | 11 | from client-c; to client-d (two) | 403 with warning 154 (no ambient listening right), 144 (client-d not in alice's `<PrivateCall>` list) and 127 (client-d may not be called). |
-| 12 | `client-c: private <bob>`, then `client-a: ambient remote <bob>` | client-b is in a private call: it refuses the ambient listening INVITE with 486 and warning 124 (clause 11.1.6.2.1.2 step 2) a): "an appropriate reject code ... and warning texts"), the server passes that on to client-a, and client-b's call goes on. (The 1.0.0 server refused a busy target itself with 480, without inviting it, as in the reference capture.) |
+| 12 | `client-c: private <bob>`, then `client-a: ambient remote <bob>` | client-b is in a private call: it refuses the ambient listening INVITE with 486 and warning 124 (clause 11.1.6.2.1.2 step 2) a): "an appropriate reject code ... and warning texts"), the server passes that on to client-a, and client-b's call goes on. |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/09-remote-ambient-calls-run.pcap.gz`. The folder also holds a reference run,
-[`captures/09-remote-ambient-calls-full.pcap.gz`](captures/09-remote-ambient-calls-full.pcap.gz) (318 KB, 7 612 frames, most of it the speech of the 30 s ambient
+[`captures/09-remote-ambient-calls-full.pcap.gz`](captures/09-remote-ambient-calls-full.pcap.gz) (335 KB, 7 776 frames, most of it the speech of the 30 s ambient
 listening call): the frame numbers below and in the call flows are those of the reference. Wireshark opens the
 compressed file directly (or `gunzip` it first).
 
@@ -140,7 +141,8 @@ The capture filter is `ip and not host 172.31.9.1 and (tcp port 5060 or (udp and
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.9.1) are left out.
+DNS, the encrypted HTTPS, the CRL downloads from `crl` (HTTP on 8080/tcp) and the host's own traffic on the bridge
+(172.31.9.1) are left out.
 
 Each request a client sends appears twice, because the SIP core challenges it with `407` first and the client sends
 it again with its credentials; the frame numbers below are those of the second one.
@@ -160,44 +162,43 @@ The Floor Deny's Reject Cause shows in Wireshark 4.2 only as the number `5` ("Re
 
 What to look for, in the reference run:
 
-- **Remotely initiated group call** (frames 429 to 576): client-a's MESSAGE (429) with `remotely-initiated-group-call-request`,
-  `<mcptt-request-uri>` the group and a `resource-lists` entry for bob. The server relays it to client-b (437) with
-  the group in `<mcptt-calling-group-id>` and bob in `<mcptt-request-uri>`. client-b's INVITE to the group (450) is an
-  ordinary prearranged call; the server invites alice (456), client-c (464) and client-d (473). client-b's report (512)
-  carries `remotely-initiated-call-outcome` `success` and reaches client-a (576). client-b then talks (from 649).
-- **Silent request** (frames 2172 to 2193): the relay to client-b (2180) has `<notify-remote-user>false`, and
-  client-b still places the call (2193).
-- **Refused requests** (frames 2491 to 2509, and 3119 to 3125): the 403s with warnings 157 (2497), 120 (2509) and 167
-  (3125); no MESSAGE reaches client-b for them.
-- **Busy remote user** (frames 2518 to 2709): client-b's own call (2518), the relayed request (2692), client-b's
-  report with outcome `fail` (2702) and no INVITE from client-b in between.
-- **Application priority** (frames 2810 to 2831): the relay carries `<ric-app-level-priority>mcpttp.5` (2818), and
-  client-b's INVITE carries `Resource-Priority: mcpttp.5` (2831).
-- **Ambient listening, remote-init** (frames 3134 to 3764): client-a's INVITE (3134) with `<session-type>ambient-listening`,
+- **Remotely initiated group call** (frames 546 to 663): client-a's MESSAGE (546) with `remotely-initiated-group-call-request`,
+  `<mcptt-request-uri>` the group and a `resource-lists` entry for bob. The server relays it to client-b (551) with
+  the group in `<mcptt-calling-group-id>` and bob in `<mcptt-request-uri>`. client-b's INVITE to the group (566) is an
+  ordinary prearranged call; the server invites alice (571), client-c (579) and client-d (586). client-b's report (637)
+  carries `remotely-initiated-call-outcome` `success` and reaches client-a (663). client-b then talks (from 762).
+- **Silent request** (frames 2278 to 2298): the relay to client-b (2283) has `<notify-remote-user>false`, and
+  client-b still places the call (2298).
+- **Refused requests** (frames 2574 to 2592, and 3182 to 3188): the 403s with warnings 157 (2580), 120 (2592) and 167
+  (3188); no MESSAGE reaches client-b for them.
+- **Busy remote user** (frames 2601 to 2792): client-b's own call (2601), the relayed request (2775), client-b's
+  report with outcome `fail` (2787) and no INVITE from client-b in between.
+- **Application priority** (frames 2889 to 2910): the relay carries `<ric-app-level-priority>mcpttp.5` (2894), and
+  client-b's INVITE carries `Resource-Priority: mcpttp.5` (2910).
+- **Ambient listening, remote-init** (frames 3197 to 3867): client-a's INVITE (3197) with `<session-type>ambient-listening`,
   `<ambient-listening-type>remote-init`, `Priv-Answer-Mode: Auto`, `mc_implicit_request` and `a=recvonly`. The server
-  invites client-b (3144) with `Alert-Info: <file:///dev/null>` and `a=recvonly`; client-b answers `sendonly` (3146).
-  client-a gets a 183 (3153) and a 200 OK (3155) with `Feature-Caps: *;+g.3gpp.mcptt.ambient-listening-call-release`.
-  Floor Granted goes to client-b (3159), Floor Taken naming bob, with no permission to request, to client-a (3160).
-  Speech flows only client-b → server → client-a (from 3162, 292 packets each way). client-a's Floor Request (3503)
-  gets a Floor Deny with cause 5 (3505). client-b sends no BYE; client-a's BYE (3756) ends the call (the server's BYE
-  to client-b, 3764).
-- **Ambient listening, local-init** (frames 3779 to 3856): client-b's INVITE (3779) with `local-init` and
-  `a=sendonly`; client-a is invited with the `Feature-Caps` release capability (3789), and client-b's 200 OK carries it
-  too (3800). client-b's BYE (3847) ends it.
+  invites client-b (3207) with `Alert-Info: <file:///dev/null>` and `a=recvonly`; client-b answers `sendonly` (3209).
+  client-a gets a 183 (3217) and a 200 OK (3219) with `Feature-Caps: *;+g.3gpp.mcptt.ambient-listening-call-release`.
+  Floor Granted goes to client-b (3222), Floor Taken naming bob, with no permission to request, to client-a (3223).
+  Speech flows only client-b → server → client-a (from 3226, 312 packets to the server and 311 on to client-a).
+  client-a's Floor Request (3574) gets a Floor Deny with cause 5 (3575). client-b sends no BYE; client-a's BYE (3858)
+  ends the call (the server's BYE to client-b, 3867).
+- **Ambient listening, local-init** (frames 3882 to 3971): client-b's INVITE (3882) with `local-init` and
+  `a=sendonly`; client-a is invited with the `Feature-Caps` release capability (3892), and client-b's 200 OK carries it
+  too (3904). client-b's BYE (3962) ends it.
 - **Server releases**: each time BYE to client-b first, then, after client-b's 200 OK, BYE with the `<release-reason>`
-  to client-a: `administrator-action` (3926, 3933), `call-request-initiated-by-listened-to-client` (4022, 4030),
-  `call-request-for-listened-to-client` (4370, 4378; the server invites client-b to client-c's call only after that,
-  4383) and `private-call-expiry`, 30.0 s after the INVITE (4434 → 7468, 7475).
-- **Refused ambient listening calls** (frames 7489 to 7533): the 403s with warnings 154 (7496), 144 (7514) and 127
-  (7533), with no invitation sent.
-- **Busy target**: client-c's private call to client-b, then client-a's ambient request; client-b answers the
-  server's INVITE 486 with warning 124, which reaches client-a. In the reference capture (the 1.0.0 images, frames 7544
-  to 7590) the server answered client-a's request (7583) 480 itself (7590), and client-b was not invited.
+  to client-a: `administrator-action` (4051, 4059), `call-request-initiated-by-listened-to-client` (4158, 4167),
+  `call-request-for-listened-to-client` (4514, 4523; the server invites client-b to client-c's call only after that,
+  4528) and `private-call-expiry`, 30.0 s after the INVITE (4580 → 7613, 7621).
+- **Refused ambient listening calls** (frames 7635 to 7679): the 403s with warnings 154 (7642), 144 (7660) and 127
+  (7679), with no invitation sent.
+- **Busy target** (frames 7690 to 7752): client-c's private call to client-b (7690), then client-a's ambient request
+  (7729); client-b answers the server's INVITE (7737) 486 with warning 124 (7739), which reaches client-a (7752).
 
-- **A group call by the listened-to user** (frames 4018 to 4041): client-b's group call (4018) first ends the ambient
-  call: BYE to client-b (4022), its 200 OK (4026), then BYE to client-a with `call-request-initiated-by-listened-to-client`
-  (4030), as TS 24.379 clause 11.1.6.4.3 orders it. Only then is client-a, an affiliated member, invited to client-b's
-  group call (4035), and it joins (200 OK, 4041).
+- **A group call by the listened-to user** (frames 4154 to 4177): client-b's group call (4154) first ends the ambient
+  call: BYE to client-b (4158), its 200 OK (4162), then BYE to client-a with `call-request-initiated-by-listened-to-client`
+  (4167), as TS 24.379 clause 11.1.6.4.3 orders it. Only then is client-a, an affiliated member, invited to client-b's
+  group call (4172), and it joins (200 OK, 4177).
 
 ## 5. Stop or start over
 
@@ -215,11 +216,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services (and the `crl` service, on `openmcx-common`) |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -264,8 +265,8 @@ sequenceDiagram
     A->>S: MESSAGE request-type remotely-initiated-group-call-request, resource-lists B, mcptt-request-uri group
     Note over S: Authorise A (157), refuse a preconfigured-use-only group (167), check B affiliated to group (120)
     S->>B: MESSAGE, mcptt-calling-group-id group, mcptt-request-uri B, calling user A
-    S-->>A: 200 OK
     B-->>S: 200 OK
+    S-->>A: 200 OK
     Note over B: Place a normal group call (unless silent, with no user indication)
     B->>S: INVITE group
     S->>A: INVITE (fan-out)
@@ -307,9 +308,9 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| Remote call: request A → S; relay S → B; B's INVITE; fan-out to A, client-c, client-d | 429; 437; 450; 456, 464, 473 |
-| Remote call: 200 OK to B; B's report; report to A | 493; 512; 576 |
-| Ambient: L's INVITE; S → T INVITE; T's 200 OK; 183 and 200 OK to L | 3134; 3144; 3146; 3153, 3155 |
-| Ambient: Floor Granted to T, Floor Taken to L; T's speech, to L; L's request, Floor Deny | 3159, 3160; 3162, 3164; 3503, 3505 |
-| Administrator release: BYE to T; T's 200 OK; BYE with release-reason to L | 3926; 3930; 3933 |
-| Timer release: INVITE; 30.0 s later BYE to T; BYE with release-reason to L | 4434; 7468; 7475 |
+| Remote call: request A → S; relay S → B; B's INVITE; fan-out to A, client-c, client-d | 546; 551; 566; 571, 579, 586 |
+| Remote call: 200 OK to B; B's report; report to A | 603; 637; 663 |
+| Ambient: L's INVITE; S → T INVITE; T's 200 OK; 183 and 200 OK to L | 3197; 3207; 3209; 3217, 3219 |
+| Ambient: Floor Granted to T, Floor Taken to L; T's speech, to L; L's request, Floor Deny | 3222, 3223; 3226, 3227; 3574, 3575 |
+| Administrator release: BYE to T; T's 200 OK; BYE with release-reason to L | 4051; 4055; 4059 |
+| Timer release: INVITE; 30.0 s later BYE to T; BYE with release-reason to L | 4580; 7613; 7621 |

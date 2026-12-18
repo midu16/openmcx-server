@@ -206,8 +206,13 @@ wait_for 'both may release the call' "st('client-a').get('mcvideo_ambient_releas
 mcx client-b mcvideo-hangup
 wait_for 'bob releases it' "idle('client-a', 'client-b')"
 
-step '10. Refused: bob may not make ambient viewing calls (403, warning 154)'
-refused 'bob'"'"'s ambient viewing call: 403 with warning 154' client-b 403 154 mcvideo-ambient "$ALICE" remote
+step '10. Refused: bob may not make ambient viewing calls'
+# Since the 1.0.0 release bob's client reads its own MCVideo user profile and does not send the call (TS 24.281 clause
+# 15.2.1.1: <allow-request-remote-initiated-ambient-viewing> absent or false); the 1.0.0 client sends it and the
+# server refuses it with 403 and warning 154 (clause 15.4.2 step 3). Either is the refusal.
+remember before "json.dumps(last('client-b'))"
+mcx client-b mcvideo-ambient "$ALICE" remote
+wait_for 'bob'"'"'s ambient viewing call refused: by his client (nothing sent), or by the server with 403 and warning 154' "(st('client-b').get('mcvideo_not_authorised') or {}).get('action') == 'allow-request-remote-initiated-ambient-viewing' or (json.dumps(last('client-b')) != saved['before'] and idle('client-b') and last('client-b').get('status') == 403 and '154' in last('client-b').get('warning', ''))"
 
 step '11. A call to the viewed-to user ends the ambient viewing call'
 mcx client-a mcvideo-ambient "$BOB" remote

@@ -40,7 +40,7 @@ and uses the same images. [Unit Test Tutorial 13](../13-mcdata-sds-status/README
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer. No TUN device or extra privilege
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer. No TUN device or extra privilege
   is needed: the tunnel is ordinary UDP.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
@@ -77,6 +77,7 @@ then signs in to MCPTT and to MCData.
 | 172.31.15.10 | SIP core (Kamailio) |
 | 172.31.15.20 | MCPTT server (running, not used here) |
 | 172.31.15.21 | MCData server |
+| 172.31.15.51 | CRL distribution point (`crl`): the certificate revocation list the servers and clients fetch |
 | 172.31.15.101 | client-a, user `alice`, tunnel address 10.77.0.1 |
 | 172.31.15.102 | client-b, user `bob`, tunnel address 10.77.0.2 |
 | 172.31.15.103 | client-c, user `client-c`, tunnel address 10.77.0.3 |
@@ -125,18 +126,18 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/15-mcdata-ip-connectivity-run.pcap.gz`. The folder also holds a reference
-run, [`captures/15-mcdata-ip-connectivity-full.pcap.gz`](captures/15-mcdata-ip-connectivity-full.pcap.gz) (74 KB, 817 frames): the frame numbers below and in the call
+run, [`captures/15-mcdata-ip-connectivity-full.pcap.gz`](captures/15-mcdata-ip-connectivity-full.pcap.gz) (85 KB, 951 frames): the frame numbers below and in the call
 flow are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.15.1 and (tcp port 5060 or (udp and not port 53) or icmp)`: SIP on
 5060/tcp, with every TCP segment, so Wireshark rebuilds a message split over two segments, and every UDP flow. The
-tunnel is UDP on ports taken from the SDP, so the default filter already holds all of it. DNS, the encrypted HTTPS and
-the host's own traffic on the bridge (172.31.15.1) are left out.
+tunnel is UDP on ports taken from the SDP, so the default filter already holds all of it. DNS, the encrypted HTTPS, the
+CRL downloads from `crl` (HTTP on 8080/tcp) and the host's own traffic on the bridge (172.31.15.1) are left out.
 
 **To look inside the tunnel**, tell Wireshark that the tunnel ports carry GRE: **Analyze → Decode As…**, field
-`UDP port`, value the server's port (in the reference `41398`, then `53451`, `47630` and `47878`), current `GRE`.
+`UDP port`, value the server's port (in the reference `54479`, then `54690`, `55944` and `50241`), current `GRE`.
 Each datagram then shows GRE, IPv4 from 10.77.0.1 to 10.77.0.2 and the ICMP echo inside. From the command line:
-`tshark -r 15-mcdata-ip-connectivity-full.pcap.gz -d udp.port==41398,gre -d udp.port==53451,gre`.
+`tshark -r 15-mcdata-ip-connectivity-full.pcap.gz -d udp.port==54479,gre -d udp.port==54690,gre`.
 
 Useful display filters:
 
@@ -159,40 +160,40 @@ Three things Wireshark 4.2 shows in a confusing way:
 
 What to look for, in the reference run:
 
-- **Setup** (frames 433 to 461): client-a's INVITE (440, after the 407 to 433) with `one-to-one-ipconn` and
-  `m=application 53368 udp MCDATA`. The server invites bob (446, at bob 450) with `Referred-By: <sip:alice@mcx.test>`
-  and its own end `172.31.15.21:53451`. bob answers 200 OK (452, at the server 454) with its port 49473; only then does
-  the server answer client-a (457, at client-a 461) with its other end `172.31.15.21:41398`.
-- **Pings** (frames 469 to 500): five 104-byte datagrams from client-a to the server (469 to 473), the same five from
-  the server to bob (474 to 478), bob's five replies (479 to 483) relayed to client-a (484 to 488); then bob's three
-  1200-byte echoes (489 to 491, relayed 492 to 494) and client-a's replies (495 to 497, relayed 498 to 500). Every
+- **Setup** (frames 567 to 595): client-a's INVITE (574, after the 407 to 567) with `one-to-one-ipconn` and
+  `m=application 35130 udp MCDATA`. The server invites bob (580, at bob 584) with `Referred-By: <sip:alice@mcx.test>`
+  and its own end `172.31.15.21:54690`. bob answers 200 OK (586, at the server 588) with its port 41385; only then does
+  the server answer client-a (591, at client-a 595) with its other end `172.31.15.21:54479`.
+- **Pings** (frames 603 to 634): five 104-byte datagrams from client-a to the server (603 to 607), the same five from
+  the server to bob (608 to 612), bob's five replies (613 to 617) relayed to client-a (618 to 622); then bob's three
+  1200-byte echoes (623 to 625, relayed 626 to 628) and client-a's replies (629 to 631, relayed 632 to 634). Every
   datagram goes between the ports of the SDP.
-- **A packet for nobody** (frames 501 to 504): two echoes to 10.77.0.99 from client-a (501, 502), relayed to bob (503,
-  504), and no reply.
-- **The stranger** (frames 505 to 507): three datagrams from client-c (172.31.15.103) to the server's port 41398. The
+- **A packet for nobody** (frames 635 to 638): two echoes to 10.77.0.99 from client-a (635, 636), relayed to bob (637,
+  638), and no reply.
+- **The stranger** (frames 639 to 641): three datagrams from client-c (172.31.15.103) to the server's port 54479. The
   server sends nothing on to bob.
-- **Release** (frames 508 to 521): client-a's BYE (511, after the 407 to 508), the server's 200 OK to it (514), then
-  the server's BYE to bob (515, at bob 518) and bob's 200 OK (520). No datagram after it.
-- **Busy** (frames 526 to 607): client-a's session with client-c (533, invited 539, 200 OK 545, at client-a 554).
-  bob's INVITE (569) makes the server invite client-c (574), which answers 486 Busy Here (579); the server passes 486
-  back to bob (587, at bob 590). Then client-c's BYE (600) and the server's BYE to client-a (604, at client-a 607).
-- **Refusals** (frames 614 to 684): 403 with warning 200 to client-d (625, at client-d 629), 229 to client-a (644,
-  647), 230 to client-c (663, 666), 145 to client-a (681, 684). No invitation goes out for any of them.
-- **bob takes the alias** (frames 689 to 715): client-b subscribes to its functional alias status (690, after the 407
-  to 687; TS 24.282 clause 22.2.1.3); the MCData server accepts (695, at client-b 697) and its first NOTIFY lists no
-  activated alias (696, at client-b 700). client-b's PUBLISH activating `front-desk.fa` (704, after the 407 to 698) is
-  answered 200 (708, at client-b 709; clause 22.2.2.2.3 step 8), and the outcome comes by NOTIFY (711, at client-b
-  713): `<functionalAlias functionalAliasID="sip:front-desk.fa@mcx.test" status="activated"/>` (clause 22.2.2.2.5).
-- **The functional alias** (frames 720 to 792): client-a's INVITE to `front-desk.fa` (726) is answered 300 (730, at
-  client-a 734) with `<mcdata-request-uri>` naming bob; client-a invites bob through the server (744), with
-  `<called-functional-alias-URI>sip:front-desk.fa@mcx.test`; bob is invited (750, at bob 754), answers (756), and client-a
-  gets its 200 OK (764, at client-a 766). Two pings cross the tunnel (774 to 781), then bob's BYE (785) ends it.
+- **Release** (frames 642 to 657): client-a's BYE (646, after the 407 to 642), the server's 200 OK to it (649), then
+  the server's BYE to bob (650, at bob 654) and bob's 200 OK (656). No datagram after it.
+- **Busy** (frames 661 to 742): client-a's session with client-c (668, invited 674, 200 OK 680, at client-a 689).
+  bob's INVITE (704) makes the server invite client-c (709), which answers 486 Busy Here (714); the server passes 486
+  back to bob (722, at bob 725). Then client-c's BYE (735) and the server's BYE to client-a (739, at client-a 742).
+- **Refusals** (frames 749 to 819): 403 with warning 200 to client-d (760, at client-d 764), 229 to client-a (779,
+  782), 230 to client-c (798, 801), 145 to client-a (816, 819). No invitation goes out for any of them.
+- **bob takes the alias** (frames 824 to 850): client-b subscribes to its functional alias status (827, after the 407
+  to 824; TS 24.282 clause 22.2.1.3); the MCData server accepts (830, at client-b 832) and its first NOTIFY lists no
+  activated alias (831, at client-b 834). client-b's PUBLISH activating `front-desk.fa` (841, after the 407 to 833) is
+  answered 200 (845, at client-b 847; clause 22.2.2.2.3 step 8), and the outcome comes by NOTIFY (846, at client-b
+  848): `<functionalAlias functionalAliasID="sip:front-desk.fa@mcx.test" status="activated"/>` (clause 22.2.2.2.5).
+- **The functional alias** (frames 855 to 927): client-a's INVITE to `front-desk.fa` (861) is answered 300 (865, at
+  client-a 869) with `<mcdata-request-uri>` naming bob; client-a invites bob through the server (879), with
+  `<called-functional-alias-URI>sip:front-desk.fa@mcx.test`; bob is invited (885, at bob 889), answers (891), and client-a
+  gets its 200 OK (899, at client-a 901). Two pings cross the tunnel (909 to 916), then bob's BYE (920) ends it.
 
   > **The Contact of the controlling MCData function.** In its INVITE to the called client (TS 24.282 clause 20.4.1
   > step 7) and in its 200 OK to the caller (clause 6.3.7.1.23 steps 5 and 6 c)), the MCData server's Contact is an
   > MCData session identity, the MCData service URI with the session's `mcdata-session` parameter, with the media
   > feature tags `g.3gpp.mcdata.ipconn` and `isfocus` and the ICSI `urn:urn-7:3gpp-service.ims.icsi.mcdata.ipconn`
-  > (450, 461, 766). The 300 for the functional alias carries a session identity as well (732, clause 20.4.2 step
+  > (584, 595, 901). The 300 for the functional alias carries a session identity as well (865, clause 20.4.2 step
   > 5a1 B)). The clients send their ACK and BYE to that identity, and the SIP core routes them to the MCData server.
 
 ## 5. Stop or start over
@@ -211,11 +212,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the CMS |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the CMS |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -270,13 +271,13 @@ sequenceDiagram
     S->>B: BYE
 ```
 
-In the reference run Pa is 53368, Sa 41398, Sb 53451 and Pb 49473.
+In the reference run Pa is 35130, Sa 54479, Sb 54690 and Pb 41385.
 
 | Message | Frames |
 |---|---|
-| A → S INVITE (after the 407 to the first one); the server's 100 Trying | 440, 442; 444 |
-| S → B INVITE with Referred-By; B → S 200 OK | 446, 450; 452, 454 |
-| S → A 200 OK (only after B's 200 OK) | 457, 461 |
-| Echo requests A → S, S → B | 467 to 471; 472 to 476 |
-| Echo replies B → S, S → A | 477 to 481; 482 to 486 |
-| A → S BYE (after the 407 to the first one); S → A 200 OK; S → B BYE | 511, 512; 514, 517; 515, 518 |
+| A → S INVITE (after the 407 to the first one); the server's 100 Trying | 574, 576; 578 |
+| S → B INVITE with Referred-By; B → S 200 OK | 580, 584; 586, 588 |
+| S → A 200 OK (only after B's 200 OK) | 591, 595 |
+| Echo requests A → S, S → B | 603 to 607; 608 to 612 |
+| Echo replies B → S, S → A | 613 to 617; 618 to 622 |
+| A → S BYE (after the 407 to the first one); S → A 200 OK; S → B BYE | 646, 647; 649, 652; 650, 654 |

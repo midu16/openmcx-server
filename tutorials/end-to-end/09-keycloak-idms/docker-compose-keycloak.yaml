@@ -14,6 +14,7 @@
 #   5061/tcp          SIP core (TLS)
 #   8443/tcp          Keycloak (sign-in, and its admin console)
 #   8444/tcp          HTTP proxy (CMS, GMS, LMS, files)
+#   8081/tcp          CRL distribution point (http)
 #   4000-4199/udp     MCPTT speech, 5000-5199/udp MCPTT floor control
 # and for the dispatcher, on this computer's network: 8080/tcp (its page, 127.0.0.1 only), 5071/tcp (SIP),
 # 4400/udp and 5400/udp (speech and floor control), 7700-7701/udp (audio to the browser, 127.0.0.1 only).
@@ -41,6 +42,24 @@ services:
     environment:
       HOST_IP: ${HOST_IP:?set HOST_IP in .env to this computer's address on the Wi-Fi}
     volumes: ['.:/work']
+
+  # The CRL distribution point the certificates name (http://crl:8080/lab.crl, TS 33.310 clause 6.1.3a): the servers,
+  # the phones and the dispatcher check every server certificate against it and refuse one whose CRL they cannot get
+  # (clause 7.6). The phones and the dispatcher reach it at HOST_IP:8081 (8080 is the dispatcher's page).
+  crl:
+    logging: *logging
+    container_name: openmcx-kc-crl
+    image: ${OPENMCX_IMAGE_PREFIX-openmcx/}openmcx-common:${OPENMCX_TAG:-develop}
+    entrypoint: [python3, -u, -m, http.server, '8080', --directory, /crl]
+    command: []
+    ports: ['8081:8080']
+    volumes: ['./config/crl-point:/crl:ro']
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, 'http://127.0.0.1:8080/']
+      timeout: 3s
+      interval: 3s
+      retries: 30
+      start_period: 10s
 
   # SIP core: Kamailio, with its MySQL. CLIENT_SDP_CHECK: it checks each client's SDP address against the sender's, so
   # that the MCPTT server can accept the phones' own addresses.
@@ -76,6 +95,8 @@ services:
     - ./config/tls/sip-core.crt:/config/tls/sip-core.crt:ro
     - ./config/tls/sip-core.key:/config/tls/sip-core.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
     healthcheck:
@@ -155,6 +176,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   cms:
     logging: *logging
     container_name: openmcx-kc-cms
@@ -192,6 +216,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   kms:
     logging: *logging
     container_name: openmcx-kc-kms
@@ -229,6 +256,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   lms:
     logging: *logging
     container_name: openmcx-kc-lms
@@ -266,6 +296,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   content-server:
     logging: *logging
     container_name: openmcx-kc-content-server
@@ -303,6 +336,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   message-store:
     logging: *logging
     container_name: openmcx-kc-message-store
@@ -340,6 +376,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   notification-server:
     logging: *logging
     container_name: openmcx-kc-notification-server
@@ -375,6 +414,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   http-proxy:
     logging: *logging
     container_name: openmcx-kc-http-proxy
@@ -392,6 +434,8 @@ services:
     - ./config/tls/http-proxy.crt:/config/tls/http-proxy.crt:ro
     - ./config/tls/http-proxy.key:/config/tls/http-proxy.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:
@@ -436,6 +480,9 @@ services:
       start_period: 10s
 
   # The MCPTT and MCData servers.
+    depends_on:
+      crl:
+        condition: service_healthy
   mcptt-server:
     logging: *logging
     container_name: openmcx-kc-mcptt-server
@@ -455,6 +502,8 @@ services:
     - ./config/tls/mcptt-server.crt:/config/tls/mcptt-server.crt:ro
     - ./config/tls/mcptt-server.key:/config/tls/mcptt-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       gms:
@@ -488,6 +537,8 @@ services:
     - ./config/tls/mcdata-server.crt:/config/tls/mcdata-server.crt:ro
     - ./config/tls/mcdata-server.key:/config/tls/mcdata-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:
@@ -525,6 +576,8 @@ services:
     - ./config/tls/client-c.crt:/config/tls/client-c.crt:ro
     - ./config/tls/client-c.key:/config/tls/client-c.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       idms:
         condition: service_healthy
       mcptt-server:

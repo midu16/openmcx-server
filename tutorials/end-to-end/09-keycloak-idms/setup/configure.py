@@ -40,6 +40,8 @@ OUT = WORK / 'config'
 
 # The host ports docker-compose-keycloak.yaml publishes (host port -> container port 8443 for the HTTPS services).
 SIP_PORT, IDMS_PORT, PROXY_PORT = 5061, 8443, 8444
+# The CRL distribution point of the certificates (crl:8080), published on 8081 (8080 is the dispatcher's page).
+CRL_PORT = 8081
 # The dispatcher's web page, on this computer: Keycloak sends the browser back to its callback.
 DISPATCHER_PAGE = 'http://127.0.0.1:8080'
 # The phones' and the dispatcher's users (the generator's client-a, client-b and client-c).
@@ -81,7 +83,8 @@ def phone_bundle(ref, site, role, host):
         'mcdata': {'user_id': mcdata['user_id'], 'psi': mcdata['service_uri'], 'groups': [mcdata['group_id']],
                    'max_payload_size_sds_cplane_bytes': 1000, 'tdu1_seconds': 10},
         'media': {'port_range': [20000, 20400], 'amr_wb_mode': 2},
-        'endpoints': {f'sip-core:{SIP_PORT}': f'{host}:{SIP_PORT}', 'http-proxy:8443': f'{host}:{PROXY_PORT}'},
+        'endpoints': {f'sip-core:{SIP_PORT}': f'{host}:{SIP_PORT}', 'http-proxy:8443': f'{host}:{PROXY_PORT}',
+                      'crl:8080': f'{host}:{CRL_PORT}'},
     }
 
 
@@ -102,7 +105,7 @@ def dispatcher(ref, host):
     cfg['oauth'].update(login='browser', redirect_uri=DISPATCHER_PAGE + '/api/login/callback')
     # The servers' names, as the configuration names them, at this computer's published ports (TLS still checks the
     # names); sip-core itself resolves to HOST_IP in the container (docker-compose-keycloak.yaml).
-    cfg['address_map'] = {'http-proxy:8443': f'{host}:{PROXY_PORT}'}
+    cfg['address_map'] = {'http-proxy:8443': f'{host}:{PROXY_PORT}', 'crl:8080': f'{host}:{CRL_PORT}'}
     cfg['server_address'] = host
     cfg['control_fifo'] = '/run/mcx/control'
     cfg['status_file'] = '/run/mcx/status.json'

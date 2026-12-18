@@ -47,7 +47,7 @@ The purpose tag is the four most significant bits of a key identifier (TS 33.180
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -83,6 +83,7 @@ then fetches its identity keys from the KMS (HTTPS, not captured), signs in, upl
 | 172.31.12.10 | SIP core (Kamailio) |
 | 172.31.12.20 | MCPTT server |
 | 172.31.12.21 | MCData server (running, not used here) |
+| 172.31.12.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 | 172.31.12.101 | client-a, user `alice` |
 | 172.31.12.102 | client-b, user `bob` |
 | 172.31.12.103 | client-c, user `client-c` |
@@ -127,7 +128,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/12-protected-media-run.pcap.gz`. The folder also holds a reference run,
-[`captures/12-protected-media-full.pcap.gz`](captures/12-protected-media-full.pcap.gz) (236 KB, 3 793 frames): the frame numbers below and in the call flow are
+[`captures/12-protected-media-full.pcap.gz`](captures/12-protected-media-full.pcap.gz) (252 KB, 3 923 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.12.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -136,7 +137,7 @@ The capture filter is `ip and not host 172.31.12.1 and (tcp port 5060 or (udp an
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.12.1) are left out.
+DNS, the encrypted HTTPS, the CRL fetches (8080/tcp) and the host's own traffic on the bridge (172.31.12.1) are left out.
 
 Useful display filters:
 
@@ -169,28 +170,28 @@ Two things Wireshark 4.2 shows in a way that may surprise:
 
 What to look for, in the reference run:
 
-- **The CSKs** (frames 47 to 78): bob's PUBLISH (47), client-d's (58), client-c's (71), alice's (78), each with an
+- **The CSKs** (frames 56 to 445): client-c's PUBLISH (56), bob's (188), client-d's (294), alice's (445), each with an
   `application/mikey` part: an I_MESSAGE of data type 26 (SAKKE) whose CSB-ID is the CSK-ID, purpose tag 2 (alice's:
-  `0x2e9aceda`). The `<mcptt-access-token>` and the client ID next to it are `<EncryptedData>`.
-- **The GMK** (frames 483 to 490): the server's xcap-diff NOTIFYs to bob (483), client-d (488), client-c (489) and
-  alice (490), each with one `<mgktp:GKTP id="13756636">`: the GMK-ID `0x00d1e8dc`, purpose tag 0, the same for all.
+  `0x29781d76`). The `<mcptt-access-token>` and the client ID next to it are `<EncryptedData>`.
+- **The GMK** (frames 300 to 645): the server's xcap-diff NOTIFYs to client-c (300), bob (451), client-d (551) and
+  alice (645), each with one `<mgktp:GKTP id="108809422">`: the GMK-ID `0x067c4cce`, purpose tag 0, the same for all.
   They carry no signature (see the table above).
-  The I_MESSAGE inside (hex) is different for each member: its CSB-ID is the member's GUK-ID (alice's `0x0221afc6`),
+  The I_MESSAGE inside (hex) is different for each member: its CSB-ID is the member's GUK-ID (alice's `0x092c299c`),
   the GMK-ID diversified with the member's identity (TS 33.180 clause 5.2.3).
-- **The group call** (frames 595 to 2150): alice's INVITE (602, after the SIP core's `407` to 595) with
+- **The group call** (frames 719 to 2279): alice's INVITE (726, after the SIP core's `407` to 719) with
   `m=audio 4000 RTP/SAVP 96`, no `a=key-mgmt`, and its `<mcptt-request-uri>` and `<mcptt-client-id>` encrypted;
-  the server's INVITEs to bob (612), client-c (622) and client-d (628), each encrypted under that member's own CSK; the
-  200 OK to alice (641). Floor control: Floor Idle to bob (654) ends with `80000001` (E flag, index 1) and bob's CSK-ID
-  as MKI, to alice (666) with alice's; alice's Floor Ack and Floor Request from 703. alice's first speech packet (786)
-  ends with `00d1e8dc 0221afc6 00000000`: the GMK-ID, her GUK-ID, the ROC. The packet the server sends bob (791) carries
-  the very same payload: the server cannot decrypt it. alice ends the call (2147, 2150).
-- **The private call** (frames 2239 to 3688): alice's INVITE (2246) with `a=key-mgmt:mikey ARoFARDwXXsA…`, an
-  I_MESSAGE whose CSB-ID is the PCK-ID `0x10f05d7b` (purpose tag 1), and its resource-lists entry for bob encrypted.
-  The server's INVITE to bob (2256) carries the same I_MESSAGE, octet for octet. bob's 200 OK (2259, to alice 2268)
-  carries no key. alice's speech (from 2284) and bob's (from 2969) end with the PCK-ID as MKI. bob ends the call (3688).
-- **The new PCK** (frame 3708): the next offer's PCK-ID is `0x19a4d83c`.
-- **The tampered key** (frames 3758 to 3787): alice's INVITE (3765), the server's to bob (3775), bob's 488 with
-  `Warning: 399 mcx "136 authentication of the MIKEY-SAKKE I_MESSAGE failed"` (3777), relayed to alice (3787).
+  the server's INVITEs to bob (736), client-c (745) and client-d (752), each encrypted under that member's own CSK; the
+  200 OK to alice (767). Floor control: Floor Idle to bob (784) ends with `80000000` (E flag, index 0) and bob's CSK-ID
+  as MKI, to alice (802) with alice's; alice's Floor Ack and Floor Request from 843. alice's first speech packet (918)
+  ends with `067c4cce 092c299c 00000000`: the GMK-ID, her GUK-ID, the ROC. The packet the server sends bob (920) carries
+  the very same payload: the server cannot decrypt it. alice ends the call (2276, 2279).
+- **The private call** (frames 2357 to 3820): alice's INVITE (2364) with `a=key-mgmt:mikey ARoFAR+wUb0A…`, an
+  I_MESSAGE whose CSB-ID is the PCK-ID `0x1fb051bd` (purpose tag 1), and its resource-lists entry for bob encrypted.
+  The server's INVITE to bob (2374) carries the same I_MESSAGE, octet for octet. bob's 200 OK (2377, to alice 2386)
+  carries no key. alice's speech (from 2402) and bob's (from 3087) end with the PCK-ID as MKI. bob ends the call (3820).
+- **The new PCK** (frame 3838): the next offer's PCK-ID is `0x190eac70`.
+- **The tampered key** (frames 3888 to 3917): alice's INVITE (3895), the server's to bob (3905), bob's 488 with
+  `Warning: 399 mcx "136 authentication of the MIKEY-SAKKE I_MESSAGE failed"` (3907), relayed to alice (3917).
 
 ## 5. Stop or start over
 
@@ -208,11 +209,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the KMS and the GMS |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the KMS and the GMS, and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -323,15 +324,15 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| CSK PUBLISH: bob, client-d, client-c, alice | 47, 58, 71, 78 |
-| GKTP NOTIFY to bob, client-d, client-c, alice | 483, 488, 489, 490 |
-| Group INVITE A → core (after 407), core → S; S → B, C, D | 595, 602; 604; 612, 622, 628 |
-| 200 OK to A | 641 |
-| SRTCP Floor Idle to B, to A; A's floor control from | 654, 666; 703 |
-| SRTP speech A → S, S → B (same bytes) | 786, 791 |
-| BYE from A (after 407) | 2147, 2150 |
-| Private INVITE A → core with the PCK (after 407); core → B, unchanged | 2239, 2246; 2256 |
-| 200 OK from B, to A (no key) | 2259, 2268 |
-| SRTP speech A, B (MKI = PCK-ID) | from 2284, from 2969 |
-| Second private call: INVITE with a new PCK | 3708 |
-| Tampered key: INVITE A, to B; 488 from B, to A | 3765, 3775; 3777, 3787 |
+| CSK PUBLISH: bob, client-d, client-c, alice | 188, 294, 56, 445 |
+| GKTP NOTIFY to bob, client-d, client-c, alice | 451, 551, 300, 645 |
+| Group INVITE A → core (after 407), core → S; S → B, C, D | 719, 726; 728; 736, 745, 752 |
+| 200 OK to A | 767 |
+| SRTCP Floor Idle to B, to A; A's floor control from | 784, 802; 843 |
+| SRTP speech A → S, S → B (same bytes) | 918, 920 |
+| BYE from A (after 407) | 2276, 2279 |
+| Private INVITE A → core with the PCK (after 407); core → B, unchanged | 2357, 2364; 2374 |
+| 200 OK from B, to A (no key) | 2377, 2386 |
+| SRTP speech A, B (MKI = PCK-ID) | from 2402, from 3087 |
+| Second private call: INVITE with a new PCK | 3838 |
+| Tampered key: INVITE A, to B; 488 from B, to A | 3895, 3905; 3907, 3917 |

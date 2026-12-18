@@ -53,7 +53,7 @@ or deactivated alias left out. The aliases themselves are defined in the CMS (TS
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -86,6 +86,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.11.10 | SIP core (Kamailio) |
 | 172.31.11.20 | MCPTT server, which owns the aliases |
 | 172.31.11.21 | MCData server (running, not used here) |
+| 172.31.11.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 | 172.31.11.101 | client-a, user `alice` |
 | 172.31.11.102 | client-b, user `bob` |
 | 172.31.11.103 | client-c, user `client-c` |
@@ -138,7 +139,7 @@ docker compose exec client-c mcx-client --config /config/client-c.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/11-functional-aliases-run.pcap.gz`. The folder also holds a reference run,
-[`captures/11-functional-aliases-full.pcap.gz`](captures/11-functional-aliases-full.pcap.gz) (162 KB, 2 644 frames): the frame numbers below and in the call flow are
+[`captures/11-functional-aliases-full.pcap.gz`](captures/11-functional-aliases-full.pcap.gz) (169 KB, 2 768 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.11.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -147,7 +148,7 @@ The capture filter is `ip and not host 172.31.11.1 and (tcp port 5060 or (udp an
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.11.1) are left out.
+DNS, the encrypted HTTPS, the CRL fetches (8080/tcp) and the host's own traffic on the bridge (172.31.11.1) are left out.
 
 Useful display filters:
 
@@ -166,45 +167,45 @@ request again with credentials); the frames below are those of the request that 
 
 What to look for, in the reference run:
 
-- **The status subscription and activation** (frames 493 to 566): client-c's SUBSCRIBE (493, 496; 497 at the server)
+- **The status subscription and activation** (frames 591 to 663): client-c's SUBSCRIBE (591, 594; 595 at the server)
   has `Event: presence`, `Expires: 4294967295` and `<request-type>functional-alias-status-determination</request-type>`;
-  the server answers 200 (499) and sends the first NOTIFY (501, at client-c 505), with no alias. client-c's PUBLISH
-  (503, 509; 513 at the server) carries `Expires: 4294967295`, a `<p-id-fa>` and
-  `<fa:functionalAlias functionalAliasID="sip:patrol-car-12.alias@mcx.test"/>`; the server's 200 (515, to client-c 517)
-  repeats `Expires`, and its NOTIFY (516, at client-c 518) carries the same `<p-id-fa>` and patrol-car-12 with
-  `status="activated"`. client-d subscribes (528) and activates patrol-car-12 the same way (540; 200 546; NOTIFY 547).
-  client-c's next PUBLISH (560), which lists patrol-car-12 and duty-officer (every alias it wants active, clause
+  the server answers 200 (596) and sends the first NOTIFY (598, at client-c 600), with no alias. client-c's PUBLISH
+  (601, 608; 610 at the server) carries `Expires: 4294967295`, a `<p-id-fa>` and
+  `<fa:functionalAlias functionalAliasID="sip:patrol-car-12.alias@mcx.test"/>`; the server's 200 (612, to client-c 613)
+  repeats `Expires`, and its NOTIFY (614, at client-c 615) carries the same `<p-id-fa>` and patrol-car-12 with
+  `status="activated"`. client-d subscribes (625) and activates patrol-car-12 the same way (637; 200 643; NOTIFY 645).
+  client-c's next PUBLISH (657), which lists patrol-car-12 and duty-officer (every alias it wants active, clause
   9A.2.1.2 item 6 a)), gets 403 with `Warning: 399 mcptt-server "201 user not authorized to change
-  the functional alias status"` (564, 566), and no NOTIFY.
-- **The limit and take-over** (frames 568 to 665): alice subscribes (571) and activates duty-officer (583; 200
-  589; NOTIFY 590, `activated`). bob subscribes (602); his PUBLISH (614) gets 200 (620), and his NOTIFY (621)
-  lists duty-officer with `status="take-over-possible"`. bob's next PUBLISH (634) adds `<fa:take-over>true</fa:take-over>`:
-  200 (638), and the NOTIFY (640) lists duty-officer `activated`; alice's NOTIFY (646, at alice 647) no longer lists it.
-  alice's request (657) has no `<take-over>`, since she was not offered one: 200 (661), and her NOTIFY (663) still
+  the functional alias status"` (661, 663), and no NOTIFY.
+- **The limit and take-over** (frames 665 to 762): alice subscribes (668) and activates duty-officer (680; 200
+  686; NOTIFY 688, `activated`). bob subscribes (699); his PUBLISH (711) gets 200 (717), and his NOTIFY (719)
+  lists duty-officer with `status="take-over-possible"`. bob's next PUBLISH (731) adds `<fa:take-over>true</fa:take-over>`:
+  200 (735), and the NOTIFY (738) lists duty-officer `activated`; alice's NOTIFY (743, at alice 744) no longer lists it.
+  alice's request (754) has no `<take-over>`, since she was not offered one: 200 (758), and her NOTIFY (761) still
   lists no alias.
-- **A private call to patrol-car-12** (frames 671 to 733): client-a's INVITE (678) has `<call-to-functional-alias-ind>true` and
-  the resource list `sip:patrol-car-12.alias@mcx.test`. The server answers 300 (682, to client-a 686) with `<mcptt-request-uri>`
-  `sip:client-c.mcptt@mcx.test`, the session identity in the Contact, and nobody invited. client-a's new INVITE (696)
+- **A private call to patrol-car-12** (frames 768 to 830): client-a's INVITE (775) has `<call-to-functional-alias-ind>true` and
+  the resource list `sip:patrol-car-12.alias@mcx.test`. The server answers 300 (779, to client-a 783) with `<mcptt-request-uri>`
+  `sip:client-c.mcptt@mcx.test`, the session identity in the Contact, and nobody invited. client-a's new INVITE (793)
   names client-c in its list, carries `<called-functional-alias-URI>` patrol-car-12 and no indicator; the server's INVITE to
-  client-c (706) carries the called alias too; client-a gets 200 (721) and ends the call (733).
-- **Presentation** (frames 748 to 897): bob's INVITE to alice (755) and the server's INVITE to her (765) carry
-  `<functional-alias-URI>` duty-officer. alice's INVITE (813) asks for duty-officer too, but the server's INVITE to client-c
-  (823) leaves it out: duty-officer is bob's. bob's group call (871) presents duty-officer to alice (881), client-c (891)
-  and client-d (897).
-- **First-to-answer** (frames 1124 to 1185): client-a's INVITE (1131), `<session-type>first-to-answer</session-type>`
-  with the indicator; INVITEs to client-c (1142) and client-d (1146) with `Priv-Answer-Mode: Manual` and the called alias;
-  client-d's 200 (1160), the 200 to client-a (1168), then the CANCEL to client-c (1181) and its 487 (1185).
-- **Ad hoc** (frames 1213 to 1238): client-a's INVITE (1220) lists only `sip:patrol-car-12.alias@mcx.test`; the server invites
-  client-c (1230) and client-d (1238), each with the called alias, and not bob.
-- **Broadcast ad hoc** (frames 1399 to 2513): client-a's INVITE (1406) has `<broadcast-ind>true` and lists bob and
-  client-c, who are invited with it (1416, 1425). bob's Floor Request (1483) is denied (1484, cause 5). client-a's
-  Floor Request (1486), Floor Granted (1487), Floor Taken to bob and client-c (1488, 1489), then about 6.7 s of speech
-  from 1493, 337 RTP packets to each listener. client-a's Floor Release (2504) ends the call: BYEs to bob (2509), alice
-  (2511) and client-c (2513).
-- **Deactivation and an alias nobody holds** (frames 2530 to 2640): client-c's PUBLISH with `Expires: 0` (2534) gets 200
-  (2538), and its NOTIFY (2540) no longer lists patrol-car-12. bob's call to patrol-car-12 now gets a 300 naming client-d (2559), and
-  bob's INVITE (2573) reaches client-d (2583). bob's call to incident-commander (2632) gets 403 with
-  `Warning: 399 mcptt-server "145 unable to determine called party"` (2636, 2640); nobody is invited.
+  client-c (803) carries the called alias too; client-a gets 200 (818) and ends the call (830).
+- **Presentation** (frames 845 to 994): bob's INVITE to alice (852) and the server's INVITE to her (862) carry
+  `<functional-alias-URI>` duty-officer. alice's INVITE (910) asks for duty-officer too, but the server's INVITE to client-c
+  (920) leaves it out: duty-officer is bob's. bob's group call (968) presents duty-officer to alice (978), client-c (987)
+  and client-d (994).
+- **First-to-answer** (frames 1219 to 1280): client-a's INVITE (1226), `<session-type>first-to-answer</session-type>`
+  with the indicator; INVITEs to client-c (1238) and client-d (1242) with `Priv-Answer-Mode: Manual` and the called alias;
+  client-d's 200 (1257), the 200 to client-a (1266), then the CANCEL to client-c (1276) and its 487 (1280).
+- **Ad hoc** (frames 1310 to 1335): client-a's INVITE (1317) lists only `sip:patrol-car-12.alias@mcx.test`; the server invites
+  client-c (1327) and client-d (1335), each with the called alias, and not bob.
+- **Broadcast ad hoc** (frames 1507 to 2625): client-a's INVITE (1514) has `<broadcast-ind>true` and lists bob and
+  client-c, who are invited with it (1524, 1533). bob's Floor Request (1592) is denied (1593, cause 5). client-a's
+  Floor Request (1595), Floor Granted (1596), Floor Taken to bob and client-c (1597, 1599), then about 6.7 s of speech
+  from 1602, 337 RTP packets to each listener. client-a's Floor Release (2613) ends the call: BYEs to client-c (2621),
+  alice (2623) and bob (2625).
+- **Deactivation and an alias nobody holds** (frames 2642 to 2764): client-c's PUBLISH with `Expires: 0` (2646) gets 200
+  (2650), and its NOTIFY (2653) no longer lists patrol-car-12. bob's call to patrol-car-12 now gets a 300 naming client-d (2671), and
+  bob's INVITE (2685) reaches client-d (2695). bob's call to incident-commander (2756) gets 403 with
+  `Warning: 399 mcptt-server "145 unable to determine called party"` (2760, 2764); nobody is invited.
 
 ## 5. Stop or start over
 
@@ -222,11 +223,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the CMS with the alias definitions |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the CMS with the alias definitions, and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -306,14 +307,14 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| client-c's status SUBSCRIBE; 200; first NOTIFY | 493, 496, 497; 499, 502; 501, 505 |
-| client-c's PUBLISH (patrol-car-12); 200; NOTIFY, patrol-car-12 activated | 503, 509, 513; 515, 517; 516, 518 |
-| client-c's PUBLISH (patrol-car-12, duty-officer); 403, warning 201 | 556, 560, 562; 564, 566 |
-| alice's PUBLISH (duty-officer); 200; NOTIFY, activated | 577, 583, 587; 589, 591; 590, 592 |
-| bob's PUBLISH (duty-officer); 200; NOTIFY, take-over-possible | 608, 614, 618; 620, 622; 621, 623 |
-| bob's PUBLISH with take-over; 200; NOTIFY, activated; alice's NOTIFY | 630, 634, 636; 638, 641; 640, 642; 646, 647 |
-| alice's PUBLISH (duty-officer, no offer); 200; NOTIFY without it | 653, 657, 659; 661, 664; 663, 665 |
-| alice's INVITE to patrol-car-12; 300 | 678, 680; 682, 686 |
-| alice's INVITE to client-c; INVITE to client-c; 200 to alice | 696, 700; 706; 721 |
-| bob's INVITE to alice; INVITE to alice with duty-officer | 755, 757; 765 |
-| alice's INVITE to client-c; INVITE to client-c without the alias | 813, 815; 823 |
+| client-c's status SUBSCRIBE; 200; first NOTIFY | 591, 594, 595; 596, 599; 598, 600 |
+| client-c's PUBLISH (patrol-car-12); 200; NOTIFY, patrol-car-12 activated | 601, 608, 610; 612, 613; 614, 615 |
+| client-c's PUBLISH (patrol-car-12, duty-officer); 403, warning 201 | 653, 657, 659; 661, 663 |
+| alice's PUBLISH (duty-officer); 200; NOTIFY, activated | 674, 680, 684; 686, 687; 688, 689 |
+| bob's PUBLISH (duty-officer); 200; NOTIFY, take-over-possible | 705, 711, 715; 717, 718; 719, 720 |
+| bob's PUBLISH with take-over; 200; NOTIFY, activated; alice's NOTIFY | 727, 731, 733; 735, 737; 738, 739; 743, 744 |
+| alice's PUBLISH (duty-officer, no offer); 200; NOTIFY without it | 750, 754, 756; 758, 760; 761, 762 |
+| alice's INVITE to patrol-car-12; 300 | 775, 777; 779, 783 |
+| alice's INVITE to client-c; INVITE to client-c; 200 to alice | 793, 797; 803; 818 |
+| bob's INVITE to alice; INVITE to alice with duty-officer | 852, 854; 862 |
+| alice's INVITE to client-c; INVITE to client-c without the alias | 910, 912; 920 |

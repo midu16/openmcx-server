@@ -27,7 +27,7 @@ and the floor part of `tests/integration/prearranged_priority_scenario.py`, and 
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -66,6 +66,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.2.102 | client-b, user `bob` |
 | 172.31.2.103 | client-c, user `client-c` |
 | 172.31.2.104 | client-d, user `client-d` |
+| 172.31.2.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 
 ## 3. Run the steps
 
@@ -113,7 +114,7 @@ docker compose exec client-b mcx-client --config /config/client-b.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/02-floor-queue-priority-run.pcap.gz`. The folder also holds a reference run,
-[`captures/02-floor-queue-priority-full.pcap.gz`](captures/02-floor-queue-priority-full.pcap.gz) (75 KB, 1 103 frames): the frame numbers below and in the call flow
+[`captures/02-floor-queue-priority-full.pcap.gz`](captures/02-floor-queue-priority-full.pcap.gz) (88 KB, 1 389 frames): the frame numbers below and in the call flow
 are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.2.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -122,7 +123,7 @@ The capture filter is `ip and not host 172.31.2.1 and (tcp port 5060 or (udp and
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS and the host's own traffic on the bridge (172.31.2.1) are left out.
+DNS, the encrypted HTTPS, the CRL fetches (8080/tcp) and the host's own traffic on the bridge (172.31.2.1) are left out.
 
 Useful display filters:
 
@@ -135,33 +136,35 @@ Useful display filters:
 
 Two things Wireshark 4.2 shows in a confusing way:
 
-- **Floor Indicator "Unknown".** The server's floor messages carry the Floor Indicator `0x8400`: two bits at once, A
-  "Normal call" and F "Queueing supported" (TS 24.380 clause 8.2.3.15). Wireshark names only single values.
+- **Floor Indicator "Unknown".** The server's floor messages, and the clients' Floor Requests and most of their Floor
+  Releases, carry the Floor Indicator `0x8400`: two bits at once, A "Normal call" and F "Queueing supported" (TS
+  24.380 clause 8.2.3.15). Wireshark names only single values.
 - **The Floor Revoke's cause in the Info column.** The Info column takes the text from the Floor Deny causes and
   shows "Retry-after timer has not expired"; the packet details show the actual field, Reject Cause 4, "Media Burst
   pre-empted".
 
 What to look for, in the reference run:
 
-- **Negotiation** (frames 416 to 456): client-a's INVITE (423, after the SIP core's `407` challenge to 416) offers
-  `a=fmtp:MCPTT mc_floor_ssrc=…;mc_priority=10;mc_queueing`. The server's INVITE to client-b (429) offers
-  `mc_priority=90`, client-b's maximum, and client-b's answer (435) accepts it; client-c (440) gets 10.
-- **Queued request** (frames 541 to 624): client-a's Floor Request (541), Floor Granted (542), Floor Taken to client-b
-  and client-c (543, 544), client-a's speech from 548. client-b's Floor Request (585) is answered with Floor Queue
-  Position Info (588), not with a Floor Deny. client-b's Floor Queue Position Request (623) gets a fresh one (624).
-- **Leaving the queue** (frames 675 to 679): client-b's Floor Release (675), the server's Floor Ack (678) and Floor
-  Taken (679).
-- **Queued grant, accepted** (frames 714 to 820): client-b queues again (714, 716). client-a releases (759), and the
-  server sends Floor Granted to client-b (761) and Floor Taken to client-a (762). client-b's speech starts at 767,
-  after its user's `floor-confirm`. Its Floor Release (818) leaves the floor idle (Floor Idle from 820).
-- **Queued grant, never accepted** (frames 826 to 922): the server's Floor Granted to client-b (910) is repeated
-  one second later (916, T20), although client-b acknowledges each one. Exactly 2 s after the first, client-b sends
-  Floor Release (920): T132 has run out. A third Floor Granted is due at the same moment: here it follows the Floor
-  Release (918), and another run may show it just before. No speech from client-b in between.
-- **Pre-emption** (frames 928 to 1036): client-a holds the floor (928, 929). client-b's Floor Request at priority 90
-  (986) makes the server send Floor Revoke to client-a (987) and Floor Queue Position Info to client-b (988).
-  client-a releases (989), client-b gets Floor Granted (992) and talks from 998.
-- **End of the call** (frame 1042): client-a's BYE.
+- **Negotiation** (frames 570 to 608): client-a's INVITE (577, after the SIP core's `407` challenge to 570) offers
+  `a=fmtp:MCPTT mc_floor_ssrc=…;mc_priority=10;mc_queueing`. The server's INVITE to client-b (583) offers
+  `mc_priority=90`, client-b's maximum, and client-b's answer (589) accepts it; client-c (593) gets 10.
+- **Queued request** (frames 709 to 819): client-a's Floor Request (709), Floor Granted (710), Floor Taken to client-b
+  and client-c (711, 713), client-a's speech from 716. client-b's Floor Request (767) is answered with Floor Queue
+  Position Info (768), not with a Floor Deny. client-b's Floor Queue Position Request (818) gets a fresh one (819).
+- **Leaving the queue** (frames 869 to 871): client-b's Floor Release (869), the server's Floor Ack (870) and Floor
+  Taken (871).
+- **Queued grant, accepted** (frames 924 to 1036): client-b queues again (924, 925). client-a releases (975), and the
+  server sends Floor Granted to client-b (977) and Floor Taken to client-a (978). client-b's speech starts at 983,
+  after its user's `floor-confirm`. Its Floor Release (1034) leaves the floor idle (Floor Idle from 1036).
+- **Queued grant, never accepted** (frames 1042 to 1154): the server's Floor Granted to client-b (1144) is repeated
+  one second later (1150, T20), although client-b acknowledges each one. Exactly 2 s after the first, client-b sends
+  Floor Release (1152): T132 has run out. A third Floor Granted is due at the same moment: here the Floor Release
+  arrives first and the server sends none, and another run may show it just before. No speech from client-b in
+  between.
+- **Pre-emption** (frames 1160 to 1325): client-a holds the floor (1160, 1161). client-b's Floor Request at priority
+  90 (1260) makes the server send Floor Revoke to client-a (1261) and Floor Queue Position Info to client-b (1262).
+  client-a releases (1264), client-b gets Floor Granted (1266) and talks from 1272.
+- **End of the call** (frame 1331): client-a's BYE.
 
 ## 5. Stop or start over
 
@@ -179,11 +182,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -276,12 +279,12 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| Step 3: A Floor Request; Floor Granted; Floor Taken to B and C | 541; 542; 543, 544 |
-| Step 3: B Floor Request; Floor Queue Position Info; Floor Queue Position Request; Floor Queue Position Info | 585; 588; 623; 624 |
-| Step 4: B Floor Release; Floor Ack; Floor Taken | 675; 678; 679 |
-| Step 5: B Floor Request; Floor Queue Position Info; A Floor Release; Floor Granted to B; Floor Taken to A | 714; 716; 759; 761; 762 |
-| Step 5: B's speech; B Floor Release; Floor Idle | from 767; 818; from 820 |
-| Step 6: A Floor Request; Floor Granted; B Floor Request; Floor Queue Position Info; A Floor Release | 826; 827; 869; 870; 908 |
-| Step 6: Floor Granted to B, twice; B Floor Release; the third Floor Granted; Floor Idle | 910, 916; 920; 918; from 922 |
-| Step 7: A Floor Request; Floor Granted; B Floor Request; Floor Revoke to A; Floor Queue Position Info to B | 928; 929; 986; 987; 988 |
-| Step 7: A Floor Release; Floor Granted to B; Floor Taken to A; B's speech; B Floor Release; Floor Idle | 989; 992; 993; from 998; 1034; from 1036 |
+| Step 3: A Floor Request; Floor Granted; Floor Taken to B and C | 709; 710; 711, 713 |
+| Step 3: B Floor Request; Floor Queue Position Info; Floor Queue Position Request; Floor Queue Position Info | 767; 768; 818; 819 |
+| Step 4: B Floor Release; Floor Ack; Floor Taken | 869; 870; 871 |
+| Step 5: B Floor Request; Floor Queue Position Info; A Floor Release; Floor Granted to B; Floor Taken to A | 924; 925; 975; 977; 978 |
+| Step 5: B's speech; B Floor Release; Floor Idle | from 983; 1034; from 1036 |
+| Step 6: A Floor Request; Floor Granted; B Floor Request; Floor Queue Position Info; A Floor Release | 1042; 1043; 1094; 1095; 1142 |
+| Step 6: Floor Granted to B, twice; B Floor Release; Floor Idle | 1144, 1150; 1152; from 1154 |
+| Step 7: A Floor Request; Floor Granted; B Floor Request; Floor Revoke to A; Floor Queue Position Info to B | 1160; 1161; 1260; 1261; 1262 |
+| Step 7: A Floor Release; Floor Granted to B; Floor Taken to A; B's speech; B Floor Release; Floor Idle | 1264; 1266; 1267; from 1272; 1323; from 1325 |

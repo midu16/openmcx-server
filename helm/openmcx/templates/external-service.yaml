@@ -17,6 +17,7 @@ externalTrafficPolicy Local keeps the phones' addresses, which the SIP core chec
   (dict "name" "kms" "port" $p.kms "target" "ext-kms")
   (dict "name" "mcxadmin" "port" $p.admin "target" "ext-mcxadmin")
   (dict "name" "credentials" "port" $p.credentials "target" "ext-credentials")
+  (dict "name" "crl" "port" $p.crl "target" "ext-crl")
 -}}
 {{- $bases := list $m.mcptt.rtpPort $m.mcptt.floorPort -}}
 {{- if .Values.mcvideo.enabled }}
