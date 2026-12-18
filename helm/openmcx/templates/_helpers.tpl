@@ -129,11 +129,13 @@ resources:
 {{- end }}
 
 {{/*
-Init container waiting for TCP peers, as depends_on does in the Compose file: (dict "root" $ "peers" (list "sip-db:3306")).
+Init container waiting for TCP peers, as depends_on does in the Compose file: (dict "root" $ "peers" (list "sip-db:3306")),
+and for the CRL distribution point (crl:8080), which every OpenMCS server needs before its first TLS connection.
 The Services are headless: a name resolves once its pod is ready (or, for the SIP and Diameter peers, once it runs).
 */}}
 {{- define "openmcx.waitFor" -}}
-{{- if .peers }}
+{{- $peers := append (.peers | default list) "crl:8080" }}
+{{- if $peers }}
 - name: wait-for-peers
   image: {{ .root.Values.images.wait }}
   imagePullPolicy: {{ .root.Values.images.pullPolicy }}
@@ -141,7 +143,7 @@ The Services are headless: a name resolves once its pod is ready (or, for the SI
     - sh
     - -c
     - |
-      for peer in {{ join " " .peers }}; do
+      for peer in {{ join " " $peers }}; do
         host=${peer%:*}; port=${peer##*:}
         until nc -z -w 2 "$host" "$port"; do echo "waiting for $peer"; sleep 2; done
       done

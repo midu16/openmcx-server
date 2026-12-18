@@ -19,6 +19,7 @@ reach it on one address, `externalAddress`, the tutorial's `HOST_IP`.
 | `sip-core` | `openmcx-kamailio` | 5061/tcp (SIP over TLS) |
 | `idms`, `gms`, `cms`, `kms`, `lms`, `credentials`, `content-server`, `message-store`, `notification-server` | `openmcx-common` | `idms` 8443, `kms` 8445, `credentials` 8447 (tcp) |
 | `http-proxy` | `openmcx-http-proxy` | 8444/tcp |
+| `crl` | `openmcx-common` | 8081/tcp (CRL distribution point, http; 8080 in the cluster) |
 | `mcx-user-db` | `openmcx-user-db` | |
 | `mcptt-server` | `openmcx-mcptt-server` | 4000-4099/udp (speech), 5000-5099/udp (floor control) |
 | `mcdata-server` (`mcdata.enabled`) | `openmcx-mcdata-server` | |
@@ -183,7 +184,7 @@ helm install openmcx helm/openmcx -n openmcx \
 | `expose.type` | `hostPort` | `hostPort`, `LoadBalancer`, `NodePort` or `none`. |
 | `expose.colocate`, `expose.nodeSelector` | `true`, `{}` | Edge pods on one node; which node. |
 | `expose.service.*` | | Annotations, `loadBalancerClass`, `loadBalancerIP` of the external Service. |
-| `expose.ports.*` | 5061, 8443-8447 | `sip`, `idms`, `httpProxy`, `kms`, `admin`, `credentials`. |
+| `expose.ports.*` | 5061, 8443-8447, 8081 | `sip`, `idms`, `httpProxy`, `kms`, `admin`, `credentials`, `crl`. |
 | `expose.media.*` | 4000/5000, 7000/7200/7400 | First port of each media range; `portsPerBase` 100. |
 | `sipCore.tlsKeylog` | `false` | Troubleshooting only: the SIP core writes its TLS secrets to `/tmp/kamailio-tls-keylog.txt`, for Wireshark to decrypt a capture; tutorial 7, step 7. Never in production. |
 | `mcptt.pcf` | `{}` | The MCPTT server's N5 block (`pcf` of `mcptt-server.json`, [POLICY.md](../../docs/POLICY.md)), written by the setup Job; tutorial 7 sets it. |

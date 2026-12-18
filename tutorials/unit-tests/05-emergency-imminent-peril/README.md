@@ -30,7 +30,7 @@ The tutorial is built on the emergency, imminent peril and alert parts of the re
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -67,6 +67,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.5.10 | SIP core (Kamailio) |
 | 172.31.5.20 | MCPTT server |
 | 172.31.5.21 | MCData server (running, not used here) |
+| 172.31.5.51 | CRL distribution point (`crl`, serves `http://crl:8080/lab.crl`) |
 | 172.31.5.101 | client-a, user `alice` |
 | 172.31.5.102 | client-b, user `bob` |
 | 172.31.5.103 | client-c, user `client-c` |
@@ -117,7 +118,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/05-emergency-imminent-peril-run.pcap.gz`. The folder also holds a reference
-run, [`captures/05-emergency-imminent-peril-full.pcap.gz`](captures/05-emergency-imminent-peril-full.pcap.gz) (149 KB, 1 839 frames): the frame numbers below and in the
+run, [`captures/05-emergency-imminent-peril-full.pcap.gz`](captures/05-emergency-imminent-peril-full.pcap.gz) (159 KB, 1 999 frames): the frame numbers below and in the
 call flow are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.5.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -145,8 +146,8 @@ Two things Wireshark 4.2 shows in a confusing way:
 
 - **Floor Indicator "Unknown".** The server's floor messages carry the call type in the Floor Indicator with the F
   bit "Queueing supported" (TS 24.380 clause 8.2.3.15): `0x8400` (A, normal) in a normal call, `0x0C00` (E, imminent
-  peril) and `0x1400` (D, emergency). Wireshark names only single values; the clients' Floor Requests, with one bit,
-  show "Emergency call".
+  peril) and `0x1400` (D, emergency). Wireshark names only single values; the clients' floor messages carry the same
+  bits (`0x1400` in the emergency call) and show "Unknown" too.
 - **The Floor Revoke's cause in the Info column.** The Info column takes the text from the Floor Deny causes and
   shows "Retry-after timer has not expired"; the packet details show the actual field, Reject Cause 4, "Media Burst
   pre-empted".
@@ -156,46 +157,46 @@ clause 6.3.4.3.4, not a reaction to the steps.
 
 What to look for, in the reference run:
 
-- **The normal call** (frames 412 to 453): client-a's INVITE with `Resource-Priority: mcpttp.0` (419) and the 200 OK
-  (453).
-- **Imminent peril** (frames 546 to 594): client-a's re-INVITE with `mcpttp.10` and `<imminentperil-ind>` true (553,
-  after the `407` to 546), the server's re-INVITEs to client-b (561) and client-c (569), the 200 OK to client-a (565),
-  and the next Floor Idle, sent when T7 expires, with the E bit (594). The server's 200 OK to the re-INVITE (559)
+- **The normal call** (frames 562 to 600): client-a's INVITE with `Resource-Priority: mcpttp.0` (569) and the 200 OK
+  (600).
+- **Imminent peril** (frames 687 to 737): client-a's re-INVITE with `mcpttp.10` and `<imminentperil-ind>` true (695,
+  after the `407` to 687), the server's re-INVITEs to client-b (706) and client-c (709), the 200 OK to client-a (704),
+  and the next Floor Idle, sent when T7 expires, with the E bit (737). The server's 200 OK to the re-INVITE (700)
   carries `P-Asserted-Identity` and adds the `norefersub` and `tdialog` option tags to `Supported` (TS 24.379 clause
   10.1.1.4.7 steps 3 and 4); so do its 200 OKs to the later re-INVITEs.
-- **The emergency alert** (frames 606 to 626): client-a's MESSAGE (609) with `<alert-ind>` true and an
-  `application/vnd.3gpp.mcptt-location-info+xml` part, the server's MESSAGEs to client-b (615) and client-c (617), and
-  the confirmation to client-a (621) with `<alert-ind-rcvd>` true.
-- **Emergency** (frames 639 to 701): client-a's re-INVITE with `mcpttp.15`, `<emergency-ind>` and `<alert-ind>` true
-  (646), the 200 OK (658), the re-INVITEs to client-b (655) and client-c (659); the next Floor Idle, sent when T7
-  expires, has the D bit (701).
+- **The emergency alert** (frames 749 to 769): client-a's MESSAGE (752) with `<alert-ind>` true and an
+  `application/vnd.3gpp.mcptt-location-info+xml` part, the server's MESSAGEs to client-b (758) and client-c (764), and
+  the confirmation to client-a (766) with `<alert-ind-rcvd>` true.
+- **Emergency** (frames 782 to 829): client-a's re-INVITE with `mcpttp.15`, `<emergency-ind>` and `<alert-ind>` true
+  (790), the 200 OK (799), the re-INVITEs to client-b (802) and client-c (812); the next Floor Idle, sent when T7
+  expires, has the D bit (829).
   The participants learn of the emergency and the alert from these re-INVITEs only; members not in the call would get
   one MESSAGE instead (TS 24.379 clause 10.1.1.4.7 step 6 d)), and here every affiliated member is in the call.
-- **The correction** (frames 688 to 714): client-b's re-INVITE with `mcpttp.10` (695), the 200 OK at `mcpttp.15` (707)
-  with `Warning: 399 mcptt-server "149 SIP INFO request pending"`, and the SIP INFO (712, 714) with `Info-Package:
+- **The correction** (frames 835 to 855): client-b's re-INVITE with `mcpttp.10` (842), the 200 OK at `mcpttp.15` (850)
+  with `Warning: 399 mcptt-server "149 SIP INFO request pending"`, and the SIP INFO (853, 855) with `Info-Package:
   g.3gpp.mcptt-info`, `<emergency-ind>` true and `<imminentperil-ind>` false.
-- **A refused cancellation** (frames 722 to 736): client-c's re-INVITE with `mcpttp.0` (729), the 403 (733, 736) with
+- **A refused cancellation** (frames 863 to 883): client-c's re-INVITE with `mcpttp.0` (869), the 403 (874, 883) with
   `Warning: 399 mcptt-server "100 function not allowed due to user authorisation: emergency cancellation not
   authorized"` and `<emergency-ind>` true.
-- **Late entry** (frames 756 to 763): a MESSAGE to client-d as it affiliates (756, with `<emergency-ind>` true), then the
-  server's INVITE to client-d at `mcpttp.15` (760, 763), which also carries client-a's alert. There is no late alert
+- **Late entry** (frames 903 to 910): a MESSAGE to client-d as it affiliates (903, with `<emergency-ind>` true), then the
+  server's INVITE to client-d at `mcpttp.15` (907, 910), which also carries client-a's alert. There is no late alert
   MESSAGE: TS 24.379 clause 12.1.3.4 sends one only while the group has no call; with a call, the member is brought
   into it (late entry, clause 10.1.1.4.6).
-- **Emergency floor precedence** (frames 847 to 1000): client-b has the floor (847, 848); client-a's Floor Request
-  (924) makes the server send Floor Revoke to client-b (925) and Floor Queue Position Info to client-a (926);
-  client-b releases (928), client-a gets Floor Granted (930) and talks from 938.
-- **Back to normal** (frames 1008 to 1080): client-a's re-INVITE with `mcpttp.0` (1014), the re-INVITE to client-b
-  (1022), the 200 OK (1026); then the alert cancellation, a MESSAGE with `<alert-ind>` false (1067), sent on to the
-  others (1072 and on) and confirmed to client-a (1080).
-- **Refusals** (frames 1110 to 1139): client-c's re-INVITE for imminent peril (1117) and its alert MESSAGE (1134) both
-  get 403 (1126, 1139), with `"100 function not allowed due to user authorisation: imminent peril not authorized"` and
+- **Emergency floor precedence** (frames 983 to 1152): client-b has the floor (983, 984); client-a's Floor Request
+  (1080) makes the server send Floor Revoke to client-b (1081) and Floor Queue Position Info to client-a (1082);
+  client-b releases (1083), client-a gets Floor Granted (1086) and talks from 1094.
+- **Back to normal** (frames 1160 to 1237): client-a's re-INVITE with `mcpttp.0` (1167), the 200 OK (1176), the
+  re-INVITE to client-b (1177); then the alert cancellation, a MESSAGE with `<alert-ind>` false (1220), sent on to every
+  member, client-a included (1225 and on), and confirmed to client-a (1237).
+- **Refusals** (frames 1269 to 1298): client-c's re-INVITE for imminent peril (1275) and its alert MESSAGE (1293) both
+  get 403 (1285, 1298), with `"100 function not allowed due to user authorisation: imminent peril not authorized"` and
   `"... emergency alert not authorized"`; no alert from client-c reaches anyone.
-- **Calls that start at a priority** (frames 1226 to 1718): an initial INVITE at `mcpttp.10` (1233) with every member
-  invited at `mcpttp.10` (client-d at 1257), lowered by a re-INVITE at `mcpttp.0` (1402) and ended by client-a's BYE
-  (1455); then an initial INVITE at `mcpttp.15` (1548), ended by client-a's BYE (1718).
-- **The group's emergency state cancelled after the call** (frames 1800 to 1820): client-a's MESSAGE with
-  `Resource-Priority: mcpttp.0` and `<emergency-ind>` false (1803), the server's MESSAGEs to every member (client-d
-  at 1813) and the confirmation to client-a (1820) with `<emergency-ind-rcvd>` true.
+- **Calls that start at a priority** (frames 1390 to 1876): an initial INVITE at `mcpttp.10` (1397) with every member
+  invited at `mcpttp.10` (client-d at 1420), lowered by a re-INVITE at `mcpttp.0` (1564) and ended by client-a's BYE
+  (1616); then an initial INVITE at `mcpttp.15` (1708), ended by client-a's BYE (1876).
+- **The group's emergency state cancelled after the call** (frames 1953 to 1969): client-a's MESSAGE with
+  `Resource-Priority: mcpttp.0` and `<emergency-ind>` false (1956), the server's MESSAGEs to every member, client-a
+  included (1962; client-d at 1967) and the confirmation to client-a (1969) with `<emergency-ind-rcvd>` true.
 
 ## 5. Stop or start over
 
@@ -213,11 +214,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -310,9 +311,9 @@ The same messages in the reference capture (A = client-a 172.31.5.101, B = clien
 
 | Message | Frames |
 |---|---|
-| A → S re-INVITE imminent peril (`mcpttp.10`); S → B, S → C re-INVITE; 200 OK to A | 553, 558; 561, 569; 565 |
-| A → S re-INVITE emergency, alert (`mcpttp.15`); 200 OK to A; S → B, S → C re-INVITE | 646, 651; 658; 655, 659 |
-| B → S re-INVITE imminent peril; 200 OK at emergency; S → B INFO | 695, 697; 707; 712, 714 |
-| B Floor Request; Floor Granted to B; A Floor Request; Floor Revoke to B; Floor Queue Position Info to A | 847; 848; 924; 925; 926 |
-| B Floor Release; Floor Granted to A; Floor Taken to B; A's speech | 928; 930; 931; from 938 |
-| A → S re-INVITE normal (`mcpttp.0`); S → B re-INVITE; 200 OK to A | 1014, 1019; 1022; 1026 |
+| A → S re-INVITE imminent peril (`mcpttp.10`); S → B, S → C re-INVITE; 200 OK to A | 695, 699; 706, 709; 704 |
+| A → S re-INVITE emergency, alert (`mcpttp.15`); 200 OK to A; S → B, S → C re-INVITE | 790, 794; 799; 802, 812 |
+| B → S re-INVITE imminent peril; 200 OK at emergency; S → B INFO | 842, 844; 850; 853, 855 |
+| B Floor Request; Floor Granted to B; A Floor Request; Floor Revoke to B; Floor Queue Position Info to A | 983; 984; 1080; 1081; 1082 |
+| B Floor Release; Floor Granted to A; Floor Taken to B; A's speech | 1083; 1086; 1087; from 1094 |
+| A → S re-INVITE normal (`mcpttp.0`); S → B re-INVITE; 200 OK to A | 1167, 1171; 1177; 1176 |

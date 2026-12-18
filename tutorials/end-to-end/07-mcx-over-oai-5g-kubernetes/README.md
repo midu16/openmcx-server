@@ -46,7 +46,7 @@ kubectl get nodes                                    # openmcx-control-plane   R
 
 A cluster named `openmcx`, with one node (`kindest/node:v1.37.0`). The node publishes the ports the phones use on all
 of this computer's addresses: SIP over TLS (5061), IdMS, HTTP proxy, KMS, MCX Admin and Credential Service (TCP
-8443-8447), and the MCPTT and MCVideo servers' media (UDP 4000-4099, 5000-5099, 7000-7099, 7200-7299, 7400-7499).
+8443-8447), the CRL distribution point (TCP 8081), and the MCPTT and MCVideo servers' media (UDP 4000-4099, 5000-5099, 7000-7099, 7200-7299, 7400-7499).
 Creating it takes a few minutes: Docker sets up one forwarding per port. kind makes `kind-openmcx` kubectl's
 current context.
 

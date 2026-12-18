@@ -40,7 +40,7 @@ it differs from.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -74,6 +74,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.6.10 | SIP core (Kamailio) |
 | 172.31.6.20 | MCPTT server |
 | 172.31.6.21 | MCData server (running, not used here) |
+| 172.31.6.51 | CRL distribution point (`crl`, serves `http://crl:8080/lab.crl`) |
 | 172.31.6.101 | client-a, user `alice` |
 | 172.31.6.102 | client-b, user `bob` |
 | 172.31.6.103 | client-c, user `client-c` |
@@ -121,7 +122,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/06-broadcast-group-call-run.pcap.gz`. The folder also holds a reference
-run, [`captures/06-broadcast-group-call-full.pcap.gz`](captures/06-broadcast-group-call-full.pcap.gz) (209 KB, 6 523 frames, most of them speech): the frame numbers
+run, [`captures/06-broadcast-group-call-full.pcap.gz`](captures/06-broadcast-group-call-full.pcap.gz) (223 KB, 6 780 frames, most of them speech): the frame numbers
 below and in the call flow are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it
 first).
 
@@ -152,31 +153,31 @@ Two things Wireshark 4.2 shows in a confusing way:
 
 What to look for, in the reference run:
 
-- **The broadcast call** (frames 391 to 443): client-a's INVITE (398, after the SIP core's `407` challenge to 391)
-  has `<broadcast-ind>true</broadcast-ind>`. The server invites client-b (404, 408), client-c (415) and client-d (422),
-  each with `<broadcast-ind>true` and `Answer-Mode: Auto`, and answers client-a (438). The Floor Idle messages (435,
-  443) carry the Floor Indicator "Broadcast group call".
-- **Receive only** (frames 457 to 574): client-b's Floor Request on the idle floor (457) gets Floor Deny, cause 5
-  (458). client-a's Floor Request (467) is granted (469); client-b, client-c and client-d get Floor Taken (470 to
-  472) with "The receiver is not permitted to request floor (0)". client-a's speech starts at 474; client-c's request
-  (573) is denied (574).
-- **End of the transmission** (frames 1828 to 1861): client-a's Floor Release (1828), Floor Idle (from 1830), and the
-  server's BYEs to all four (from 1834; the one to client-a reaches it at 1855). No client sent a BYE.
-- **No conference subscription** (frames 1863 to 1946): a new broadcast (1863, 1869). client-b's SUBSCRIBE (1928)
-  is answered 480 with warning 105 (1935, 1936). client-a's BYE (1939) ends the broadcast for everyone (server BYEs
-  from 1946).
-- **Not authorised** (frames 1970 to 1985): client-c's broadcast INVITE (1970), answered 403 with warning 100 (1981,
-  1985). The server invites nobody.
-- **Group call in progress** (frames 1990 to 3301): a normal group call (1990), whose members do subscribe to the
-  roster (client-b at 2031). client-b leaves (2159) and tries a broadcast (2201): 486 with warning 100 (2212, 2216).
-  client-c talks in the normal call (2221, 2222) and client-a gets Floor Taken (2223) with "Normal call" and "The
+- **The broadcast call** (frames 544 to 598): client-a's INVITE (551, after the SIP core's `407` challenge to 544)
+  has `<broadcast-ind>true</broadcast-ind>`. The server invites client-b (557, 561), client-c (567) and client-d (575),
+  each with `<broadcast-ind>true` and `Answer-Mode: Auto`, and answers client-a (590). The Floor Idle messages (588,
+  598) carry the Floor Indicator "Broadcast group call".
+- **Receive only** (frames 609 to 758): client-b's Floor Request on the idle floor (609) gets Floor Deny, cause 5
+  (610). client-a's Floor Request (620) is granted (621); client-b, client-c and client-d get Floor Taken (622 to
+  625) with "The receiver is not permitted to request floor (0)". client-a's speech starts at 629; client-c's request
+  (757) is denied (758).
+- **End of the transmission** (frames 1980 to 2014): client-a's Floor Release (1980), Floor Idle (from 1982), and the
+  server's BYEs to all four (from 1990; the one to client-a reaches it at 1998). No client sent a BYE.
+- **No conference subscription** (frames 2017 to 2100): a new broadcast (2017, 2023). client-b's SUBSCRIBE (2081)
+  is answered 480 with warning 105 (2088, 2089). client-a's BYE (2092) ends the broadcast for everyone (server BYEs
+  from 2100).
+- **Not authorised** (frames 2123 to 2138): client-c's broadcast INVITE (2123), answered 403 with warning 100 (2134,
+  2138). The server invites nobody.
+- **Group call in progress** (frames 2143 to 3470): a normal group call (2143), whose members do subscribe to the
+  roster (client-b at 2184). client-b leaves (2309) and tries a broadcast (2351): 486 with warning 100 (2362, 2366).
+  client-c talks in the normal call (2377, 2378) and client-a gets Floor Taken (2379) with "Normal call" and "The
   receiver is permitted to request floor (1)".
-- **Late entry** (frames 3381 to 4830): the broadcast (3381) reaches client-a, client-b and client-c only. client-d's
-  affiliation (PUBLISH, 3434) makes the server invite it into the running call (3450, 3453). client-a's transmission
-  (3467) reaches client-d too (Floor Taken 3471); it ends at 4824 and the call with it (BYEs from 4830).
-- **Override** (frames 4858 to 6496): client-c's request (5007) is denied (5008). client-d's request (5054) makes the
-  server send Floor Revoke to client-a (5059), which releases (5060); client-d is granted (5062), client-a gets Floor
-  Taken (5063), and client-d's speech starts at 5070. Its release (6490) ends the call (BYEs from 6496).
+- **Late entry** (frames 3547 to 5009): the broadcast (3547) reaches client-a, client-b and client-c only. client-d's
+  affiliation (PUBLISH, 3600) makes the server invite it into the running call (3616, 3619). client-a's transmission
+  (3642) reaches client-d too (Floor Taken 3648); it ends at 4999 and the call with it (BYEs from 5009).
+- **Override** (frames 5036 to 6754): client-c's request (5234) is denied (5238). client-d's request (5309) makes the
+  server send Floor Revoke to client-a (5313), which releases (5314); client-d is granted (5316), client-a gets Floor
+  Taken (5317), and client-d's speech starts at 5324. Its release (6744) ends the call (BYEs from 6754).
 
 ## 5. Stop or start over
 
@@ -194,11 +195,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -274,13 +275,13 @@ gets). In the tutorial, client-b's denied request comes before client-a talks (s
 
 | Message | Frames |
 |---|---|
-| A → S INVITE with `broadcast-ind` | 398, 400 |
-| S → B, S → C INVITE with `broadcast-ind` | 404, 408; 415 |
-| S → A 200 OK | 438 |
-| S → B, S → A Floor Idle (B-bit) | 435; 443 |
-| B → S Floor Request; S → B Floor Deny cause 5 | 457; 458 |
-| A → S Floor Request; S → A Floor Granted; Floor Taken to B, C, D | 467; 469; 470 to 472 |
-| A → S AMR-WB RTP | from 474 |
-| C → S Floor Request; S → C Floor Deny cause 5 | 573; 574 |
-| A → S Floor Release; Floor Idle | 1828; from 1830 |
-| S → A, B, C, D BYE | from 1834 |
+| A → S INVITE with `broadcast-ind` | 551, 553 |
+| S → B, S → C INVITE with `broadcast-ind` | 557, 561; 567 |
+| S → A 200 OK | 590 |
+| S → B, S → A Floor Idle (B-bit) | 588; 598 |
+| B → S Floor Request; S → B Floor Deny cause 5 | 609; 610 |
+| A → S Floor Request; S → A Floor Granted; Floor Taken to B, C, D | 620; 621; 622 to 625 |
+| A → S AMR-WB RTP | from 629 |
+| C → S Floor Request; S → C Floor Deny cause 5 | 757; 758 |
+| A → S Floor Release; Floor Idle | 1980; from 1982 |
+| S → A, B, C, D BYE | from 1990 |

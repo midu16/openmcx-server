@@ -49,7 +49,7 @@ MESSAGE (clause 12.2.3); a notification that comes later goes on its own.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -89,6 +89,7 @@ then signs in to MCPTT and to MCData and affiliates to `operations`.
 | 172.31.13.10 | SIP core (Kamailio) |
 | 172.31.13.20 | MCPTT server (running, no call here) |
 | 172.31.13.21 | MCData server |
+| 172.31.13.51 | CRL distribution point (`crl`): the certificate revocation list the servers and clients fetch |
 | 172.31.13.101 | client-a, user `alice` |
 | 172.31.13.102 | client-b, user `bob` |
 | 172.31.13.103 | client-c, user `client-c` |
@@ -135,14 +136,14 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/13-mcdata-sds-status-run.pcap.gz`. The folder also holds a reference run,
-[`captures/13-mcdata-sds-status-full.pcap.gz`](captures/13-mcdata-sds-status-full.pcap.gz) (86 KB, 959 frames): the frame numbers below and in the call flow are
+[`captures/13-mcdata-sds-status-full.pcap.gz`](captures/13-mcdata-sds-status-full.pcap.gz) (98 KB, 1 102 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.13.1 and (tcp port 5060 or (udp and not port 53) or icmp)`: SIP on
 5060/tcp, with every TCP segment, so Wireshark rebuilds a message split over two segments. Short data over the
 signalling control plane needs nothing else: there is no media plane in this tutorial, and the only other traffic of
-the lab is the encrypted HTTPS to the common services. DNS and the host's own traffic on the bridge (172.31.13.1) are
-left out.
+the lab is the encrypted HTTPS to the common services and the CRL downloads from `crl` (HTTP on 8080/tcp). DNS and
+the host's own traffic on the bridge (172.31.13.1) are left out.
 
 Useful display filters:
 
@@ -170,40 +171,41 @@ says what they are (TS 24.282 clause 15): `01` SDS SIGNALLING PAYLOAD, `05` SDS 
 
 What to look for, in the reference run:
 
-- **MCData sign-in** (frames 21 to 363): each client's PUBLISH `poc-settings` to `sip:mcdata@mcx.test` (client-d's 21,
-  bob's 94, alice's 130, client-c's 187, each challenged by the SIP core with `407` first), then its affiliation,
-  a PUBLISH `presence` with an MCData PIDF (from 223).
-- **One-to-one SDS** (frames 416 to 449): alice's MESSAGE (420, after the `407` to 416) with
+- **MCData sign-in** (frames 60 to 529): each client's PUBLISH `poc-settings` to `sip:mcdata@mcx.test` (client-d's 60,
+  bob's 196, client-c's 330, alice's 459, each challenged by the SIP core with `407` first), then its affiliation,
+  a PUBLISH `presence` with an MCData PIDF (from 135).
+- **One-to-one SDS** (frames 560 to 593): alice's MESSAGE (564, after the `407` to 560) with
   `<request-type>one-to-one-sds</request-type>`, a `resource-lists` entry for bob and the two binary parts; the SIP
-  core passes it to the MCData server (422), which sends it to bob (424, to bob 429) with
-  `<mcdata-calling-user-id>sip:alice.mcdata@mcx.test</mcdata-calling-user-id>` and answers alice `202` (426, to alice
-  428). bob's reply (440, to alice 449) carries the InReplyTo field `21` with the first message's ID.
-- **Notifications** (frames 460 to 564): alice's SDS asking for delivery (460, the SDS SIGNALLING PAYLOAD ends with
-  `81`); bob's notification (473), a MESSAGE to the MCData service naming alice in `resource-lists`, with an SDS
-  NOTIFICATION of type `02`; the server passes it to alice (483). The read request (500, `82`) gets a type `03` only
-  after bob's display (bob's 516, to alice 524); the delivery-and-read request (540, `83`) gets one type `04` (564).
-- **Refusals** (frames 576 to 610): client-d's SDS (580) gets `403` with `Warning: 399 mcdata-server "200 …"` (584, to
-  client-d 586); alice's to client-d (592) gets `229` (596); client-c's to bob (604) gets `230` (608). None is sent on.
-- **Group SDS and one aggregated notification** (frames 612 to 674): alice's group SDS (616) with
-  `<request-type>group-sds</request-type>` and `81`; the server sends it to bob (620), client-c (622) and client-d
-  (629), with `<mcdata-calling-group-id>sip:operations@mcx.test</mcdata-calling-group-id>`, never to alice, and
-  answers `202` (624). The members' notifications (651, 655, 663) come back as one MESSAGE to alice (674) with three
+  core passes it to the MCData server (566), which sends it to bob (568, to bob 573) with
+  `<mcdata-calling-user-id>sip:alice.mcdata@mcx.test</mcdata-calling-user-id>` and answers alice `202` (570, to alice
+  572). bob's reply (584, to alice 593) carries the InReplyTo field `21` with the first message's ID.
+- **Notifications** (frames 604 to 708): alice's SDS asking for delivery (604, the SDS SIGNALLING PAYLOAD ends with
+  `81`); bob's notification (617), a MESSAGE to the MCData service naming alice in `resource-lists`, with an SDS
+  NOTIFICATION of type `02`; the server passes it to alice (627). The read request (644, `82`) gets a type `03` only
+  after bob's display (bob's 660, to alice 668); the delivery-and-read request (684, `83`) gets one type `04` (708).
+- **Refusals** (frames 720 to 754): client-d's SDS (724) gets `403` with `Warning: 399 mcdata-server "200 …"` (728, to
+  client-d 730); alice's to client-d (736) gets `229` (740); client-c's to bob (748) gets `230` (752). None is sent on.
+- **Group SDS and one aggregated notification** (frames 756 to 817): alice's group SDS (760) with
+  `<request-type>group-sds</request-type>` and `81`; the server sends it to bob (764), client-c (766) and client-d
+  (768), with `<mcdata-calling-group-id>sip:operations@mcx.test</mcdata-calling-group-id>`, never to alice, and
+  answers `202` (769). The members' notifications (803, 804, 807) come back as one MESSAGE to alice (817) with three
   SDS NOTIFICATION parts, each with its Sender, and the calling group but no calling user.
-- **Gathering for TDC1** (frames 691 to 767): after bob and client-d display the group SDS read request (695), the
-  first READ reaches the server at 727 and the two go to alice together at 751, 3.0 s later (TDC1). client-c's late
-  READ goes on its own (767), with client-c as calling user.
-- **Not affiliated** (frames 779 to 826): client-d's PUBLISH with `Expires: 0` (779, 782) ends its affiliation; the
-  group SDS (798) goes to bob (802) and client-c (804) only. client-d affiliates again (822, 826).
-- **Enhanced status** (frames 844 to 956): alice's status (844) is a group SDS whose DATA PAYLOAD holds content type
-  `06` and the text `1`; the server sends it to the three others (848, 850, 852), and each shows "On scene". bob's `2`
-  (880, sent on from 884). alice's unknown id `9`, sent with the test aid (916, sent on from 920), is discarded by each
-  member. client-c's status (952) gets `403` with warning `201` (956). The two the client refused itself (a group
+- **Gathering for TDC1** (frames 834 to 910): after bob and client-d display the group SDS read request (838), the
+  first READ reaches the server at 870 and the two go to alice together at 894, 3.0 s later (TDC1). client-c's late
+  READ goes on its own (910), with client-c as calling user.
+- **Not affiliated** (frames 922 to 969): client-d's PUBLISH with `Expires: 0` (922, 925) ends its affiliation; the
+  group SDS (941) goes to bob (945) and client-c (947) only. client-d affiliates again (965, 969).
+- **Enhanced status** (frames 987 to 1099): alice's status (987) is a group SDS whose DATA PAYLOAD holds content type
+  `06` and the text `1`; the server sends it to the three others (991, 993, 995), and each shows "On scene". bob's `2`
+  (1023, sent on from 1027). alice's unknown id `9`, sent with the test aid (1059, sent on from 1063), is discarded by
+  each member. client-c's status (1095) gets `403` with warning `201` (1099). The two the client refused itself (a group
   without enhanced status, an unknown id) never reach the network.
 
 One detail about order: TS 24.282 clause 9.2.2.4.2 lists the server sending the SDS on (step 6) before answering `202`
 (steps 7 and 8). The server's answer and its messages to the members are separate SIP transactions, so on the wire the
-`202` can come before the last copy, and in the reference run it does: for the group SDS above, `202` (624) comes
-after the copies to bob (620) and client-c (622) and before the one to client-d (629).
+`202` can come before the last copy. In the reference run the server sends it last, in the clause's order: for the
+group SDS above, `202` (769) comes after the copies to bob (764), client-c (766) and client-d (768); the SIP core
+then passes it to alice (774) before it passes on the copies to client-c (775) and client-d (777).
 
 ## 5. Stop or start over
 
@@ -222,11 +224,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the GMS and the CMS |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the GMS and the CMS |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -268,8 +270,8 @@ The group SDS with a delivery notification, from the regression's test report
 ([`tests/mcdata/MCDATA_SDS_TEST.md`](../../../tests/mcdata/MCDATA_SDS_TEST.md)). The SIP core is left out: every request
 and response passes through it, and it adds `P-Asserted-Identity`. The MCData server combines the participating and
 controlling functions. The recipients' `200 OK` responses end at the server; the sender learns about delivery only
-from the notifications it asked for. The report draws the `202` after the copies; in the reference run it comes
-between them (see the note above).
+from the notifications it asked for. The report draws the `202` after the copies, and in the reference run the server
+sends it after them too (see the note above).
 
 ```mermaid
 sequenceDiagram
@@ -296,8 +298,8 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| A → S MESSAGE group SDS with DELIVERY (alice to the SIP core, the SIP core to the server) | 616, 618 |
-| S → B, C, D MESSAGE (server to the SIP core) | 620, 622, 629 |
-| S → A 202 Accepted (server to the SIP core) | 624 |
-| B, C, D → S MESSAGE SDS NOTIFICATION DELIVERED (after the SIP core's `407`) | 651, 655, 663 |
-| S → A MESSAGE with the three notifications (server to the SIP core) | 674 |
+| A → S MESSAGE group SDS with DELIVERY (alice to the SIP core, the SIP core to the server) | 760, 762 |
+| S → B, C, D MESSAGE (server to the SIP core) | 764, 766, 768 |
+| S → A 202 Accepted (server to the SIP core) | 769 |
+| B, C, D → S MESSAGE SDS NOTIFICATION DELIVERED (after the SIP core's `407`) | 803, 804, 807 |
+| S → A MESSAGE with the three notifications (server to the SIP core) | 817 |

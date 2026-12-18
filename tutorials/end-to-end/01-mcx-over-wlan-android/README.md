@@ -27,6 +27,7 @@ on the same Wi-Fi as the computer activate with them. Then they call, chat and m
 | 8445/tcp | KMS |
 | 8446/tcp | MCX Admin: web console and activation |
 | 8447/tcp | Credential Service |
+| 8081/tcp | CRL distribution point (HTTP): the certificates' revocation list |
 | 4000-4199/udp, 5000-5199/udp | MCPTT speech and floor control |
 | 7000-7599/udp | MCVideo audio, transmission control and video |
 

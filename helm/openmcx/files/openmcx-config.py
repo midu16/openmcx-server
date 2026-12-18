@@ -33,7 +33,8 @@ import urllib.error
 import urllib.request
 
 # The external ports and media of tutorial 1 (configure.py writes these).
-DEFAULT_PORTS = {'sip': 5061, 'idms': 8443, 'httpProxy': 8444, 'kms': 8445, 'admin': 8446, 'credentials': 8447}
+DEFAULT_PORTS = {'sip': 5061, 'idms': 8443, 'httpProxy': 8444, 'kms': 8445, 'admin': 8446, 'credentials': 8447,
+                 'crl': 8081}
 DEFAULT_MEDIA = {'mcptt': {'rtpPort': 4000, 'floorPort': 5000},
                  'mcvideo': {'rtpPort': 7000, 'floorPort': 7200, 'videoPort': 7400}}
 MEDIA_FIELDS = {'rtpPort': 'rtp_port', 'floorPort': 'floor_port', 'videoPort': 'video_port'}
@@ -54,7 +55,7 @@ SA = pathlib.Path('/var/run/secrets/kubernetes.io/serviceaccount')
 
 def secret_files(config):
     """The configuration's files by Secret key: the top-level files, the servers' certificates and keys, the
-    Credential Service's CA key, the device CRL and IdMS's credential file. Not the test clients' files, the CA's
+    Credential Service's CA key, the device CRL, the CA's CRL (crl-point) and IdMS's credential file. Not the test clients' files, the CA's
     own working files or runtime state."""
     files = {}
     for path in sorted(config.rglob('*')):
@@ -73,6 +74,8 @@ def secret_files(config):
             key = 'issuer.ca.key'
         elif parts == ('crl', 'devices.crl'):
             key = 'devices.crl'
+        elif parts == ('crl-point', 'lab.crl'):
+            key = 'lab.crl'  # the CRL the certificates name (http://crl:8080/lab.crl); none before 1.1
         elif parts == ('idms-data', 'idms-credentials.json'):
             key = 'idms-credentials.json'
         else:

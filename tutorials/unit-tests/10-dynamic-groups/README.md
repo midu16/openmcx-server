@@ -41,7 +41,7 @@ explains a prearranged group call, which is what a call on a regroup is.
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -76,6 +76,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.10.10 | SIP core (Kamailio) |
 | 172.31.10.20 | MCPTT server |
 | 172.31.10.21 | MCData server (running, not used here) |
+| 172.31.10.51 | CRL point (`crl`): serves the certificates' revocation list, which the servers and clients fetch before they accept a certificate |
 | 172.31.10.101 | client-a, user `alice`, in `operations-north` |
 | 172.31.10.102 | client-b, user `bob`, in `operations-north` |
 | 172.31.10.103 | client-c, user `client-c`, in `operations-south` |
@@ -119,7 +120,7 @@ docker compose exec client-a mcx-client --config /config/client-a.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/10-dynamic-groups-run.pcap.gz`. The folder also holds a reference run,
-[`captures/10-dynamic-groups-full.pcap.gz`](captures/10-dynamic-groups-full.pcap.gz) (172 KB, 2 922 frames): the frame numbers below and in the call flow are
+[`captures/10-dynamic-groups-full.pcap.gz`](captures/10-dynamic-groups-full.pcap.gz) (188 KB, 3 077 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.10.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -128,8 +129,8 @@ The capture filter is `ip and not host 172.31.10.1 and (tcp port 5060 or (udp an
 - every UDP flow, since the speech and floor control ports come from the SDP and are not fixed;
 - ICMP, which shows media sent to a closed port.
 
-DNS, the encrypted HTTPS (including the XCAP requests of step 7) and the host's own traffic on the bridge
-(172.31.10.1) are left out.
+DNS, the encrypted HTTPS (including the XCAP requests of step 7), the CRL fetches (8080/tcp) and the host's own
+traffic on the bridge (172.31.10.1) are left out.
 
 Useful display filters:
 
@@ -145,44 +146,44 @@ the client sends it again with its credentials. The frame numbers below are thos
 
 What to look for, in the reference run:
 
-- **A refused regroup** (frames 422 to 428): bob's MESSAGE (422) with `<regroup-action>create</regroup-action>`, the
-  server's 403 (426) with `Warning: 399 mcptt-server "160 user not authorised to request creation of a regroup"`. No notice
+- **A refused regroup** (frames 543 to 549): bob's MESSAGE (543) with `<regroup-action>create</regroup-action>`, the
+  server's 403 (547) with `Warning: 399 mcptt-server "160 user not authorised to request creation of a regroup"`. No notice
   follows.
-- **The group regroup** (frames 434 to 465): alice's MESSAGE (434) names `sip:operations-regroup-1@mcx.test` in
+- **The group regroup** (frames 555 to 584): alice's MESSAGE (555) names `sip:operations-regroup-1@mcx.test` in
   `<mcptt-regroup-uri>`, the preconfigured group and both groups in `<groups-for-regroup>`. The server answers 200
-  (438, to alice 440) and tells alice (445), bob (449), client-c (461) and client-d (465), each with the same three
+  (559, to alice 561) and tells alice (566), bob (568), client-c (582) and client-d (584), each with the same three
   items. Each notice is a multipart body: first a copy of alice's `application/vnd.3gpp.mcptt-info+xml` body (her
   `<mcptt-client-id>`), then the regroup body; and it has both Accept-Contact header fields of her request,
   `+g.3gpp.mcptt` and the MCPTT ICSI (clause 16.2.2.4 step 3 b) and d)). The removal and user regroup notices below
   are built the same way from their own requests.
-- **A call on a regrouped group** (frames 481 to 497): alice's INVITE on `operations-north` (481) gets 403 (485, to
-  alice 497) with `Warning: 399 mcptt-server "148 group is regrouped"`, and the server sends her a copy of the regroup notice
-  (490). Nobody is invited.
-- **The call on the regroup** (frames 580 to 759): alice's INVITE (580), with `operations-north` in
-  `<associated-group-id>`, and the server's INVITEs to bob (591), client-c (600) and client-d (606), members of both
+- **A call on a regrouped group** (frames 602 to 618): alice's INVITE on `operations-north` (602) gets 403 (606, to
+  alice 618) with `Warning: 399 mcptt-server "148 group is regrouped"`, and the server sends her a copy of the regroup notice
+  (611). Nobody is invited.
+- **The call on the regroup** (frames 701 to 873): alice's INVITE (701), with `operations-north` in
+  `<associated-group-id>`, and the server's INVITEs to bob (712), client-c (721) and client-d (727), members of both
   groups. Each names `operations-regroup-1` in `<mcptt-calling-group-id>` and the member's own group in
-  `<associated-group-id>`: `operations-north` for bob, `operations-south` for client-c and client-d. alice's Floor Request (749) and Floor Granted (750), her
-  speech from 755, reaching client-c from 759.
-- **Removal** (frames 2120 to 2172): alice's MESSAGE with `<regroup-action>remove</regroup-action>` (2120), the 200
-  (2124), the call released with BYEs to client-c (2129), client-d (2134), alice (2137) and bob (2142), then the
-  removal notices to alice (2154), bob (2158), client-c (2166) and client-d (2172).
+  `<associated-group-id>`: `operations-north` for bob, `operations-south` for client-c and client-d. alice's Floor Request (861) and Floor Granted (862), her
+  speech from 870, reaching client-c from 873.
+- **Removal** (frames 2232 to 2272): alice's MESSAGE with `<regroup-action>remove</regroup-action>` (2232), the 200
+  (2236), the call released with BYEs to client-d (2240), bob (2245), client-c (2248) and alice (2251), then the
+  removal notices to alice (2259), bob (2261), client-c (2270) and client-d (2272).
 
   Like every removal notice, they carry neither `<groups-for-regroup>` nor `<users-for-regroup>`: TS 24.379 clause
   16.2.2.5 step 3 e) leaves both out.
-- **The user regroup** (frames 2314 to 2468): alice's MESSAGE (2314) with `<users-for-regroup>` naming alice and
-  client-c, the 200 (2318), the notices to alice (2324) and client-c (2329) only. alice's call on the user regroup
-  (2363) invites client-c (2373) and nobody else. The removal (2445) ends the call (BYE to client-c 2454) and the
-  notices to alice (2465) and client-c (2468) name neither users nor groups.
-- **The temporary group** (frames 2518 to 2859): its formation and teardown are XCAP requests over HTTPS, so the
-  capture shows only their effect. The regroup notices for `sip:operations-temp-1@mcx.test` to alice (2518), bob
-  (2523), client-c (2528) and client-d (2533). alice's call on `operations-north` (2545) is refused 403 with warning
-  148 (2549), followed by a copy of the notice (2553). The call on the temporary group (2642) invites bob (2653),
-  client-c (2662) and client-d (2668). After alice's teardown the server releases the call (BYE 2819) and sends the
-  removal notices (2844 to 2859).
+- **The user regroup** (frames 2414 to 2576): alice's MESSAGE (2414) with `<users-for-regroup>` naming alice and
+  client-c, the 200 (2418), the notices to alice (2425) and client-c (2427) only. alice's call on the user regroup
+  (2463) invites client-c (2473) and nobody else. The removal (2545) ends the call (BYE to client-c 2562) and the
+  notices to alice (2567) and client-c (2576) name neither users nor groups.
+- **The temporary group** (frames 2630 to 2998): its formation and teardown are XCAP requests over HTTPS, so the
+  capture shows only their effect. The regroup notices for `sip:operations-temp-1@mcx.test` to alice (2630), bob
+  (2635), client-c (2640) and client-d (2645). alice's call on `operations-north` (2669) is refused 403 with warning
+  148 (2673), followed by a copy of the notice (2677). The call on the temporary group (2778) invites bob (2789),
+  client-c (2799) and client-d (2808). After alice's teardown the server releases the call (BYE 2969) and sends the
+  removal notices (2988 to 2998).
 
   > **Note.** Telling the members of a temporary group with the regroup notice is an OpenMCS choice: TS 24.481 lets a
   > client learn of it from its group documents, and does not define a SIP notice. Following that choice, the server
-  > also sends the copy of the notice after a refused call (2553), which TS 24.379 clause 10.1.1.4.1 step 5 b) iii)
+  > also sends the copy of the notice after a refused call (2677), which TS 24.379 clause 10.1.1.4.1 step 5 b) iii)
   > asks for only when the group is regrouped "based on a preconfigured group". No SIP request formed the temporary
   > group, so these notices have no mcptt-info body to copy: they carry the regroup body alone, with the
   > `+g.3gpp.mcptt` Accept-Contact header field.
@@ -203,11 +204,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the GMS |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the GMS, and the CRL point |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -283,12 +284,12 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| B's regroup request; 403 with warning 160 | 422; 426, 428 |
-| A's regroup request; 200 OK | 434; 438, 440 |
-| Notices to A, B, C, D | 445, 449, 461, 465 |
-| A's INVITE on `operations-north`; 403 with warning 148; copy of the notice | 481; 485, 497; 490 |
-| A's INVITE on the regroup; INVITEs to B, C, D | 580; 591, 600, 606 |
-| Floor Request; Floor Granted; A's speech; to C | 749; 750; 755; 759 |
-| A's removal request; 200 OK | 2120; 2124 |
-| BYEs to A, D, B, C | 2137, 2134, 2142, 2129 |
-| Removal notices to A, B, C, D | 2154, 2158, 2166, 2172 |
+| B's regroup request; 403 with warning 160 | 543; 547, 549 |
+| A's regroup request; 200 OK | 555; 559, 561 |
+| Notices to A, B, C, D | 566, 568, 582, 584 |
+| A's INVITE on `operations-north`; 403 with warning 148; copy of the notice | 602; 606, 618; 611 |
+| A's INVITE on the regroup; INVITEs to B, C, D | 701; 712, 721, 727 |
+| Floor Request; Floor Granted; A's speech; to C | 861; 862; 870; 873 |
+| A's removal request; 200 OK | 2232; 2236 |
+| BYEs to A, D, B, C | 2251, 2240, 2245, 2248 |
+| Removal notices to A, B, C, D | 2259, 2261, 2270, 2272 |

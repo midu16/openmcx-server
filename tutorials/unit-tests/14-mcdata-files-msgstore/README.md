@@ -37,7 +37,7 @@ see the [End to End Tutorials](../../README.md).
 - A computer with Docker and Docker Compose v2 (Linux, or Docker Desktop on macOS or Windows) and a bash shell for
   `run.sh` (on Windows: WSL or Git Bash).
 - No phones, no network set-up, nothing to compile: the tutorial uses the **prebuilt OpenMCS images from Docker Hub**
-  (`openmcx/openmcx-*:1.0.0`) and publishes no port; everything stays on the computer.
+  (`openmcx/openmcx-*:develop`) and publishes no port; everything stays on the computer.
 - [Wireshark](https://www.wireshark.org/) to look at the capture (optional: `run.sh` prints a summary).
 
 ## 1. Make the configuration
@@ -76,6 +76,7 @@ After about half a minute `--wait` returns and every service is healthy, with th
 | 172.31.14.45 | HTTP proxy (the clients' way to the content server and the message store) |
 | 172.31.14.46 | content server (media storage function) |
 | 172.31.14.47 | message store |
+| 172.31.14.51 | CRL distribution point (`crl`): the certificate revocation list the servers and clients fetch |
 | 172.31.14.101 | client-a, user `alice` |
 | 172.31.14.102 | client-b, user `bob` |
 | 172.31.14.103 | client-c, user `client-c` |
@@ -120,20 +121,25 @@ docker compose exec client-b mcx-client --config /config/client-b.json --command
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/14-mcdata-files-msgstore-run.pcap.gz`. The folder also holds a reference run,
-[`captures/14-mcdata-files-msgstore-full.pcap.gz`](captures/14-mcdata-files-msgstore-full.pcap.gz) (75 KB, 850 frames): the frame numbers below and in the call flow
+[`captures/14-mcdata-files-msgstore-full.pcap.gz`](captures/14-mcdata-files-msgstore-full.pcap.gz) (89 KB, 1 018 frames): the frame numbers below and in the call flow
 are those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is
-`ip and not host 172.31.14.1 and ((tcp and not port 8443 and not port 3306) or (udp and not port 53) or icmp or (tcp
-port 8443 and tcp[tcpflags] & tcp-syn != 0 and (host 172.31.14.45 or host 172.31.14.46 or host 172.31.14.47)))`:
+`ip and not host 172.31.14.1 and ((tcp and not port 8443 and not port 9443 and not port 8080 and not port 3306) or (udp
+and not port 53) or icmp or (tcp port 8443 and tcp[tcpflags] & tcp-syn != 0 and (host 172.31.14.45 or host 172.31.14.46
+or host 172.31.14.47)))`:
 
-- every TCP flow except HTTPS (8443) and the SIP core's database (3306): SIP on 5060, and MSRP, whose ports come from
-  the SDP and are not fixed;
+- every TCP flow except HTTPS (8443), the HTTP proxy's trusted listener (9443), the CRL downloads from `crl` (8080) and
+  the SIP core's database (3306): SIP on 5060, and MSRP, whose ports come from the SDP and are not fixed;
 - every UDP flow and ICMP, as in the other tutorials;
 - the SYN of each HTTPS connection to the HTTP proxy, the content server and the message store: an upload, a
   download, a deposit or a message store request starts with one, so they mark when the HTTP side acts.
 
-DNS, the encrypted HTTPS content and the host's own traffic on the bridge (172.31.14.1) are left out.
+The MC servers' own HTTP requests (the MCData server checking a file, depositing in the message store) go to the HTTP
+proxy's trusted listener on 9443, which asserts their identity (TS 24.482), and are left out entirely, like the
+servers' and clients' CRL downloads (HTTP on 8080). Such a request shows only as the proxy's SYN to the content server
+or the message store, and only when the proxy opens a new connection for it. DNS, the encrypted HTTPS content and the
+host's own traffic on the bridge (172.31.14.1) are left out.
 
 Useful display filters:
 
@@ -142,7 +148,7 @@ Useful display filters:
 | `sip.Method == "MESSAGE"` | The FD requests, offers and notifications, the storage control and the SDS. |
 | `frame contains "one-to-one-fd" \|\| frame contains "group-fd"` | The file distribution requests and offers (`<request-type>` in the MCData XML). |
 | `msrp` | The file over the media plane: the empty SEND that binds each connection, the SEND with the file, and the 200s. |
-| `tcp.flags.syn == 1 && tcp.flags.ack == 0 && tcp.port == 8443` | When a client or a server opens an HTTPS connection: upload, download, deposit. |
+| `tcp.flags.syn == 1 && tcp.flags.ack == 0 && tcp.port == 8443` | When a client opens an HTTPS connection to the HTTP proxy, or the proxy one to the content server or the message store: upload, download, deposit. |
 
 Wireshark 4.2 decodes the MCData XML but not the FD signalling payload (the binary part with the file URL, the
 metadata and the notification type), which it shows as data in the multipart body. The SHA-256 is in that payload for a
@@ -150,32 +156,35 @@ file over HTTP, and in `a=file-selector` for a file over the media plane.
 
 What to look for, in the reference run:
 
-- **A file to one user over HTTP** (frames 493 to 545): client-a opens a connection to the HTTP proxy (493) and
-  uploads the file, then sends the FD request (497, again 501 after the SIP core's `407`; 503 at the MCData server)
+- **A file to one user over HTTP** (frames 660 to 709): client-a opens a connection to the HTTP proxy (660) and
+  uploads the file, then sends the FD request (664, again 668 after the SIP core's `407`; 670 at the MCData server)
   with `<request-type>one-to-one-fd</request-type>` and a `resource-lists` body naming bob. The MCData server checks
-  the file at the content server (505), offers it to bob (507, at bob 512) and answers client-a 202 (509). bob tells
-  the server it accepted it (516) and only then downloads it (518). client-a gets two notifications, accepted and completed
-  (536, 545).
-- **A file to the group** (frames 562 to 650): the request (562, 566; 568 at the server) has
-  `<request-type>group-fd</request-type>` and no `resource-lists`. The offers reach bob (578), client-c (585) and
-  client-d (589), not client-a. Their decisions come back (bob 600, client-c 624, client-d 636), and client-a gets them
-  all in one SIP MESSAGE with three FD signalling parts (650), 3 s (TDC1) after the first.
-- **A file over the media plane** (frames 656 to 735): client-a's INVITE (656, 663; 665 at the server) offers an
-  `m=message` stream with `a=file-selector`. The MCData server answers `100 Trying` (667) and invites bob
-  first (669, at bob 673). Only upon bob's 200 OK (675; 682 at the server) does it answer client-a 200 OK
-  (685, at client-a 689), as TS 24.282 clause 10.2.5.4.4 requires. The invitation and the 200 OK carry the MCData
+  the file at the content server through the proxy (the proxy's connection to the content server, 672), offers it to
+  bob (674, at bob 679) and answers client-a 202 (676). bob tells the server it accepted it (683) and only then
+  downloads it (687). client-a gets two notifications, accepted and completed (707, 709).
+- **A file to the group** (frames 730 to 816): the request (730, 734; 736 at the server) has
+  `<request-type>group-fd</request-type>` and no `resource-lists`. The offers reach bob (745), client-c (749) and
+  client-d (753), not client-a. Their decisions come back (bob 766, client-c 790, client-d 802), and client-a gets them
+  all in one SIP MESSAGE with four FD signalling parts, bob's accepted and completed among them (816), 3 s (TDC1)
+  after the first.
+- **A file over the media plane** (frames 822 to 900): client-a's INVITE (822, 829; 831 at the server) offers an
+  `m=message` stream with `a=file-selector`. The MCData server answers `100 Trying` (833) and invites bob
+  first (835, at bob 839). Only upon bob's 200 OK (841; 848 at the server) does it answer client-a 200 OK
+  (851, at client-a 856), as TS 24.282 clause 10.2.5.4.4 requires. The invitation and the 200 OK carry the MCData
   session identity as Contact, with `g.3gpp.mcdata.fd`, its ICSI and `isfocus` (clause 6.3.7.1.23 steps 5 and 6).
-  Then client-a sends the file over MSRP (697,
-  `Byte-Range: 1-200/200`, `application/vnd.3gpp.mcdata-file`); the server relays it to bob (700), gets bob's MSRP 200
-  (708) and answers client-a's SEND with an MSRP 200 (709). The server releases bob's leg (715) and client-a its own (735).
-- **The message store** (frames 749 to 833): client-a's storage control request (749, 752; 753 at the server) has
+  The server answers the empty SEND that binds each connection with an MSRP 200 (bob's 846 at 864, client-a's 861
+  at 866). Then client-a sends the file over MSRP (868, `Byte-Range: 1-200/200`, `application/vnd.3gpp.mcdata-file`);
+  the server relays it to bob (869), answers client-a's SEND with an MSRP 200 (873), and then gets bob's MSRP 200
+  (878). The server releases bob's leg (896) and client-a its own (900).
+- **The message store** (frames 918 to 987): client-a's storage control request (918, 921; 923 at the server) has
   `<request-type>store-comms-in-msgstore-ctrl-req</request-type>` with `<store-all-private-comms-in-msgstore>` and
-  `<store-all-group-comms-in-msgstore>`, answered 200 (754). bob's (758, 762) names alice in a
-  `vnd.3gpp.mcdata-msgstore-ctrl-request+xml` body, answered 200 (766). client-c's (770, 773) is refused 403 with
+  `<store-all-group-comms-in-msgstore>`, answered 200 (924). bob's (928, 932) names alice in a
+  `vnd.3gpp.mcdata-msgstore-ctrl-request+xml` body, answered 200 (936). client-c's (940, 943) is refused 403 with
   warning `234 user not authorized to enable or disable the storage of MCData communications into the MCData message
-  store` (775). After the SDS (779, 783; 785 at the server, 789 at bob, 202 at 795) the MCData server opens a
-  connection to the message store (798) to deposit it; after the next file distribution (813, 817; 819 at the server)
-  it deposits that too (833).
+  store` (945). After the SDS (949, 953; 955 at the server, 959 at bob, 202 at 965) the MCData server deposits it
+  through the HTTP proxy, which opens a connection to the message store (968). The next file distribution (981, 985;
+  987 at the server) is deposited too, but over a connection the proxy already has open, so in the reference run it
+  shows no SYN.
 
 ## 5. Stop or start over
 
@@ -194,11 +203,11 @@ The compose file names every image in full, all from Docker Hub:
 
 | Image | What it is |
 |---|---|
-| `docker.io/openmcx/openmcx-setup:1.0.0` | The setup: the lab's generator |
-| `docker.io/openmcx/openmcx-mcptt-server:1.0.0`, `docker.io/openmcx/openmcx-mcdata-server:1.0.0` | The MCPTT and MCData servers |
-| `docker.io/openmcx/openmcx-common:1.0.0`, `docker.io/openmcx/openmcx-http-proxy:1.0.0`, `docker.io/openmcx/openmcx-user-db:1.0.0` | The common services, among them the content server, the message store and the notification server |
-| `docker.io/openmcx/openmcx-client:1.0.0` | The headless client (`openMCS/openmcs-client` repository) |
-| `docker.io/openmcx/openmcx-kamailio:1.0.0` | The SIP core |
+| `docker.io/openmcx/openmcx-setup:develop` | The setup: the lab's generator |
+| `docker.io/openmcx/openmcx-mcptt-server:develop`, `docker.io/openmcx/openmcx-mcdata-server:develop` | The MCPTT and MCData servers |
+| `docker.io/openmcx/openmcx-common:develop`, `docker.io/openmcx/openmcx-http-proxy:develop`, `docker.io/openmcx/openmcx-user-db:develop` | The common services, among them the content server, the message store and the notification server |
+| `docker.io/openmcx/openmcx-client:develop` | The headless client (`openMCS/openmcs-client` repository) |
+| `docker.io/openmcx/openmcx-kamailio:develop` | The SIP core |
 | `docker.io/library/mysql@sha256:…` | The SIP core's database |
 | `docker.io/nicolaka/netshoot@sha256:…` | tcpdump, for the capture |
 
@@ -273,10 +282,12 @@ sequenceDiagram
     Note over S: 10.2.5.4.4, a file to one user: client-a is answered upon client-b's 200 OK
     S-->>A: 200 OK (SDP answer, a=setup:passive, the same file selector)
     B->>S: MSRP SEND (empty, binds the connection)
+    S-->>B: MSRP 200 OK
     A->>S: MSRP SEND (empty, binds the connection)
-    A->>S: MSRP SEND (application/vnd.3gpp.mcdata-file, the file)
     S-->>A: MSRP 200 OK
+    A->>S: MSRP SEND (application/vnd.3gpp.mcdata-file, the file)
     S->>B: MSRP SEND (the same file, unchanged)
+    S-->>A: MSRP 200 OK
     B-->>S: MSRP 200 OK
     A->>S: BYE (the transfer ends once its SEND is answered)
     B->>S: MESSAGE (FD NOTIFICATION, FILE DOWNLOAD COMPLETED) when the request asked for it
@@ -306,11 +317,11 @@ sequenceDiagram
 
 | Message | Frames |
 |---|---|
-| Upload connection; FD request A → core, core → S; S checks the file | 493; 497, 501, 503; 505 |
-| Offer S → core, core → B; 202 to A; B's notification; download connection | 507, 512; 509; 516; 518 |
-| Notifications to A (accepted and completed) | 536, 545 |
-| Group FD request; offers to B, C, D; decisions from B, C, D; the aggregate to A | 562, 566, 568; 578, 585, 589; 600, 624, 636; 650 |
-| Media plane: INVITE A; 100 from S; INVITE to B; B's 200, at S; 200 from S, at A | 656, 663, 665; 667; 669, 673; 675, 682; 685, 689 |
-| Media plane: MSRP SEND from A; SEND to B; MSRP 200s; BYE to B; A's BYE | 697; 700; 708, 709; 715; 735 |
-| Storage control A, B, C; answers | 749, 758, 770; 754, 766, 775 |
-| SDS A → B; 202; deposit connection; file deposit connection | 779, 789; 795; 798; 833 |
+| Upload connection; FD request A → core, core → S; S checks the file (the proxy's connection to the content server) | 660; 664, 668, 670; 672 |
+| Offer S → core, core → B; 202 to A; B's notification; download connection | 674, 679; 676; 683; 687 |
+| Notifications to A (accepted and completed) | 707, 709 |
+| Group FD request; offers to B, C, D; decisions from B, C, D; the aggregate to A | 730, 734, 736; 745, 749, 753; 766, 790, 802; 816 |
+| Media plane: INVITE A; 100 from S; INVITE to B; B's 200, at S; 200 from S, at A | 822, 829, 831; 833; 835, 839; 841, 848; 851, 856 |
+| Media plane: MSRP SEND from A; SEND to B; MSRP 200s (to A, from B); BYE to B; A's BYE | 868; 869; 873, 878; 896; 900 |
+| Storage control A, B, C; answers | 918, 928, 940; 924, 936, 945 |
+| SDS A → B; 202; deposit connection (the proxy's, to the message store) | 949, 959; 965; 968 |

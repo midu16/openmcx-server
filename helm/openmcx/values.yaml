@@ -67,6 +67,7 @@ expose:
     kms: 8445          # KMS
     admin: 8446        # MCX Admin: web console and activation
     credentials: 8447  # Credential Service
+    crl: 8081          # CRL distribution point (http), named in the certificates (TS 33.310 clause 7.6)
   # The MC servers' media: the first port of each range; a server uses 100 ports from each (50 pairs).
   # The servers announce these ports in SDP, so they are the same inside the pod and outside.
   media:

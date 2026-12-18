@@ -16,6 +16,7 @@
 #   8445/tcp          KMS
 #   8446/tcp          MCX Admin (console and activation)
 #   8447/tcp          Credential Service
+#   8081/tcp          CRL distribution point (http)
 #   4000-4199/udp     MCPTT speech, 5000-5199/udp MCPTT floor control
 #   7000-7599/udp     MCVideo audio, transmission control and video
 #
@@ -40,6 +41,25 @@ services:
     environment:
       HOST_IP: ${HOST_IP:?set HOST_IP in .env to this computer's address on the Wi-Fi}
     volumes: ['.:/work']
+
+  # The CRL distribution point the certificates name (http://crl:8080/lab.crl, TS 33.310 clause 6.1.3a): the servers,
+  # the phones and the dispatcher check every server certificate against it and refuse one whose CRL they cannot get
+  # (clause 7.6). The phones and the dispatcher reach it at HOST_IP:8081 (the activation's address map). The 1.0.0
+  # setup writes no CRL and its certificates name none: the service then serves an empty directory, unused.
+  crl:
+    logging: *logging
+    container_name: openmcx-crl
+    image: ${OPENMCX_IMAGE_PREFIX-openmcx/}openmcx-common:${OPENMCX_TAG:-1.0.0}
+    entrypoint: [python3, -u, -m, http.server, '8080', --directory, /crl]
+    command: []
+    ports: ['8081:8080']
+    volumes: ['./config/crl-point:/crl:ro']
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, --output, /dev/null, 'http://127.0.0.1:8080/']
+      timeout: 3s
+      interval: 3s
+      retries: 30
+      start_period: 10s
 
   # SIP core: Kamailio, with its MySQL (also MCX Admin's and the Credential Service's database).
   sip-db:
@@ -76,6 +96,8 @@ services:
     - ./config/tls/sip-core.key:/config/tls/sip-core.key:ro
     - ./config/crl:/crl:ro
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
     healthcheck:
@@ -125,6 +147,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   gms:
     logging: *logging
     container_name: openmcx-gms
@@ -162,6 +187,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   cms:
     logging: *logging
     container_name: openmcx-cms
@@ -199,6 +227,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   kms:
     logging: *logging
     container_name: openmcx-kms
@@ -237,6 +268,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   lms:
     logging: *logging
     container_name: openmcx-lms
@@ -274,6 +308,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   credentials:
     logging: *logging
     container_name: openmcx-credentials
@@ -309,6 +346,8 @@ services:
     - ./config/issuer:/config/issuer:ro
     - ./config/crl:/crl
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
     healthcheck:
@@ -354,6 +393,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   message-store:
     logging: *logging
     container_name: openmcx-message-store
@@ -391,6 +433,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   notification-server:
     logging: *logging
     container_name: openmcx-notification-server
@@ -426,6 +471,9 @@ services:
       interval: 3s
       retries: 30
       start_period: 10s
+    depends_on:
+      crl:
+        condition: service_healthy
   http-proxy:
     logging: *logging
     container_name: openmcx-http-proxy
@@ -443,6 +491,8 @@ services:
     - ./config/tls/http-proxy.crt:/config/tls/http-proxy.crt:ro
     - ./config/tls/http-proxy.key:/config/tls/http-proxy.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:
@@ -479,6 +529,8 @@ services:
     - ./config/tls/mcx-user-db.key:/config/tls/mcx-user-db.key:ro
     - userdb:/shared
     depends_on:
+      crl:
+        condition: service_healthy
       mcxadmin:
         condition: service_healthy
     healthcheck:
@@ -510,6 +562,8 @@ services:
     - ./config/tls/mcptt-server.crt:/config/tls/mcptt-server.crt:ro
     - ./config/tls/mcptt-server.key:/config/tls/mcptt-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       gms:
@@ -543,6 +597,8 @@ services:
     - ./config/tls/mcdata-server.crt:/config/tls/mcdata-server.crt:ro
     - ./config/tls/mcdata-server.key:/config/tls/mcdata-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       content-server:
@@ -577,6 +633,8 @@ services:
     - ./config/tls/mcvideo-server.crt:/config/tls/mcvideo-server.crt:ro
     - ./config/tls/mcvideo-server.key:/config/tls/mcvideo-server.key:ro
     depends_on:
+      crl:
+        condition: service_healthy
       cms:
         condition: service_healthy
       gms:
@@ -609,6 +667,8 @@ services:
     - ./config/tls/mcxadmin.key:/config/tls/mcxadmin.key:ro
     - userdb:/shared
     depends_on:
+      crl:
+        condition: service_healthy
       sip-db:
         condition: service_healthy
       credentials:
