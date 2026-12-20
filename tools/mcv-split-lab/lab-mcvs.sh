@@ -28,7 +28,7 @@ case "$1" in
   keylog)
     mkdir -p "$LAB/keylog"
     [ -e "$LAB/keylog/lab-sslkeylog.so" ] || docker run --rm --cpus 2 -v "$SERVER/tools":/src:ro -v "$LAB/keylog":/out \
-      openmcx-dev:0.6 sh -c "gcc -shared -fPIC -O2 -Wall -o /out/lab-sslkeylog.so /src/lab-sslkeylog.c -ldl && chown $(id -u):$(id -g) /out/lab-sslkeylog.so"
+      openmcx-dev:0.7 sh -c "gcc -shared -fPIC -O2 -Wall -o /out/lab-sslkeylog.so /src/lab-sslkeylog.c -ldl && chown $(id -u):$(id -g) /out/lab-sslkeylog.so"
     python3 - "$LAB" $SERVERS <<'EOF'
 import json, sys
 lab, names = sys.argv[1], sys.argv[2:]

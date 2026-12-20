@@ -20,7 +20,7 @@ This is the **standalone edition**: one MC system for all three services. What e
 [openmcs-client](https://github.com/openMCS/openmcs-client) and MCX Admin in
 [openmcs-admin](https://github.com/openMCS/openmcs-admin).
 
-**Containerised deployment** on Ubuntu 24.04 LTS (default) and Ubuntu 26.04 LTS ([building](docs/BUILD.md)).
+**Containerised deployment** on Ubuntu 26.04 LTS (default) and Ubuntu 24.04 LTS ([building](docs/BUILD.md)).
 
 **Try it**: [Tutorial 1: MCX over WLAN with the Android app](tutorials/end-to-end/01-mcx-over-wlan-android/README.md) runs the whole
 system on one computer from the Docker Hub images, with two Android phones on the same Wi-Fi ([all tutorials](tutorials/README.md)).

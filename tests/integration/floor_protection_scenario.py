@@ -105,7 +105,7 @@ def main():
         log = pcap.with_suffix('.log')
         with open(pcap, 'wb') as out, open(log, 'wb') as err:
             subprocess.Popen(
-                ['docker', 'run', *options, 'openmcx-dev:0.6', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U', '-s', '0', '-w', '-',
+                ['docker', 'run', *options, 'openmcx-dev:0.7', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U', '-s', '0', '-w', '-',
                  '(udp and not port 53) or tcp port 5060'],
                 stdout=out, stderr=err,
             )

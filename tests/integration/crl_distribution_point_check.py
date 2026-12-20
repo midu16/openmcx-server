@@ -40,7 +40,7 @@ import sys
 import time
 from pathlib import Path
 
-TOOLS = 'openmcx-dev:0.6'
+TOOLS = 'openmcx-dev:0.7'
 FETCH = re.compile(r'^(\d+\.\d+\.\d+\.\d+) - - \[[^]]*\] "GET /lab\.crl HTTP/1\.[01]" 200 ')
 
 

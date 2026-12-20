@@ -210,7 +210,7 @@ def main():
                 '--cap-add',
                 'NET_ADMIN',
             ]
-            + ['openmcx-dev:0.6', 'sh', '-c', script],
+            + ['openmcx-dev:0.7', 'sh', '-c', script],
             capture_output=True,
             text=True,
             timeout=seconds + 60,

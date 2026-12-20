@@ -155,7 +155,7 @@ def main():
                     'ALL',
                     '--cap-add',
                     'NET_RAW',
-                    'openmcx-dev:0.6',
+                    'openmcx-dev:0.7',
                     'tcpdump',
                     '-Z',
                     'root',

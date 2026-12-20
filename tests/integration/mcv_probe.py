@@ -792,7 +792,7 @@ class Probe:
             subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
             subprocess.run(['docker', 'run', '-d', '--name', name, '--network', f'container:{self.lab.project}-{service}-1',
                             '--cap-drop', 'ALL', '--cap-add', 'NET_RAW', '--cap-add', 'DAC_OVERRIDE', '-v',
-                            f'{self.artifacts}:/out', 'openmcx-dev:0.6', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U',
+                            f'{self.artifacts}:/out', 'openmcx-dev:0.7', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U',
                             '-s', '0', '-w', f'/out/{path.name}', flt], check=True, capture_output=True)
         end = time.time() + 30
         while time.time() < end and not (self.sip_pcap.exists() and self.media_pcap.exists()

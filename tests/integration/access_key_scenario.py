@@ -265,7 +265,7 @@ def main():
     log = lab.artifacts / 'access-key-capture.log'
     with open(lab.artifacts / 'access-key.pcap', 'wb') as out, open(log, 'wb') as err:
         tcpdump = subprocess.Popen(['docker', 'run', '--rm', '--name', name, '--network', f'container:{core}', '--cap-drop', 'ALL', '--cap-add', 'NET_RAW',
-                                    'openmcx-dev:0.6', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U', '-s', '0', '-w', '-', 'tcp port 5060 or tcp port 5061'], stdout=out, stderr=err)  # fmt: skip
+                                    'openmcx-dev:0.7', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U', '-s', '0', '-w', '-', 'tcp port 5060 or tcp port 5061'], stdout=out, stderr=err)  # fmt: skip
     try:
         lab.wait('the capture runs', lambda: b'listening on' in log.read_bytes(), 20)
         drive(lab)

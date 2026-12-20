@@ -6,10 +6,10 @@ listed in `docs/IMAGES.md`.
 ## 1. Development image (once, and when a pinned dependency changes)
 
 ```sh
-docker build -t openmcx-dev:0.6 -f docker/Dockerfile.dev .
+docker build -t openmcx-dev:0.7 -f docker/Dockerfile.dev .
 ```
 
-Ubuntu 24.04 with the compilers and the libraries the programs link, plus reSIProcate, libsrtp and Go built from pinned
+Ubuntu 26.04 with the compilers and the libraries the programs link, plus reSIProcate, libsrtp and Go built from pinned
 sources. The build downloads each source archive itself and checks its SHA-256 (`docker/fetch`); the versions,
 URLs and hashes are the build arguments at the top of `docker/Dockerfile.dev`, kept equal to
 `dependencies/lock.json` by `tools/check-dependencies.py`. For an offline build, put the archives on a web server
@@ -39,16 +39,16 @@ type=exec.cachemount` empties it.
 | `openmcx-user-db` | `mcx-user-db` |
 | `openmcx-all` | every program in one image (as before the split; for `--image` and comparisons) |
 
-Each runtime target is Ubuntu 24.04 with only its program's run-time packages, the program stripped of its debug
+Each runtime target is Ubuntu 26.04 with only its program's run-time packages, the program stripped of its debug
 information (the same `-O2` machine code), and `curl` and Python for the health checks. The build stage is shared,
 so building every target compiles once.
 
 ### Ubuntu release
 
-Ubuntu 24.04 is the default; 26.04 is supported too:
+Ubuntu 26.04 is the default; 24.04 is supported too, built and tested the same way:
 
 ```sh
-tools/build-images --ubuntu 26.04 0.1-u2604   # builds openmcx-dev:0.6-ubuntu26.04 first when missing
+tools/build-images --ubuntu 24.04 0.1-u2404   # builds openmcx-dev:0.7-ubuntu24.04 first when missing
 ```
 
 The pinned base image of each release is in `dependencies/lock.json` (`base_images`; `base_image` is the default,
@@ -58,11 +58,11 @@ version); `docker/packages <release> <part>` lists them for both Dockerfiles. re
 fetched from the same pinned sources on both. By hand:
 
 ```sh
-docker build -t openmcx-dev:0.6-ubuntu26.04 -f docker/Dockerfile.dev \
-  --build-arg BASE_IMAGE=<base_images 26.04> --build-arg UBUNTU=26.04 .
-docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1-u2604 -f docker/Dockerfile \
-  --build-arg DEV_IMAGE=openmcx-dev:0.6-ubuntu26.04 --build-arg RUNTIME_BASE=<base_images 26.04> \
-  --build-arg UBUNTU=26.04 .
+docker build -t openmcx-dev:0.7-ubuntu24.04 -f docker/Dockerfile.dev \
+  --build-arg BASE_IMAGE=<base_images 24.04> --build-arg UBUNTU=24.04 .
+docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1-u2404 -f docker/Dockerfile \
+  --build-arg DEV_IMAGE=openmcx-dev:0.7-ubuntu24.04 --build-arg RUNTIME_BASE=<base_images 24.04> \
+  --build-arg UBUNTU=24.04 .
 ```
 
 ### Red Hat family (CentOS Stream 10)
@@ -98,14 +98,14 @@ with OpenH264 for MCVideo.
 ## 4. SIP core and database images
 
 ```sh
-docker build -t openmcx-kamailio:6.1.4-14 -f docker/Dockerfile.kamailio .
+docker build -t openmcx-kamailio:6.1.4-15 -f docker/Dockerfile.kamailio .
 docker build -t openmcx-sipdb:8.0-1 -f docker/Dockerfile.sipdb .
 ```
 
 ## 5. Lint image
 
 ```sh
-tools/lint-image          # openmcx-lint:0.2: clang-format, clang-tidy, golangci-lint, ruff (docs/CODING_STYLE.md)
+tools/lint-image          # openmcx-lint:0.3: clang-format, clang-tidy, golangci-lint, ruff (docs/CODING_STYLE.md)
 ```
 
 ## 6. Running the labs

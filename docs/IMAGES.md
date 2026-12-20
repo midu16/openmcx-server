@@ -4,20 +4,20 @@ Which image runs which program, and which lab container runs it. How to build th
 
 ## Images
 
-| Image | Program | Base | Size (2026-10-01) |
+| Image | Program | Base | Size (2026-12-20) |
 |---|---|---|---|
-| `openmcx-mcptt-server` | `openmcx-mcptt-server`: MCPTT server (TS 24.379, TS 24.380) | Ubuntu 24.04 slim | 182 MB |
-| `openmcx-mcvideo-server` | `openmcx-mcvideo-server`: MCVideo server (TS 24.281, TS 24.581) | Ubuntu 24.04 slim | 182 MB |
-| `openmcx-mcdata-server` | `openmcx-mcdata-server`: MCData server (TS 24.282, TS 24.582) | Ubuntu 24.04 slim | 180 MB |
-| `openmcx-common` | `mcx-common` (IdMS, GMS, CMS, KMS, LMS, message store, content and notification servers, Credential Service) and `mcx-keytool` | Ubuntu 24.04 slim | 190 MB |
-| `openmcx-http-proxy` | `mcx-http-proxy` (TS 24.482 annex A.2.2.2) | Ubuntu 24.04 slim | 180 MB |
-| `openmcx-user-db` | `mcx-user-db`: user profiles over Diameter (TS 29.283) | Ubuntu 24.04 slim | 133 MB |
-| `openmcx-client` (openmcs-client) | `mcx-client`: the MC client for all three services | Ubuntu 24.04 slim | 181 MB |
+| `openmcx-mcptt-server` | `openmcx-mcptt-server`: MCPTT server (TS 24.379, TS 24.380) | Ubuntu 26.04 slim | 278 MB |
+| `openmcx-mcvideo-server` | `openmcx-mcvideo-server`: MCVideo server (TS 24.281, TS 24.581) | Ubuntu 26.04 slim | 279 MB |
+| `openmcx-mcdata-server` | `openmcx-mcdata-server`: MCData server (TS 24.282, TS 24.582) | Ubuntu 26.04 slim | 274 MB |
+| `openmcx-common` | `mcx-common` (IdMS, GMS, CMS, KMS, LMS, message store, content and notification servers, Credential Service) and `mcx-keytool` | Ubuntu 26.04 slim | 276 MB |
+| `openmcx-http-proxy` | `mcx-http-proxy` (TS 24.482 annex A.2.2.2) | Ubuntu 26.04 slim | 269 MB |
+| `openmcx-user-db` | `mcx-user-db`: user profiles over Diameter (TS 29.283) | Ubuntu 26.04 slim | 254 MB |
+| `openmcx-client` (openmcs-client) | `mcx-client`: the MC client for all three services | Ubuntu 26.04 slim | 280 MB |
 | `openmcx-all` | every server program (the former single image) | development image | 1.68 GB |
 | `openmcx-kamailio` | Kamailio 6.1.4: SIP core | development image | |
 | `openmcx-sipdb` | MySQL 8.0 for the SIP core | MySQL | |
-| `openmcx-dev` | build and development tools, also the capture container (tcpdump) | Ubuntu 24.04 | |
-| `openmcx-dev:0.6-ubuntu26.04` | the same on Ubuntu 26.04, for `tools/build-images --ubuntu 26.04` (docs/BUILD.md) | Ubuntu 26.04 | |
+| `openmcx-dev` | build and development tools, also the capture container (tcpdump) | Ubuntu 26.04 | |
+| `openmcx-dev:0.7-ubuntu24.04` | the same on Ubuntu 24.04, for `tools/build-images --ubuntu 24.04` (docs/BUILD.md) | Ubuntu 24.04 | |
 | `openmcx-lint` | formatting and lint tools | development image | |
 
 Before the split every container ran the 1.6 GB `openmcx` image with all programs and their debug information.

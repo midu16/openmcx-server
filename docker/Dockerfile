@@ -14,10 +14,10 @@
 # image is Ubuntu with only its program's run-time packages and the program stripped of its debug information (the
 # machine code is the same -O2 build), plus curl and Python for the lab's health checks.
 
-ARG DEV_IMAGE=openmcx-dev:0.6
-ARG RUNTIME_BASE=ubuntu:24.04@sha256:008173c23f95b170204355c12626cb5a965d779a7e1283b09e9cffbb1bf33ca3
+ARG DEV_IMAGE=openmcx-dev:0.7
+ARG RUNTIME_BASE=ubuntu:26.04@sha256:da6fc2be547864451aa253836dd926da33623312df4a9a243e35dc877c378a78
 # The Ubuntu release of RUNTIME_BASE and of the development image; its package names are in docker/packages.
-ARG UBUNTU=24.04
+ARG UBUNTU=26.04
 
 #------------------------------------------------------------------------------
 # Build: Go services and tests, C++ programs and unit tests; stripped copies in /install/stripped.

@@ -3,16 +3,18 @@
 #
 
 # The OpenMCS formatting and lint tools (docs/CODING_STYLE.md), on the development image,
-# so that clang-tidy sees the same compiler, headers and libraries as the build.
+# so that clang-tidy sees the same compiler, headers and libraries as the build. LLVM comes from apt.llvm.org for the
+# development image's Ubuntu release (its codename, /etc/os-release).
 #   tools/lint-image              builds it as openmcx-lint:<version below>
 # Pinned: LLVM 23 (clang-format, clang-tidy), golangci-lint 2.14.0, ruff 0.16.9; the archives are
 # fetched by the build and checked against their published SHA-256 (docker/fetch; DEPS_MIRROR for offline builds).
-FROM openmcx-dev:0.6
+FROM openmcx-dev:0.7
 
 ARG LLVM_VERSION=23
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /etc/apt/trusted.gpg.d/apt.llvm.org.asc \
-    && echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" \
+    && . /etc/os-release \
+    && echo "deb http://apt.llvm.org/${VERSION_CODENAME}/ llvm-toolchain-${VERSION_CODENAME}-${LLVM_VERSION} main" \
        > /etc/apt/sources.list.d/llvm.list \
     && apt-get update && apt-get install -y --no-install-recommends \
        clang-format-${LLVM_VERSION} clang-tidy-${LLVM_VERSION} python3-clang-${LLVM_VERSION} \

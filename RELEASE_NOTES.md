@@ -45,6 +45,10 @@ common services, a SIP core, the clients and MCX Admin, as containers that start
   absolute-form (setup option `HTTP_PROXY_MODE=forward`). Tutorial 3 again runs the dispatcher alone in the nr-UE; the
   P-CSCF and that client are its compose profile `ims-aka` (tutorials 4 and 5 use it). The Keycloak tutorial is now
   tutorial 9 (`09-keycloak-idms`), with the setup image of the same version.
+- **Ubuntu 26.04.** The images (servers, SIP core, clients, MCX Admin) are built on and run Ubuntu 26.04 LTS; Ubuntu
+  24.04 is still built and tested on request (`tools/build-images --ubuntu 24.04`, docs/BUILD.md). The development
+  image is `openmcx-dev:0.7` (26.04) and `openmcx-dev:0.7-ubuntu24.04`; the lint image `openmcx-lint:0.3`, the SIP
+  core `openmcx-kamailio:6.1.4-15`.
 
 ## What 1.0.0 provides
 

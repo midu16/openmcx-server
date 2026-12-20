@@ -38,7 +38,7 @@ source archives are fetched from the listed upstream and verified by SHA-256):
                            Apache-2.0               https://github.com/docker/compose
   Python 3.12 (setup image, python:3.12-slim)
                            PSF-2.0                  https://www.python.org
-  Ubuntu 24.04 packages    their own licences       /usr/share/doc/*/copyright in each image
+  Ubuntu 26.04 packages    their own licences       /usr/share/doc/*/copyright in each image
 
 Separate programs run alongside OpenMCS, not linked with it:
 

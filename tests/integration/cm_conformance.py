@@ -228,7 +228,7 @@ class Run:
         name = f"{self.args.project}-cmcap"
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         subprocess.run(['docker', 'run', '-d', '--name', name, '--network', f'container:{self.args.project}-sip-core-1', '--cap-drop', 'ALL',
-                        '--cap-add', 'NET_RAW', '--cap-add', 'DAC_OVERRIDE', '-v', f'{self.artifacts}:/out', 'openmcx-dev:0.6', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U',
+                        '--cap-add', 'NET_RAW', '--cap-add', 'DAC_OVERRIDE', '-v', f'{self.artifacts}:/out', 'openmcx-dev:0.7', 'tcpdump', '-Z', 'root', '-i', 'eth0', '-U',
                         '-s', '0', '-w', '/out/cm-sip.pcap', 'tcp port 5060'], check=True, capture_output=True)  # fmt: skip
         self.until(lambda: self.pcap.exists(), 30)
         time.sleep(2)

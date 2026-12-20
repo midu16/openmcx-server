@@ -1546,7 +1546,7 @@ def select(names):
 def sip_image():
     """The SIP core image of the lab compose file (docker/compose/compose.yaml), which the fixtures use."""
     found = re.search(r'image:\s*(openmcx-kamailio:\S+)', (ROOT / 'docker/compose/compose.yaml').read_text())
-    return found.group(1) if found else 'openmcx-kamailio:6.1.4-14'
+    return found.group(1) if found else 'openmcx-kamailio:6.1.4-15'
 
 
 # ------------------------------------------------------------------------------
