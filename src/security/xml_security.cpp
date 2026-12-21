@@ -132,18 +132,18 @@ std::string open(const std::array<std::uint8_t, 16> &key, const Bytes &data) {
 }
 
 //------------------------------------------------------------------------------
-// Helper: an owned libxml2 document parsed without network access (at most 1 MiB).
+// Helper: an owned libxml2 document parsed without network access (at most 1 MiB). The document is owned from the
+// moment it is parsed, so that a document the check refuses is freed as well: the destructor of an object whose
+// constructor throws does not run, that of a member does.
 struct Doc {
+  std::unique_ptr<xmlDoc, void (*)(xmlDocPtr)> owner{nullptr, xmlFreeDoc};
   xmlDocPtr doc = nullptr;
 
   explicit Doc(std::string_view xml) {
     require(!xml.empty() && xml.size() <= 1 << 20, "empty or oversized XML");
     doc = xmlReadMemory(xml.data(), static_cast<int>(xml.size()), nullptr, nullptr, XML_PARSE_NONET);
+    owner.reset(doc);
     require(doc && xmlDocGetRootElement(doc), "malformed XML");
-  }
-
-  ~Doc() {
-    if (doc) xmlFreeDoc(doc);
   }
 
   std::string text() const {

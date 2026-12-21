@@ -43,22 +43,23 @@ void require(bool condition, const char *what) {
 
 //------------------------------------------------------------------------------
 // Helper: an owned document parsed without network access, at most 1 MiB, without a DTD (no DTD-declared IDs,
-// defaults or entities).
+// defaults or entities). The document is owned from the moment it is parsed, so that a document the checks refuse
+// is freed as well: the destructor of an object whose constructor throws does not run, that of a member does.
 struct Doc {
+  std::unique_ptr<xmlDoc, void (*)(xmlDocPtr)> owner{nullptr, xmlFreeDoc};
   xmlDocPtr doc = nullptr;
 
   explicit Doc(std::string_view xml) {
     require(!xml.empty() && xml.size() <= 1 << 20, "empty or oversized XML");
     doc = xmlReadMemory(xml.data(), static_cast<int>(xml.size()), nullptr, nullptr,
                         XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+    owner.reset(doc);
     require(doc && xmlDocGetRootElement(doc), "malformed XML");
     require(!doc->intSubset && !doc->extSubset, "forbidden DTD");
   }
 
   Doc(const Doc &) = delete;
   Doc &operator=(const Doc &) = delete;
-
-  ~Doc() { xmlFreeDoc(doc); }
 };
 
 //------------------------------------------------------------------------------
