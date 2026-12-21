@@ -19,9 +19,14 @@ pkg_check_modules(SRTP REQUIRED IMPORTED_TARGET libsrtp2)
 pkg_check_modules(OPENH264 REQUIRED IMPORTED_TARGET openh264)
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
-# reSIProcate's stack, DUM and their resolver, with OpenSSL for its TLS.
+# reSIProcate's stack, DUM and their resolver, with OpenSSL for its TLS. Its headers declare some types differently
+# with USE_SSL and USE_IPV6 (the digest algorithms of rutil/DigestStream.hxx, the resolver's servers in ares.h), so
+# whatever includes them is compiled with the definitions the libraries were built with (WITH_SSL and USE_IPV6, on in
+# dependencies/resiprocate/build.sh); without them a digest algorithm the stack returns, SHA-256, is not a value of
+# its type in this code (found by UndefinedBehaviorSanitizer).
 add_library(mcx_resiprocate INTERFACE)
 target_include_directories(mcx_resiprocate SYSTEM INTERFACE ${RESIPROCATE_INCLUDE_DIR})
+target_compile_definitions(mcx_resiprocate INTERFACE USE_SSL USE_IPV6)
 target_link_libraries(mcx_resiprocate INTERFACE ${RESIPROCATE_DUM_LIBRARY} ${RESIPROCATE_RESIP_LIBRARY}
     ${RESIPROCATE_RUTIL_LIBRARY} ${RESIPROCATE_ARES_LIBRARY} OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
