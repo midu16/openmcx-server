@@ -15,7 +15,10 @@
 //     clauses 6.3.2.2.5.3 and 6.3.2.2.6.3: the Connect with the 200 (OK) "Unconfirmed", or a re-INVITE in the session
 //     whose 200 (OK) is passed on with the Connect; a priority call or a Priv-Answer-Mode an on-demand INVITE with
 //     Replaces naming the session);
-//   - in the call: the controlling function's BYE is the Disconnect of TS 24.380 clause 9.3.2.4.5, the client's REFER
+//   - an ad hoc group call's INVITE for a served user with a free session is offered on demand (TS 24.379 17.3.2.2.2
+//     p1: clause 17.3.2.1.2, LIMITATIONS "Pre-established sessions");
+//   - in the call: the controlling function's BYE (for an ad hoc group call TS 24.379 17.3.3.2.2 p1) is the Disconnect
+//     of TS 24.380 clause 9.3.2.4.5, the client's REFER
 //     "BYE" (clause 9.3.2.4.4) or the end of the session the BYE to the controlling function; the controlling
 //     function's re-INVITE, INFO and MESSAGE go in the session's dialog (TS 24.379 clauses 6.3.3.1.6, 10.1.1.3.6,
 //     11.1.6.3.2.3), the client's call re-INVITE in the session's dialog to the controlling function (clauses
@@ -177,6 +180,10 @@ bool McServer::pre_session_relay_incoming(const std::shared_ptr<Relay> &relay, c
     const auto ids = sip_.dialog_identifiers(session->dialog);
     if (!ids) return false;
     headers.push_back({"Replaces", replaces_value(replaces_for(*ids))});
+    // TS 24.379 clauses 6.3.2.2.5.3 and 6.3.2.2.6.3 step 1 a) iii) (pre_session_invite_member).
+    if (!session->sharing_rules.empty())
+      headers.push_back({"Resource-Share", "media-sharing;origin=session-receiver;rules=\"" + session->sharing_rules +
+                                               "\";timestamp=" + std::to_string(std::time(nullptr))});
     event("pre_session_replaced_invite", {{"user_id", user.id}, {"session_uri", session->uri}, {"relayed", true}});
     return false;
   }
@@ -252,18 +259,28 @@ bool McServer::pre_session_relay_incoming(const std::shared_ptr<Relay> &relay, c
     end_relay(alive);
   };
   try {
-    sip_.reinvite(session->dialog, reoffer, info_parts,
+    session_reinvite(session->dialog, reoffer, info_parts,
                   [this, dialog = session->dialog, id = relay->client_dialog, connect, ok,
                    failed](const SipResponse &answer) {
-                    // Clause 6.3.2.2.6.3: a 180 (Ringing) or 183 (Session Progress) of the client is passed on.
+                    // TS 24.379 clause 6.3.2.2.6.3 (180 steps 1) to 3), 183 steps 1), 2) and 4)): a 180 (Ringing) or
+                    // 183 (Session Progress) of the client to the re-INVITE is generated as in clause 6.3.2.2.4.1 (the
+                    // service's Contact feature tags are the engine's; step 2): the MC service information of the
+                    // client's provisional response copied), with P-Asserted-Identity this function's PSI, and
+                    // forwarded to the controlling function.
                     if (answer.status_code == 180 || answer.status_code == 183)
-                      schedule([this, dialog, id, status = answer.status_code] {
+                      schedule([this, dialog, id, status = answer.status_code, reason = answer.reason,
+                                parts = application_parts(answer.parts)] {
                         const auto found = pre_sessions_.find(dialog);
                         const auto relay =
                             found == pre_sessions_.end() ? nullptr : pre_session_relay(*found->second);
                         if (!relay || found->second->call_leg != id) return;
                         SipResponse progress;
                         progress.status_code = status;
+                        progress.reason = reason;
+                        progress.headers.push_back({"P-Asserted-Identity", "<" + own_service_uri() + ">"});
+                        progress.parts = parts;
+                        progress.provisional_parts = !parts.empty();
+                        event("pre_session_progress_forwarded", {{"user_id", relay->user}, {"status", status}});
                         try {
                           sip_.answer(relay->peer_dialog, progress);
                         } catch (const std::exception &error) {
@@ -315,6 +332,40 @@ SipResponse McServer::pre_session_relay_request(const SipMessage &message, const
   }
   const auto session = found->second;
   const auto parts = application_parts(parts_of(message));
+  // TS 24.379 clause 6.3.2.1.8.5 (its last paragraphs; clause 6.3.2.1.8.6 for a private call, clause 10.1.2.3.2.1
+  // p6 for a chat call): the controlling function's INFO for an emergency or imminent peril call (after its 149
+  // "SIP INFO request pending") is answered here, and the client gets a re-INVITE in the session: the session's SDP,
+  // the Resource-Priority of the INVITE sent to the controlling function, the indicators of the INFO.
+  if (message.method == "INFO" && svc_.service == Service::mcptt)
+    for (const auto &part : parts) {
+      if (part.content_type != svc_.info_mime) continue;
+      McpttInfo received;
+      try {
+        received = parse_service_info_(part.body);
+      } catch (const std::exception &) {
+        break;
+      }
+      if (!received.emergency && !received.alert && !received.imminent_peril) break;
+      McpttInfo info;
+      info.emergency = received.emergency;
+      info.alert = received.alert;
+      info.imminent_peril = received.imminent_peril;
+      std::vector<SipHeader> headers;
+      if (!session->refer_priority.empty()) headers.push_back({"Resource-Priority", session->refer_priority});
+      session->refer_priority.clear();
+      try {
+        session_reinvite(session->dialog, session->local, {{svc_.info_mime, service_info_xml_(info)}},
+                         [this, user = session->user](const SipResponse &answer) {
+                           if (answer.status_code < 200) return;
+                           event("pre_session_priority_reinvite",
+                                 {{"user_id", user}, {"status", answer.status_code}, {"relayed", true}});
+                         },
+                         headers);
+      } catch (const std::exception &error) {
+        event("pre_session_reinvite_failed", {{"user_id", session->user}, {"reason", error.what()}});
+      }
+      return response;
+    }
   if (message.method == "INFO" || message.method == "MESSAGE") {
     const auto [type, body] = message_body(parts, "mcx-" + random_id());
     try {
@@ -349,7 +400,7 @@ SipResponse McServer::pre_session_relay_request(const SipMessage &message, const
   auto offer = session->local;
   offer.floor_priority = message.remote_media->floor_priority;
   try {
-    sip_.reinvite(session->dialog, offer, parts,
+    session_reinvite(session->dialog, offer, parts,
                   [this, id = message.transaction_id, answer_media, user = session->user](const SipResponse &answer) {
                     if (answer.status_code < 200) return;
                     event("pre_session_priority_reinvite",

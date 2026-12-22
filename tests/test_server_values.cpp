@@ -155,8 +155,9 @@ static void Clause_6_3_2_1_3_TalkingLocation() {
   assert(talking_location_gated("private", ambient) && talking_location_gated("adhoc", ambient) &&
          talking_location_gated(ambient, ambient) && !talking_location_gated("prearranged", ambient) &&
          !talking_location_gated("chat", ambient));
+  // TS 24.379 17.3.2.1.1 p2 17)b), TS 24.379 17.3.2.2.1 p2 16)b): the ad hoc group call adds the own location too.
   assert(talking_location_own("prearranged", ambient) && talking_location_own("private", ambient) &&
-         !talking_location_own("adhoc", ambient));
+         talking_location_own("adhoc", ambient));
   // A private call: the client's location only with "true", implicit or not.
   assert(talking_location(true, true, true, true, true, false, false) == pass);
   assert(talking_location(true, true, false, true, true, false, false) == pass);
@@ -409,8 +410,65 @@ static void Clause_5_2_8_2_3_UserKms() {
 }
 
 //------------------------------------------------------------------------------
+// RFC 3262 section 3: "100rel" among the option tags of Supported or Require; TS 24.281 clauses 9.2.2.4.1.1 to
+// 9.2.2.4.1.3 (TS 24.379 clauses 10.1.2.4.1.1 to 10.1.2.4.1.3): a chat request with a priority indication, or an
+// INVITE into a group in a priority state, is corrected to the state's Resource-Priority when it carries another one
+// or none (clause 6.3.3.1.7); a re-INVITE without indication, or a provisioned value matched, is left alone.
+static void Clause_6_3_3_1_7_ResourcePriorityCorrection() {
+  assert(lists_option_tag("100rel, timer", "100rel"));
+  assert(lists_option_tag("timer,100rel", "100rel"));
+  assert(!lists_option_tag("timer", "100rel"));
+  assert(!lists_option_tag("100relx", "100rel"));
+  // Emergency join with the normal value (MV.session.14), and without any: corrected to the emergency value.
+  assert(resource_priority_correction("mcpttp.0", "mcpttp.15", true, true, true) == "mcpttp.15");
+  assert(resource_priority_correction("", "mcpttp.15", true, true, true) == "mcpttp.15");
+  // The right value: nothing to correct.
+  assert(resource_priority_correction("mcpttp.15", "mcpttp.15", true, true, true).empty());
+  // A plain join into a group in emergency (step 13: "or the in-progress emergency state of the group to true").
+  assert(resource_priority_correction("", "mcpttp.15", false, true, true) == "mcpttp.15");
+  // A plain join into a group in the normal state, or a re-INVITE without indication: no check.
+  assert(resource_priority_correction("", "mcpttp.0", false, true, false).empty());
+  assert(resource_priority_correction("", "mcpttp.15", false, false, true).empty());
+  // An emergency cancellation with the emergency value: corrected to the normal one (9.2.2.4.1.2 step 6) a)).
+  assert(resource_priority_correction("mcpttp.15", "mcpttp.0", true, false, false) == "mcpttp.0");
+  // No provisioned value: nothing to judge.
+  assert(resource_priority_correction("", "", true, true, true).empty());
+}
+
+//------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+// TS 24.379 step 1 of the procedures of a new request: refused (500 with Retry-After) for lack of resources or a
+// risk of congestion under <service>.overload.
+// req 24.379:10.1.1.3.1.2/p2/1)
+// req 24.379:10.1.1.3.2/p3/1)
+// req 24.379:10.1.2.3.2.1/p2/1)
+// req 24.379:11.1.6.3.1.4/p2/1)
+// req 24.379:13.2.2A/p1/1)
+// req 24.379:13.2.2B/p1/1)
+// req 24.379:13.2.3.2/p1/1)
+// req 24.379:13.2.3.3/p1/1)
+// req 24.379:16.2.3.1/p1/1)
+// req 24.379:16.2.3.2/p1/1)
+// req 24.379:16.2.4.1/p1/1)
+// req 24.379:16.2.4.2/p1/1)
+// req 24.379:16.3.3.1/p1/1)
+// req 24.379:17.3.2.1.2/p2/1)
+// req 24.379:17.3.2.2.1/p2/1)
+// req 24.379:17.3.7/p1/1)
+static void test_overload_limits() {
+  mcx::OverloadLimits none;
+  assert(!mcx::overloaded(none, 1000, 1000, true));
+  mcx::OverloadLimits limits{2, 5};
+  assert(!mcx::overloaded(limits, 1, 4, true));
+  assert(mcx::overloaded(limits, 2, 0, true));   // lack of resources: a new call
+  assert(!mcx::overloaded(limits, 2, 0, false)); // a MESSAGE starts no call
+  assert(mcx::overloaded(limits, 0, 5, false));  // risk of congestion
+}
+
 int main() {
+  test_overload_limits();
   Section_20_19_Expires();
+  Clause_6_3_3_1_7_ResourcePriorityCorrection();
   Section_2_1_PercentDecoding();
   Clause_9_2_2_3_11_ImplicitAffiliationCancellation();
   Clause_6_3_13_3_2_2_ConfigurationDocuments();

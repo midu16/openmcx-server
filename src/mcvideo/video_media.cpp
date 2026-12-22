@@ -38,16 +38,19 @@ void McvideoServer::answer_service_media(Leg &leg, const MediaDescription &remot
 }
 
 //------------------------------------------------------------------------------
-// TS 24.581 clauses 14.3.5, 14.3.7 and 14.3.8: an accepted implicit Transmission Request: that of an initial INVITE,
-// which answer_service_media has decided (leg.local.implicit_request: the INVITE creates the call, TS 24.281 clause
-// 6.4), or that of the re-INVITE of an active participant upgrading the call to an emergency or imminent peril call
+// TS 24.581 clauses 14.3.5, 14.3.7 and 14.3.8: an accepted implicit Transmission Request: that of an initial INVITE
+// that initiates the call (initiates; or leg.local.implicit_request, set by answer_service_media when the INVITE
+// creates the call, TS 24.281 clause 6.4), or that of the re-INVITE of an active participant upgrading the call to an emergency or imminent peril call
 // (initiates: priority_answer_media has accepted it, TS 24.581 clauses 6.3.5.3.9 and 6.3.5.4.8). Its answer returns
 // in "mc_audio_ssrc" and "mc_video_ssrc" the offer's "a=ssrc" of the audio and of the video, a new SSRC when another
 // participant uses it, or one this server determines when the offer has none (the participant's SSRCs when it already
 // transmits); the first Transmission Granted assigns them (send_transmission_notice).
 void McvideoServer::accept_implicit_floor_request(Leg &leg, const MediaDescription &remote, bool initiates) {
+  // An initial INVITE's request is accepted when the INVITE initiates the call, a new one or one that exists (TS 24.581
+  // clause 6.3.5.2.2 item 3, as TS 24.380 clause 14.3.5 is read for MCPTT, implicit_floor_accepted): not a join of a
+  // chat group call or a rejoin by the session identity (initiates false).
   leg.implicit_floor = remote.implicit_request && leg.local.control == MediaControl::transmission &&
-                       (leg.active ? initiates : leg.local.implicit_request);
+                       (leg.active ? initiates : initiates || leg.local.implicit_request);
   leg.implicit_audio_ssrc = leg.implicit_video_ssrc = 0;
   if (!leg.implicit_floor) return;
   if (leg.floor_granted) {
@@ -137,7 +140,7 @@ void McvideoServer::video_packet(Leg &leg, const Datagram &datagram) {
     bool multicast_sent = false;
     for (auto &[id, dst] : legs_) {
       if (dst.get() == &leg || dst->session != session || !eligible(*dst, true) || !dst->video || !dst->remote->video ||
-          !dst->receiving)
+          !forwards_video(*dst, packet.ssrc))
         continue;
       if (!dst->local.protected_media || dst->remote->video->payload_type != leg.remote->video->payload_type)
         throw std::runtime_error("protected video profile mismatch");
@@ -166,7 +169,7 @@ void McvideoServer::video_packet(Leg &leg, const Datagram &datagram) {
   bool multicast_sent = false;
   for (auto &[id, dst] : legs_) {
     if (dst.get() == &leg || dst->session != session || !eligible(*dst, true) || !dst->video || !dst->remote->video ||
-        !dst->receiving)
+        !forwards_video(*dst, packet.ssrc))
       continue;
     if (subchannel && multicast_video_leg(*dst)) {
       if (std::exchange(multicast_sent, true)) continue;

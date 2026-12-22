@@ -294,7 +294,8 @@ def main():
             assert status(callee).get('call_state') == 'idle', 'rejected call reached callee'
         unknown = 'sip:nobody.mcptt@' + ids['client-a'].split('@', 1)[1]
         command('client-b', f'private {unknown} auto')
-        wait('PC-08 unregistered callee rejected with 480', rejected('client-b', 480))
+        # TS 24.379 clause 11.1.1.3.2 step 7: no binding between the MCPTT ID and a public user identity: 404.
+        wait('PC-08 unregistered callee rejected with 404', rejected('client-b', 404))
 
         # PC-08 terminating authorization per the called user's ruleset.
         for caller, callee, warning in [
@@ -493,6 +494,28 @@ def main():
             wait(f'PC-16 {caller} first-to-answer rejected with {warning[:3]}', rejected(caller, 403, warning))
         wait('PC-16 rejected first-to-answer requests leave no session', idle)
 
+        # PC-12 private call timer (maximum duration, TS 24.379 clause 11.1.1.4.1 step 10) releases the call.
+        # It runs before PC-18: an emergency private call leaves both users in the in-progress
+        # emergency private call state after the release (TS 24.379 clause 6.2.8.1.18, annex G.9), and
+        # the server makes their next private call an emergency one (clause 11.1.1.4.1 step 7) b)), which
+        # has no private call timer.
+        if args.skip_timer:
+            result['timer_skipped'] = True
+        else:
+            limit = timers.get('maximum_duration_ms', 3600000) / 1000
+            assert limit <= 90, 'fixture maximum_duration_ms is too long for this scenario'
+            # Past 45 s the call spans the refresh point of the 90 s SIP session
+            # timer; the capture must show the refresh (verify --require-refresh).
+            observations['private_call_spans_session_refresh'] = limit > 45
+            command('client-a', f"private {ids['client-b']} auto")
+            wait('PC-12 timed private call active', lambda: private_active('client-a', 'client-b'))
+            started = time.monotonic()
+            # Keep speech flowing so the inactivity timer cannot be the cause.
+            command('client-a', 'ptt /artifacts/speech/alpha.wav')
+            wait('PC-12 private call timer releases both parties', idle, limit + 10)
+            observations['private_call_timer_seconds'] = round(time.monotonic() - started, 2)
+            assert observations['private_call_timer_seconds'] >= limit - 3, 'released before private call timer'
+
         # ------------------------------------------------------------------------------
         # PC-18 emergency private call (TS 24.379 clause 6.2.8.3, clauses 11.1.1.4.3 to 11.1.1.4.6):
         # MEPC, MEPP and MPEA states, in-dialog cancel and upgrade, authorisation.
@@ -586,24 +609,6 @@ def main():
         )
         command('client-b', 'hangup')
         wait('PC-18 released', idle)
-
-        # PC-12 private call timer (maximum duration, TS 24.379 clause 11.1.1.4.1 step 10) releases the call.
-        if args.skip_timer:
-            result['timer_skipped'] = True
-        else:
-            limit = timers.get('maximum_duration_ms', 3600000) / 1000
-            assert limit <= 90, 'fixture maximum_duration_ms is too long for this scenario'
-            # Past 45 s the call spans the refresh point of the 90 s SIP session
-            # timer; the capture must show the refresh (verify --require-refresh).
-            observations['private_call_spans_session_refresh'] = limit > 45
-            command('client-a', f"private {ids['client-b']} auto")
-            wait('PC-12 timed private call active', lambda: private_active('client-a', 'client-b'))
-            started = time.monotonic()
-            # Keep speech flowing so the inactivity timer cannot be the cause.
-            command('client-a', 'ptt /artifacts/speech/alpha.wav')
-            wait('PC-12 private call timer releases both parties', idle, limit + 10)
-            observations['private_call_timer_seconds'] = round(time.monotonic() - started, 2)
-            assert observations['private_call_timer_seconds'] >= limit - 3, 'released before private call timer'
 
         assert status('mcptt-server')['instance_id'] == instance, 'server restarted during scenario'
         checks.append('server instance unchanged')

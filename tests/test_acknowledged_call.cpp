@@ -198,6 +198,19 @@ static void RequiredConstituentGroupIsAwaited() {
   assert(acknowledged_decision(setup) == AcknowledgedDecision::forward_refusal);
 }
 
+// TS 24.281 clause 9.2.1.5.2.2 p7 2): the highest prioritised cached refusal (RFC 3261 section 16.7 step 6).
+void BestRefusalFollowsRfc3261() {
+  assert(best_refusal_status({}) == 0);
+  assert(best_refusal_status({486, 603}) == 603); // a 6xx first (MV.ncg.4)
+  assert(best_refusal_status({603, 486, 600}) == 600);
+  assert(best_refusal_status({486, 480}) == 480); // the same class: the lowest code
+  assert(best_refusal_status({500, 486}) == 486); // the lowest class
+  assert(best_refusal_status({486, 407, 404}) == 407); // 401, 407, 415, 420, 484 first within 4xx
+  assert(best_refusal_status({503}) == 500);
+  assert(best_refusal_status({302, 486}) == 302);
+  assert(best_refusal_status({200, 100}) == 0);
+}
+
 int main() {
   RequiredIndicationRoundTrip();
   RequiredConstituentGroupIsAwaited();
@@ -206,5 +219,6 @@ int main() {
   RefusalBeforeExpiryFollowsThePolicy();
   UnknownActionAbandons();
   NonAcknowledgedUsersRoundTrip();
+  BestRefusalFollowsRfc3261();
   std::cout << "acknowledged call tests passed\n";
 }

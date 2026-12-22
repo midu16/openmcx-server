@@ -41,6 +41,59 @@ void McvideoServer::non_controlling_unpermitted(Leg &leg) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.581 clause 6.5.5.5.3: a client of the group leaves the call. Steps 1 to 4 (nothing more to it, nothing more
+// from it) follow from its leg going; step 5, "shall indicate to the transmission control server interface that the
+// MCVideo client has started to disconnect from the session": a client permitted to send media, or with a request in
+// the passive transmission request queue, ends its transmission (or withdraws its request) at the controlling
+// function as with its own Transmission Release (clause 6.5.4.3: the Track Info with its temporary identifier, the
+// request removed from the passive queue). Step 6 and clause 6.5.5.6.2: its participant interface goes.
+void McvideoServer::non_controlling_leave(Session &session, const std::string &client) {
+  auto &relay = static_cast<transmission::NonControllingTransmission &>(*session.non_controlling);
+  const auto queued = relay.passive_queue();
+  if (relay.state(client) == NonControllingRelay::State::HasPermission ||
+      std::find(queued.begin(), queued.end(), client) != queued.end()) {
+    auto output = relay.from_client(client, transmission::Packet{transmission::Type::Release, false, 0, {}});
+    output.downstream.clear(); // nothing goes to the client leaving (step 1)
+    event("non_controlling_client_left", {{"user_id", client}, {"released", !output.upstream.empty()}});
+    non_controlling_send(session, std::move(output));
+  }
+  relay.remove(client);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clause 6.5.2.3.3 steps 2 and 3, on the request "to finalize the switch to non-controlling MCVideo function
+// behaviour" (TS 24.281 clause 9.2.1.5.2.3, after the ACK): each transmission request of the active transmission
+// request queue of the joined call, in its order, goes to the controlling function as a Transmission Request (2.a.:
+// the client's own fields, 2.a.i., else the Transmission Priority it was queued with) with the temporary identifier
+// in its Track Info field (2.a.ii. and 2.a.iii., NonControllingTransmission::move_queue), and waits in the passive
+// transmission request queue (step 3). As for MCPTT (McServer::move_floor_queue), once the ACK came and the
+// controlling function has given the transmission state over the link.
+void McvideoServer::move_floor_queue(Session &session) {
+  using namespace mcx::transmission;
+  if (session.nc_queue.empty() || !session.nc_acked || !session.nc_floor_heard || !session.non_controlling) return;
+  std::vector<std::pair<std::string, Packet>> requests;
+  std::vector<std::string> moved;
+  for (const auto &queued : std::exchange(session.nc_queue, {}))
+    for (const auto &leg : session_legs(session)) {
+      if (leg->function_link || leg->user != queued.participant || !leg->active) continue;
+      requests.emplace_back(leg->user,
+                            Packet{Type::Request, false, 0,
+                                   leg->transmission_request.value_or(std::vector<FloorField>{priority_field(queued.priority)})});
+      moved.push_back(leg->user);
+      break;
+    }
+  auto &relay = static_cast<NonControllingTransmission &>(*session.non_controlling);
+  auto output = relay.move_queue(requests);
+  event("non_controlling_queue_moved", {{"group_id", session.group},
+                                        {"temporary_group_id", session.nc_temporary},
+                                        {"users", moved},
+                                        {"transmission_requests", output.upstream.size()},
+                                        {"passive_queue", relay.passive_queue()},
+                                        {"session_uri", session.uri}});
+  non_controlling_send(session, std::move(output));
+}
+
+//------------------------------------------------------------------------------
 // TS 24.581 clauses 6.5.4 and 6.5.5: a transmission control message at the non-controlling function: from a client of
 // the group it goes to its transmission participant interface, from the controlling function to the transmission
 // control server interface.
@@ -50,6 +103,10 @@ void McvideoServer::non_controlling_transmission(Leg &leg, const transmission::P
     event("non_controlling_transmission_down",
           {{"type", static_cast<int>(packet.type)}, {"session_uri", leg.session->uri}});
     non_controlling_send(*leg.session, relay.from_controlling(packet));
+    // TS 24.581 clause 6.5.2.3.3 step 2: the controlling function has given the transmission state over the link,
+    // so it takes the queued requests (it discards transmission control messages in 'G: Initialising').
+    leg.session->nc_floor_heard = true;
+    move_floor_queue(*leg.session);
   } else {
     event("non_controlling_transmission_up",
           {{"user_id", leg.user}, {"type", static_cast<int>(packet.type)}, {"session_uri", leg.session->uri}});

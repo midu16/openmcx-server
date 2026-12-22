@@ -99,6 +99,8 @@ constexpr bool upgrade_implicit_floor_accepted(bool offered, bool upgrade, bool 
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clauses 6.3.5.3.9 and 6.3.5.4.8: the implicit floor request of an upgrade in 'U: not permitted and
+// Floor Idle' or 'U: not permitted and Floor Taken' is indicated to the arbitration logic.
 // TS 24.380 clauses 6.3.4.3.6 and 6.3.4.4.12 ("R: Implicit floor request", "due to an upgrade to an emergency group
 // call or due to an upgrade to imminent peril call"): how the floor control server processes an accepted implicit
 // floor request of an upgrade.
@@ -118,6 +120,17 @@ enum class UpgradeFloorOutcome {
 // procedure).
 constexpr UpgradeFloorOutcome upgrade_floor_outcome(std::size_t participants, bool floor_taken) {
   return !floor_taken && participants <= 1 ? UpgradeFloorOutcome::deny_only_participant : UpgradeFloorOutcome::request;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clause 6.3.4.3.3 p1 1.a. and 2.a.i.A. (MCVideo, 'G: Transmit Idle'): a Transmission Request "if there is
+// only one MCVideo client in the MCVideo call" is rejected with cause #3 (Only one participant), the state kept (2.b.).
+// participants: the active participants of the call, the requester among them (a constituent group's non-controlling
+// function counts as more than one: it stands for its clients); transmit_taken: someone has the permission to send
+// media (clause 6.3.4.3.3 is the 'G: Transmit Idle' procedure; 'G: Transmit Taken', clause 6.3.4.4.7A, has no such
+// item).
+constexpr bool only_participant_rejected(std::size_t participants, bool transmit_taken) {
+  return upgrade_floor_outcome(participants, transmit_taken) == UpgradeFloorOutcome::deny_only_participant;
 }
 
 } // namespace mcx

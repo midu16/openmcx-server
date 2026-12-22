@@ -46,9 +46,16 @@ void McServer::notices(const Session &session, const std::vector<FloorNotice> &f
   // TS 24.380 clause 10.2.2.2: a granted floor may start the conversation's MBMS subchannel (src/server/mbms.cpp).
   if (std::ranges::any_of(floor_notices, [](const auto &notice) { return notice.kind == FloorNoticeKind::Granted; }))
     (void)mbms_conversation_start(session);
-  for (auto &notice : floor_notices)
+  for (auto &notice : floor_notices) {
+    // TS 24.380 clause 6.3.4.3.2 (the state machine of clause 6.3.6 exists): the general floor goes to the overriding
+    // participant (McpttServer::floor_takeover).
+    if (notice.recipient.empty()) {
+      floor_takeover(session, notice);
+      continue;
+    }
     for (auto &[dialog, leg] : legs_)
       if (leg->session.get() == &session && leg->user == notice.recipient) send_notice(*leg, notice);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -79,6 +86,11 @@ bool McServer::regroup_affiliated(const User &user, const std::string &group) co
 // its floor key ready. [receiving]: whether it receives the call's media, which a leg answered with a 2xx, its ACK
 // pending, already does (Leg::answer_sent).
 bool McServer::eligible(const Leg &leg, bool receiving) {
+  // TS 24.581 6.3.4.6.2 p2 1. and 6.3.6.5.2 p2 1. (MCVideo), TS 24.380 6.3.4.6.2 p2 1. (MCPTT): on a call release the
+  // media distributor stops sending RTP media first; a leg this server ended with its BYE (bye(), every release path
+  // of the controlling function: T4/T1, TNG3, TNG2, too few affiliated, the last participant or the originator gone,
+  // admin cancel, a participant removed) receives none from the moment the BYE is decided, before it is sent.
+  if (receiving && releasing_here(leg)) return false;
   // The leg between the functions of a temporary group session has no user of its own (non_controlling.cpp).
   if (leg.function_link)
     return (leg.active || (receiving && leg.answer_sent)) && !leg.held && leg.remote && current_session(leg.session);

@@ -70,6 +70,14 @@ Json service_config_values(std::string_view xml, const ServiceProfile &svc) {
   std::erase_if(timers, [](const auto &timer) { return !timer.second && timer.first != "t2" && timer.first != "c2"; });
   if (!timers.empty()) settings["transmission_timers"] = timers;
   out["call_settings"] = std::move(settings);
+  // TS 24.281 clause 22.4.2.2 step 5 and TS 24.379 clause 17.4.2.2 step 5: whether the system supports ad hoc group
+  // calls is the document's <allow-adhoc-group-call-support> (TS 24.484 clauses 8.4.2.1 and 9.4.2.1 c), MCData
+  // <allow-adhoc-group-data-comn-support> (clause 10.4.2.1), with its <max-no-participants>; a document without the
+  // element leaves the server's own "adhoc_call" (McServer::adhoc_service).
+  if (const auto adhoc = parse_service_adhoc(xml); adhoc.present) {
+    out["adhoc_call"] = {{"enabled", adhoc.supported}};
+    if (adhoc.max_participants) out["adhoc_call"]["max_participants"] = adhoc.max_participants;
+  }
   if (svc.service == Service::mcptt) {
     out["protection_between_servers"]["allow_floor_control"] = protection.between_servers_control;
     const auto floor = parse_service_floor_control(xml);
@@ -105,6 +113,10 @@ FloorArbitratorOptions floor_arbitrator_options(std::string_view service, const 
     options.max_grant_transmissions = timers.value("c20", 3u);
     options.idle_retry_ms = timers.value("t7", 1000u);
     options.max_idle_transmissions = timers.value("c7", 10u);
+    // TS 24.380 clause 6.3.6 (dual floor control): T11 (End of RTP dual) and T12 (Stop talking dual), by default as
+    // T1 and T2 (local configuration: TS 24.484 has no element for them).
+    options.dual_media_idle_ms = timers.value("t11", options.media_idle_ms);
+    options.dual_max_talk_ms = timers.value("t12", options.max_talk_ms);
     options.queue_enabled = service_config.value("floor_queue", false);
     options.queue_depth = service_config.value("floor_queue_depth", 1u);
     return options;

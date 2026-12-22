@@ -14,6 +14,11 @@
 #include <algorithm>
 
 namespace mcx {
+namespace {
+//------------------------------------------------------------------------------
+// Helper: a well-formed offer whose media this endpoint cannot accept (SdpNotAcceptable, answered 488).
+[[noreturn]] void not_acceptable(const char *message) { throw SdpNotAcceptable(message); }
+} // namespace
 
 //------------------------------------------------------------------------------
 // RFC 4567: checks the key management data of "a=key-mgmt:mikey", which is base64.
@@ -152,6 +157,8 @@ std::string make_sdp(const MediaDescription &media, std::uint64_t session_id, st
       if (*media.reception_priority > 99) invalid("reception priority exceeds SDP range");
       parameters.push_back("mc_reception_priority=" + std::to_string(unsigned(*media.reception_priority)));
     }
+    // TS 24.380 clauses 14.2.2 and 14.3.2: mc_queueing in the offer, and in the answer to an offer with it, when
+    // queueing of floor requests is supported (the non-controlling function as the controlling function did).
     if (media.queueing) parameters.push_back("mc_queueing");
     if (media.implicit_request) parameters.push_back("mc_implicit_request");
     if (media.granted) parameters.push_back("mc_granted");
@@ -323,7 +330,9 @@ void parse_media_line(const std::string &value, MediaDescription &out, SdpState 
     if (fields[2] != "RTP/AVP" && fields[2] != "RTP/SAVP") invalid("unsupported RTP profile");
     out.protected_media = fields[2] == "RTP/SAVP";
     out.payload_type = number(fields[3], 127);
-    if (out.payload_type < 96) invalid("AMR-WB requires dynamic payload type");
+    // TS 24.379 clauses 10.1.1.3.1.1 p2 4), 10.1.1.4.2 p2 2), 10.1.2.3.1.1 p2 4), 10.1.2.4.1.1 p2 10), 17.3.2.1.1 p2 5)
+    // and others: an offer without the MCPTT speech codec (AMR-WB, a dynamic payload type) is answered 488.
+    if (out.payload_type < 96) not_acceptable("MCPTT speech codec not offered");
   } else if (state.section == "video") {
     // TS 24.281 clause 6.2.1 step 3: one H.264 video stream (MCVideo only).
     if (out.video) invalid("duplicate SDP video");
@@ -389,7 +398,7 @@ void parse_video_attribute(const std::string &line, const std::string &value, Vi
   if (line.starts_with("a=rtpmap:")) {
     auto fields = tokens(value.substr(7), ' ');
     if (fields.size() != 2 || number(fields[0], 127) != video.payload_type) invalid("conflicting SDP payload mapping");
-    if (fields[1] != "H264/90000") invalid("unsupported video codec");
+    if (fields[1] != "H264/90000") not_acceptable("unsupported video codec");
     state.matched_video_codec = true;
   } else if (media_direction(value) && line.starts_with("a=")) {
     video.direction = std::string(value);
@@ -493,7 +502,7 @@ void parse_attribute(const std::string &line, const std::string &value, MediaDes
   if (section == "audio" && line.starts_with("a=rtpmap:")) {
     auto fields = tokens(value.substr(7), ' ');
     if (fields.size() != 2 || number(fields[0], 127) != out.payload_type) invalid("conflicting SDP payload mapping");
-    if (fields[1] != "AMR-WB/16000/1" && fields[1] != "AMR-WB/16000") invalid("unsupported codec");
+    if (fields[1] != "AMR-WB/16000/1" && fields[1] != "AMR-WB/16000") not_acceptable("MCPTT speech codec not offered");
     state.matched_codec = true;
   } else if (section == "audio" && media_direction(value) && line.starts_with("a=")) {
     // RFC 4566 direction; TS 24.379 clause 6.2.1 uses sendonly/recvonly in ambient listening offers.
@@ -547,6 +556,8 @@ void finish_sdp(MediaDescription &out, const SdpState &state) {
   }
   // TS 24.380 clauses 14.2.7 and 14.3.8: "mc_floor_ssrc" is there only when the sender supports multiplexing (0
   // without it); TS 24.581 clause 14.2.7: MCVideo always has "mc_transmission_ssrc".
+  // The audio media without an rtpmap of the MCPTT speech codec: not offered (488, as above).
+  if (state.version && state.audio && !state.matched_codec) not_acceptable("MCPTT speech codec not offered");
   if (!state.version || !state.audio || !state.matched_codec ||
       (state.floor && out.control == MediaControl::transmission && !out.floor_ssrc))
     invalid("incomplete MCPTT SDP");
@@ -554,9 +565,9 @@ void finish_sdp(MediaDescription &out, const SdpState &state) {
   // MCPTT floor control has no video section, and MCVideo transmission control needs
   // one (TS 24.281 clause 6.2.1 step 3).
   if (out.video && out.control == MediaControl::floor) invalid("unsupported SDP media");
-  if (!out.video && out.control == MediaControl::transmission) invalid("incomplete MCVideo SDP");
+  if (!out.video && out.control == MediaControl::transmission) not_acceptable("incomplete MCVideo SDP");
   if (out.video) {
-    if (!state.matched_video_codec) invalid("incomplete MCVideo SDP");
+    if (!state.matched_video_codec) not_acceptable("incomplete MCVideo SDP");
     if (!state.video_address.empty() && state.video_address != out.address)
       invalid("a separate video address is not supported");
   }

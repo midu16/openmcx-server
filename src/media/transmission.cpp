@@ -242,6 +242,46 @@ bool automatic_reception(bool reception_control, bool broadcast, bool emergency,
 }
 
 //------------------------------------------------------------------------------
+// TS 24.581 clause 9.2.3.11: the Transmission Indicator of a call (see the header): bits A (0x8000), B (0x4000),
+// D (0x1000) and E (0x0800), as the Floor Indicator of TS 24.380 clause 8.2.3.15 numbers them.
+std::optional<std::uint16_t> transmission_indicator(bool broadcast, bool emergency, bool imminent,
+                                                    bool temporary_group) {
+  if (!broadcast && !emergency && !imminent && !temporary_group) return std::nullopt;
+  return floor_call_type_bits(broadcast, emergency, imminent);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clause 9.2: the server's messages with a Transmission Indicator field (see the header).
+bool carries_indicator(Type type) {
+  switch (type) {
+  case Type::Granted:
+  case Type::Rejected:
+  case Type::ArbitrationTaken:
+  case Type::ArbitrationRelease:
+  case Type::Revoked:
+  case Type::QueuePositionInfo:
+  case Type::MediaTransmissionNotification:
+  case Type::ReceiveMediaResponse:
+  case Type::ReceptionEndRequest:
+  case Type::Idle:
+  case Type::EndRequest: return true;
+  default: return false;
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.581 clauses 6.3.4 to 6.3.7: the Transmission Indicator and Message Sequence Number of a server message (see
+// the header).
+void complete_server_message(Packet &packet, std::optional<std::uint16_t> indicator, std::uint16_t &sequence) {
+  const auto has = [&packet](Field id) { return find(packet, id) != nullptr; };
+  if ((packet.type == Type::Idle || packet.type == Type::MediaTransmissionNotification) &&
+      !has(Field::MessageSequence))
+    packet.fields.push_back(message_sequence_field(++sequence));
+  if (indicator && carries_indicator(packet.type) && !has(Field::Indicator))
+    packet.fields.push_back(floor_indicator_field(*indicator));
+}
+
+//------------------------------------------------------------------------------
 // TS 24.581 clause 9.2.13: the Media Transmission Notification, with the fields of table 9.2.13-1 that the
 // transmission control server fills in on-network (no Track Info: no non-controlling function; the Functional Alias
 // is not sent).
@@ -719,6 +759,23 @@ NonControllingTransmission::Output NonControllingTransmission::from_client(const
 }
 
 //------------------------------------------------------------------------------
+// TS 24.581 clause 6.5.2.3.3 steps 2 and 3 (see the class).
+NonControllingTransmission::Output
+NonControllingTransmission::move_queue(const std::vector<std::pair<std::string, Packet>> &requests) {
+  Output out;
+  for (const auto &[client, request] : requests) {
+    const auto found = participants_.find(client);
+    if (found == participants_.end() || found->second.state != State::NoPermission) continue;
+    auto packet = request;
+    packet.type = Type::Request;
+    out.upstream.push_back(upstream_copy(client, found->second, std::move(packet)));
+    if (std::find(passive_queue_.begin(), passive_queue_.end(), client) == passive_queue_.end())
+      passive_queue_.push_back(client);
+  }
+  return out;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.581 clauses 6.5.4.6 to 6.5.4.11: a transmission control message from the controlling MCVideo function.
 NonControllingTransmission::Output NonControllingTransmission::from_controlling(const Packet &received) {
   Output out;
@@ -768,6 +825,11 @@ NonControllingTransmission::Output NonControllingTransmission::from_controlling(
       if (participant->state != State::Releasing) out.downstream.emplace_back(client, packet);
       break;
     case Type::Idle:
+      // Clause 6.5.4.8 step 1: to the client its Track Info names; step 3, as for one to every client: the passive
+      // transmission request queue is emptied.
+      deliver(out, client, *participant, packet);
+      passive_queue_.clear();
+      break;
     case Type::MediaTransmissionNotification:
     case Type::Revoked:
     case Type::QueuePositionInfo:

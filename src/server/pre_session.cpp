@@ -29,6 +29,21 @@ constexpr std::string_view kResourceShareSupported = "supported";
 constexpr std::string_view kBothDirections = "UL-DL";
 
 //------------------------------------------------------------------------------
+// TS 24.229 clause 7.9A.10 with RFC 6809 section 6.3: whether a Feature-Caps header field value has the
+// g.3gpp.priority-share feature-capability indicator ("*;+g.3gpp.priority-share", with or without a value).
+bool priority_share_indicated(std::string_view value) {
+  std::string lower(value);
+  for (auto &character : lower) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+  constexpr std::string_view tag = "+g.3gpp.priority-share";
+  for (auto at = lower.find(tag); at != std::string::npos; at = lower.find(tag, at + 1)) {
+    const auto end = at + tag.size();
+    if (end == lower.size() || lower[end] == ';' || lower[end] == ',' || lower[end] == '=' || lower[end] == ' ')
+      return true;
+  }
+  return false;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.229 table 7.9.7-1: the value of a "+g.3gpp.registration-token" feature parameter in a Contact or Feature-Caps
 // header field value (quotes and angle brackets removed), or empty.
 std::string registration_token(std::string_view value) {
@@ -49,6 +64,28 @@ std::pair<std::string, std::uint16_t> source_of(const Datagram &datagram) {
   std::array<char, INET_ADDRSTRLEN> host{};
   inet_ntop(AF_INET, &datagram.source.sin_addr, host.data(), host.size());
   return {host.data(), ntohs(datagram.source.sin_port)};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 10.1.1.3.1.2 steps 4 to 12, 10.1.2.3.2.1 steps 4 to 10, 11.1.1.3.1.2 steps 4 to 12 and 11.1.6.3.1.4
+// steps 4 to 11: whether a refusal of the INVITE built from a REFER over a pre-established session is one of the
+// participating function's own checks (which refuse the REFER itself), by the MCPTT warning code (table 4.4.2-2) of
+// its Warning header field: local policy and authorisations (100, 107, 108, 109, 144, 154, 156, 153, 171, 172), the
+// commencement modes and forced automatic answer (125, 126, 143), a transfer or forwarding without its cached request
+// (170, 173), N6 (103), N2 (102), no binding (141), no controlling function (142), no called party (145). The
+// controlling function's refusals (116, 120, 122 and others, or none) reach the client after the REFER's 200 (OK), as a Disconnect.
+bool participating_refusal(const SipResponse &response) {
+  const auto value = std::string(get_header(response.headers, "Warning"));
+  const auto quote = value.find('"');
+  if (quote == std::string::npos || quote + 4 > value.size()) return false;
+  int code = 0;
+  for (std::size_t at = quote + 1; at < quote + 4; ++at) {
+    if (!std::isdigit(static_cast<unsigned char>(value[at]))) return false;
+    code = code * 10 + (value[at] - '0');
+  }
+  static const std::set<int> codes{100, 102, 103, 107, 108, 109, 125, 126, 141, 142, 143,
+                                    144, 145, 153, 154, 156, 170, 171, 172, 173};
+  return codes.contains(code);
 }
 
 } // namespace
@@ -75,6 +112,9 @@ void McServer::record_core_registration(const SipMessage &message, const std::st
           sip_fragment_header(part.body, "Resource-Share").starts_with(kResourceShareSupported);
       registration.call_id = sip_fragment_header(part.body, "Call-ID");
       if (registration.call_id.empty()) registration.call_id = sip_fragment_header(part.body, "i");
+      // TS 24.229 clause 4.16 step 1 (with its NOTE) and clause 7.9A.10: the P-CSCF's g.3gpp.priority-share
+      // feature-capability indicator in a Feature-Caps header field of the client's REGISTER.
+      registration.priority_share = priority_share_indicated(sip_fragment_header(part.body, "Feature-Caps"));
     }
   core_registrations_[identity] = registration;
 }
@@ -153,6 +193,8 @@ std::shared_ptr<McServer::PreSession> McServer::make_pre_session(const SipMessag
 // the client's offer: this function's address and ports, its floor control SSRC, the client's codec parameters, the
 // offered floor priority and implicit floor request kept (TS 24.380 clauses 14.3.3 and 14.3.5), and the ICE attributes
 // (RFC 8839); a new ICE agent when the offer's credentials are new (an ICE restart, RFC 8445 section 9).
+// TS 24.379 6.3.2.2.2.2 p1 1), 2), 3)a), 3)b), 4)a), 4)b), 4)c): the session's answer: this function's address and
+// ports for the speech and the media plane control channel, the codec selected, "mc_floor_ssrc".
 void McServer::pre_session_offer(const SipMessage &message, const User &user, SipResponse &response) {
   if (pre_session_floor_ssrc_missing(message, user, response)) return;
   const auto &session = pre_sessions_.at(message.dialog_id);
@@ -168,6 +210,14 @@ void McServer::pre_session_offer(const SipMessage &message, const User &user, Si
   session->local.floor_priority = offer.floor_priority;
   session->local.implicit_request = offer.implicit_request;
   session->implicit_floor = offer.implicit_request;
+  // TS 24.380 clause 14.3.7: an offer with "mc_no_floor_ctrl" (a session for private or first-to-answer calls without
+  // floor control) is accepted, its floor control fmtp attributes discarded, and the answer has "mc_implicit_request".
+  if (offer.no_floor_control && svc_.service == Service::mcptt) {
+    session->local.no_floor_control = false;
+    session->local.floor_priority.reset();
+    session->local.queueing = session->local.granted = false;
+    session->local.implicit_request = true;
+  }
   if (offer.ice) {
     // RFC 8445 section 9: new credentials in an offer restart ICE; the same ones keep the running agent.
     if (!session->ice || offer.ice->ufrag != previous_ufrag) {
@@ -215,6 +265,7 @@ void McServer::pre_session_offer(const SipMessage &message, const User &user, Si
     const auto key = random_id().substr(0, 8);
     std::string rules = "\"" + key + "a::" + std::string(kBothDirections);
     if (offer.control != MediaControl::none) rules += "," + key + "c::" + std::string(kBothDirections);
+    session->sharing_rules = rules.substr(1);
     response.headers.push_back({"Resource-Share", "media-sharing;origin=session-initiator;rules=" + rules +
                                                       "\";timestamp=" + std::to_string(std::time(nullptr))});
   }
@@ -380,6 +431,7 @@ void McServer::pre_session_modify(const std::shared_ptr<PreSession> &session, st
   if (priority) offer.floor_priority = priority;
   const auto dialog = session->dialog;
   auto done = [this, dialog, user = session->user, update, priority](const SipResponse &answer) {
+    if (answer.status_code < 200) return; // the final answer only (SipEngine::reinvite passes 180 and 183)
     event("pre_established_session_modified",
           {{"user_id", user}, {"method", update ? "UPDATE" : "INVITE"}, {"status", answer.status_code}});
     if (answer.status_code / 100 == 2)
@@ -389,13 +441,45 @@ void McServer::pre_session_modify(const std::shared_ptr<PreSession> &session, st
   if (update)
     sip_.update(dialog, offer, done);
   else
-    sip_.reinvite(dialog, offer, {}, done);
+    session_reinvite(dialog, offer, {}, done);
 }
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 8.4.2.2: this function releases the session (step 1 has no call to release yet: calls over
 // sessions come with M2 of conformance/pre-est-feat.md); steps 2 to 4: BYE in its dialog; step 5 on its end.
-void McServer::pre_session_release(const std::shared_ptr<PreSession> &session) { sip_.bye(session->dialog); }
+// TS 24.379 clause 8.4.2.2 step 1: the participants of the call over the session are released first (the leg leaves
+// its call: on a combined server the BYEs to the other participants; with separate servers the BYE to the controlling
+// function, whose answer the session's BYE waits for, steps 1) e) and f)), then the BYE in the session's dialog (step
+// 2).
+void McServer::pre_session_release(const std::shared_ptr<PreSession> &session) {
+  const auto bye_session = [this, dialog = session->dialog] {
+    if (!pre_sessions_.contains(dialog)) return;
+    try {
+      sip_.bye(dialog);
+    } catch (const std::exception &error) {
+      event("pre_established_session_bye_failed", {{"reason", error.what()}});
+    }
+  };
+  if (const auto relay = pre_session_relay(*session); relay && sip_.dialog_active(relay->peer_dialog)) {
+    std::vector<BodyPart> parts;
+    if (!relay->bye_parts.empty()) parts.push_back(relay->bye_parts.front());
+    try {
+      bye(relay->peer_dialog,
+          [this, bye_session](const SipResponse &answer) {
+            if (answer.status_code >= 200) schedule(bye_session);
+          },
+          relay->bye_headers, parts);
+      pre_session_leave(session); // the relay ends; its own BYE to the controlling function is then a no-op
+      return;
+    } catch (const std::exception &error) {
+      event("relay_release_failed", {{"reason", error.what()}});
+    }
+  }
+  // The leg's departure releases the call (release_departed_leg, scheduled): the session's BYE is scheduled after it,
+  // so the call is released first (TS 24.379 clause 8.4.2.2 step 1).
+  pre_session_leave(session);
+  schedule([this, bye_session] { schedule(bye_session); });
+}
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 8.4.2.2: this function releases a session its client can no longer use: the call over it first
@@ -672,7 +756,14 @@ std::vector<BodyPart> McServer::pre_session_open_parts(const User &user, std::ve
 // names no call or leave is 400; an entry whose
 // group has no controlling function is 404 with warning 142); steps 13 and 14 (NOTE 11): 200 (OK) with Refer-Sub
 // "false" (RFC 4488, no implicit subscription, step 6). The call itself follows (pre_session_call); a leave releases
-// the call keeping the session (pre_session_leave, TS 24.380 clause 9.3.2.4.4).
+// the call keeping the session (pre_session_leave, TS 24.380 clause 9.3.2.4.4). TS 24.379 10.1.1.3.3.2 p1 (REFER
+// "BYE" of a group call over the session) and TS 24.379 10.1.1.3.5.2 p1 (the rejoin of a prearranged group call).
+// A chat group call over the session: TS 24.379 10.1.2.3.2.1 p2 2), 5), 11), 12) (the calling user from the
+// dispatcher's binding, the group of the resource list entry, the 200 (OK) with Refer-Sub "false" and no implicit
+// subscription), p3 1), 2) and req 24.379:10.1.2.3.2.1/p3/1)#2 (the controlling function of the group, 404 with
+// warning 142 without one), and TS 24.379 10.1.2.3.3.2 p1 (a REFER "BYE" ends the call, pre_session_leave). Steps 4),
+// 6), 7), 8) and 10) are not done on the REFER: their refusals come from the INVITE built from it (invite_request via
+// pre_session_dispatch) and reach the client as a Disconnect after the REFER's 200 (OK).
 void McServer::pre_session_refer(const SipMessage &message, const User &user, SipResponse &response) {
   const auto session = pre_session_by_uri(message.request_uri);
   if (!session || session->user != user.id || !session->confirmed) {
@@ -683,12 +774,29 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
   try {
     refer = parse_pre_established_refer(message.headers, message.parts);
   } catch (const std::exception &error) {
+    // TS 24.379 clauses 11.1.1.3.1.2 step 4 and 11.1.6.3.1.4 step 4: a Refer-To "cid" URL naming no body of the REFER
+    // (no resource list to call) is 403 with warning 145; any other REFER that cannot be read is 400.
     response.status_code = 400;
-    event("pre_session_refer_refused", {{"user_id", user.id}, {"reason", error.what()}});
+    if (const auto value = get_header(message.headers, "Refer-To"); !value.empty()) {
+      try {
+        const auto refer_to = parse_refer_to(value);
+        if (!refer_to.content_id.empty() &&
+            std::none_of(message.parts.begin(), message.parts.end(),
+                         [&](const BodyPart &part) { return part.content_id == refer_to.content_id; })) {
+          response.status_code = 403;
+          response.headers = {{"Warning", warning_value(warn(Warning::called_party_unknown))}};
+        }
+      } catch (const std::exception &) {
+      }
+    }
+    event("pre_session_refer_refused", {{"user_id", user.id}, {"status", response.status_code}, {"reason", error.what()}});
     return;
   }
+  // TS 24.379 11.1.6.3.1.4 p2 12), p2 13) and p2 15): the final 200 (OK) to the REFER, without an implicit
+  // subscription (RFC 4488).
   response.status_code = 200;
   response.headers = {{"Refer-Sub", "false"}, {"Supported", "norefersub"}};
+  // TS 24.379 11.1.6.3.1.3 p1: the REFER "BYE" of an ambient listening call over the session, as clause 11.1.3.2.1.2.
   if (refer.leave) {
     if (session->call_leg.empty()) {
       response.status_code = 481;
@@ -706,6 +814,13 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
     // A call controlled elsewhere: the Reason goes with the BYE to the controlling function (pre_session_split.cpp).
     if (const auto relay = pre_session_relay(*session); relay && adhoc_release_requested(reason))
       relay->bye_headers = {{"Reason", reason}};
+    // TS 24.379 clause 6.3.2.1.7 step 6) c): the REFER's MCPTT-Info goes into the BYE to the controlling function (and,
+    // on a combined server, as the leaving participant's BYE body, clause 6.3.3.2.4 step 4) a)).
+    for (const auto &part : message.parts)
+      if (part.content_type == svc_.info_mime) {
+        if (const auto relay = pre_session_relay(*session)) relay->bye_parts = {part};
+        if (const auto leg = legs_.find(session->call_leg); leg != legs_.end()) leg->second->bye_info = {part};
+      }
     event("pre_session_leave_requested",
           {{"user_id", user.id}, {"session_identity", refer.session_identity}, {"reason", reason}});
     schedule([this, dialog = session->dialog] {
@@ -747,6 +862,7 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
     response.headers.clear();
     return;
   }
+  // TS 24.379 11.1.6.3.1.4 p2 8) and p2 9) for an ambient listening call.
   // Step 10: the controlling function of the group. With the "both" (or controlling) role it is this server; a
   // participating function needs one configured (mcptt.controller or group_controllers). A prearranged rejoin names
   // no group in the Refer-To: the controlling function is the one hosting the MCPTT session identity (a session alias
@@ -759,9 +875,24 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
     response.headers = {{"Warning", warning_value(warn(Warning::controller_unknown))}};
     return;
   }
+  // The same on a server that is the controlling function of its own groups: a prearranged or chat group call REFER
+  // for a group that is neither controlled elsewhere nor known to the GMS has no controlling function either
+  // (TS 24.379 10.1.1.3.1.2 p2 10)#2, 10.1.2.3.2.1 p3 1)#2).
+  if (role_ != "participating" && !prearranged_rejoin && !by_id(target) && group_controller(target).empty())
+    for (const auto &part : pre_session_open_parts(user, refer.entry.body))
+      if (part.content_type == svc_.info_mime) {
+        const auto type = parse_service_info_(part.body).session_type;
+        if ((type == "prearranged" || type == "chat") && group_document_status(target) == 404) {
+          response.status_code = 404;
+          response.headers = {{"Warning", warning_value(warn(Warning::controller_unknown))}};
+          event("pre_session_refer_refused", {{"user_id", user.id}, {"group_id", target}, {"warning", 142}});
+          return;
+        }
+      }
   // TS 24.379 clauses 10.1.1.3.1.2 step 8 and 10.1.2.3.2 step 8: an unauthorised emergency or imminent peril request is
   // refused with 403 (the operator's "pre-session-refuse" makes the next one so).
   // TS 24.379 clause 11.1.1.3.1.2 step 5 a: several entries are a first-to-answer call's, or 403 with warning 145.
+  // TS 24.379 11.1.6.3.1.4 p2 5): so for several entries of an ambient listening REFER.
   if (refer.entry_uris.size() > 1) {
     bool first_to_answer = false;
     for (const auto &part : pre_session_open_parts(user, refer.entry.body))
@@ -773,6 +904,19 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
       return;
     }
   }
+  // TS 24.379 clauses 11.1.1.3.1.2 step 6 a) and 11.1.6.3.1.4 step 6: one entry naming an MCPTT user with a
+  // <session-type> other than "private" (or "ambient-listening", or a first-to-answer call's): 403 with warning 145.
+  if (!prearranged_rejoin && refer.entry_uris.size() == 1 && by_id(refer.entry.target))
+    for (const auto &part : pre_session_open_parts(user, refer.entry.body))
+      if (part.content_type == svc_.info_mime) {
+        const auto type = parse_service_info_(part.body).session_type;
+        if (type != "private" && type != svc_.ambient && type != "first-to-answer") {
+          response.status_code = 403;
+          response.headers = {{"Warning", warning_value(warn(Warning::called_party_unknown))}};
+          event("pre_session_refer_refused", {{"user_id", user.id}, {"session_type", type}, {"warning", 145}});
+          return;
+        }
+      }
   if (!session->refuse_next.empty()) {
     for (const auto &part : pre_session_open_parts(user, refer.entry.body))
       if (part.content_type == svc_.info_mime) {
@@ -797,22 +941,25 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
   for (const auto &part : pre_session_open_parts(user, refer.entry.body))
     if (part.content_type == svc_.info_mime) {
       const auto info = parse_service_info_(part.body);
-      if (info.session_type == svc_.ambient) {
-        response.headers.push_back({"Feature-Caps", ambient_release_caps()});
-        session->ambient_call = true;
-      }
-      announcing = pre_session_refer_waits(info);
+      if (info.session_type == svc_.ambient) session->ambient_call = true; // its 2xx's Feature-Caps (step 14)
+      // TS 24.379 clause 11.1.1.3.1.2 step 15: a call to a functional alias waits for the answer to the INVITE too.
+      announcing = pre_session_refer_waits(info) || info.call_to_functional_alias == true;
     }
+  session->refer_awaits_answer = announcing;
   // MCVideo: TS 24.581 has no call control over a pre-established session (clause 15.2.2.1 Editor's Note), so no
   // Connect tells the client the call's outcome: the final response to the REFER waits for the controlling function's
   // answer (as TS 24.281 clause 22.3.2.2.1 says for an ad hoc group call), its Contact the MCVideo session identity
   // (TS 24.281 clause 6.2.5.2 step 6 names it in the REFER "BYE") and, for an ambient viewing call, the release
   // capability (TS 24.281 clause 15.2.2.3 step 1), annex D.3) (pre_session_refer_answered).
-  if (announcing || pre_session_no_media_control()) {
-    response = SipResponse{};
-    response.deferred = true;
-    session->refer_transaction = message.transaction_id;
-  }
+  // MCPTT: TS 24.379 clauses 10.1.1.3.1.2 steps 4 to 12, 10.1.2.3.2.1 steps 4 to 10, 11.1.1.3.1.2 steps 4 to 12 and
+  // 11.1.6.3.1.4 steps 4 to 11: the participating function's checks refuse the REFER itself (403, 404 or 486 with its
+  // warning). They are those of the INVITE built from the REFER (invite_request via pre_session_dispatch), so the
+  // final response waits until that INVITE was handled: a refusal there is the REFER's final response
+  // (pre_session_refer_answered); otherwise the 200 (OK) follows at once (below), or, for a call announcing a transfer
+  // or a call to a functional alias (clause 11.1.1.3.1.2 step 15), when the INVITE is answered (pre_session_answer).
+  response = SipResponse{};
+  response.deferred = true;
+  session->refer_transaction = message.transaction_id;
   // TS 24.380 clause 9.3.2.3.2: the session is in use from the REFER on.
   session->control->refer_received();
   session->adhoc_call = false;
@@ -824,23 +971,34 @@ void McServer::pre_session_refer(const SipMessage &message, const User &user, Si
   }
   event("pre_session_refer_accepted", {{"user_id", user.id}, {"target", target}, {"rejoin", prearranged_rejoin}});
   // Handled now, as an INVITE reaching this server would be: the call's fan-out is scheduled ahead of the next
-  // tick's supervision of its setup (supervise_session). The 200 (OK) above is sent when this returns, ahead of the
-  // INVITEs to the members and of any Connect (steps 14 and 15).
+  // tick's supervision of its setup (supervise_session). The REFER's 200 (OK) is sent once the INVITE was handled,
+  // ahead of the INVITEs to the members and of any Connect (steps 14 and 15).
   // TS 24.379 clause 6.3.2.1.4 step 14 and clauses 11.1.1.3.1.2 step 19b, 11.1.6.3.1.4 step 18a: a location body of
   // the REFER itself (the client's of clause 11.1.1.2.2.1 step 13) goes with the INVITE, as the client's own would;
   // the relay to the controlling function decides on it (talking_location_parts).
   std::vector<BodyPart> refer_location;
   for (const auto &part : message.parts)
     if (part.content_type == svc_.location_mime) refer_location.push_back(part);
+  const auto transaction = message.transaction_id;
   try {
     pre_session_call(session->dialog, user.id, std::move(refer), std::move(forwarded),
                      pre_session_open_parts(user, std::move(refer_location)));
+    // Not refused while the INVITE was handled, no answer awaited: the final 200 (OK) (TS 24.379 11.1.6.3.1.4 p2 12),
+    // 13) and 15), without an implicit subscription, RFC 4488; with the release capability of an ambient listening
+    // call, step 14).
+    if (!pre_session_no_media_control() && !announcing && session->refer_transaction == transaction) {
+      SipResponse accepted;
+      accepted.status_code = 200;
+      pre_session_refer_answered(*session, accepted);
+    }
   } catch (const std::exception &error) {
     event("pre_session_call_failed", {{"user_id", user.id}, {"reason", error.what()}});
     SipResponse failure;
     failure.status_code = 500;
-    pre_session_refer_answered(*session, failure); // a REFER still waiting (announcing, MCVideo) gets the failure
-    if (pre_session_no_media_control()) {
+    const bool told = session->refer_transaction == transaction;
+    pre_session_refer_answered(*session, failure); // the REFER still waiting gets the failure
+    // The REFER's final response told the client: the session is back to 'not in use' (TS 24.380 clause 9.3.2.4.4).
+    if (pre_session_no_media_control() || told) {
       session->control->client_released();
       return;
     }
@@ -877,7 +1035,7 @@ void McServer::pre_session_adhoc_refer(const SipMessage &message, const User &us
   // needs one configured (mcptt.controller); NOTE 9: always in the system the call was initiated in.
   const bool controller_known = role_ != "participating" || !call_controller().empty();
   const auto decision =
-      check_adhoc_refer(adhoc_locally_authorised(cfg_.at(svc_.name).value("adhoc_call", Json::object()), user.id),
+      check_adhoc_refer(adhoc_locally_authorised(adhoc_service(), user.id),
                         controller_known, user_profile(user.id).value("adhoc_call", Json::object()), info, svc_);
   if (!decision) {
     response.status_code = decision.status;
@@ -891,6 +1049,7 @@ void McServer::pre_session_adhoc_refer(const SipMessage &message, const User &us
   response.deferred = true;
   session->refer_transaction = message.transaction_id;
   session->adhoc_call = true;
+  session->refer_awaits_answer = false;
   // TS 24.380 clause 9.3.2.3.2: the session is in use from the REFER on.
   session->control->refer_received();
   std::vector<SipHeader> forwarded;
@@ -988,7 +1147,11 @@ void McServer::pre_session_adhoc_call(const std::string &dialog, const std::stri
       invite.parts.push_back({part.content_type, part.body});
       break;
     }
+  pre_session_entry_headers_.clear(); // without Answer-Mode or Priv-Answer-Mode (step 14)
+  for (const auto &header : target.headers)
+    if (header.name != "Answer-Mode" && header.name != "Priv-Answer-Mode") pre_session_entry_headers_.push_back(header);
   pre_session_dispatch(session, *user, std::move(invite), target.request_uri);
+  pre_session_entry_headers_.clear();
 }
 
 //------------------------------------------------------------------------------
@@ -1001,10 +1164,11 @@ void McServer::pre_session_refer_answered(PreSession &session, const SipResponse
   auto final_response = adhoc_refer_final_response(answer, svc_.info_mime);
   // MCVideo (pre_session_refer): the 2xx names the MCVideo session identity in its Contact and, for an ambient viewing
   // call, has the release capability (TS 24.281 annex D.3).
-  if (pre_session_no_media_control() && final_response.status_code / 100 == 2) {
-    if (!contact.empty()) final_response.headers.push_back({"Contact", "<" + contact + ">"});
-    if (session.ambient_call) final_response.headers.push_back({"Feature-Caps", ambient_release_caps()});
-  }
+  if (pre_session_no_media_control() && final_response.status_code / 100 == 2 && !contact.empty())
+    final_response.headers.push_back({"Contact", "<" + contact + ">"});
+  // TS 24.379 clause 11.1.6.3.1.4 step 14 (TS 24.281 annex D.3): an ambient call's 2xx has the release capability.
+  if (final_response.status_code / 100 == 2 && session.ambient_call)
+    final_response.headers.push_back({"Feature-Caps", ambient_release_caps()});
   try {
     sip_.respond(transaction, final_response);
   } catch (const std::exception &error) {
@@ -1051,12 +1215,14 @@ void McServer::pre_session_call(const std::string &dialog, const std::string &us
     for (auto &header : refer_accept_contacts(svc_)) invite.headers.push_back(std::move(header));
   auto parts = pre_session_open_parts(*user, refer.entry.body);
   std::optional<MediaDescription> offer;
-  bool private_target = false, first_to_answer = false;
+  bool private_target = false, first_to_answer = false, ambient = false, remote_init = false;
   for (auto &part : parts) {
     if (part.content_type == svc_.info_mime) {
       auto info = parse_service_info_(part.body);
       // An ambient listening call is a private call (TS 24.379 clause 11.1.6.3.1.4 step 16).
       private_target = info.session_type == "private" || info.session_type == svc_.ambient;
+      ambient = info.session_type == svc_.ambient;
+      remote_init = ambient && info.ambient_listening_type == "remote-init";
       first_to_answer = info.session_type == "first-to-answer";
       // Clause 11.1.1.3.1.2 step 16 (clause 6.3.2.1.4): the called user's MCPTT ID; a first-to-answer call names its
       // invitees in the resource list only.
@@ -1079,11 +1245,18 @@ void McServer::pre_session_call(const std::string &dialog, const std::string &us
   // call's offer without a media-floor control section or with "mc_no_floor_ctrl" (the call without floor control,
   // clause 11.1.2.3.1: none of the session's floor control parameters, clause 11.1.3.1.2: its speech SSRC) or with the
   // I_MESSAGE of end-to-end security.
-  auto media = pre_session_call_offer(*session->remote, offer, session->implicit_floor);
+  // TS 24.379 clause 6.4 (its last paragraph): a remotely initiated ambient listening call over the session is a
+  // request to grant the floor to the terminating client only by the entry's SDP offer with "mc_implicit_request".
+  auto media = pre_session_call_offer(*session->remote, offer, session->implicit_floor && !remote_init);
   // MCVideo (TS 24.281 clause 15.2.2.1 p5 8)c)): the entry's SDP is the session's with the I_MESSAGE of end-to-end
   // security; the call's media are protected with the PCK it carries.
   if (pre_session_no_media_control() && offer && !offer->key_mgmt.empty()) media.protected_media = true;
   invite.remote_media = media;
+  // TS 24.379 clause 11.1.6.3.1.4 step 17: an ambient listening call's INVITE has Priv-Answer-Mode "Auto".
+  if (ambient && svc_.service == Service::mcptt &&
+      std::none_of(invite.headers.begin(), invite.headers.end(),
+                   [](const SipHeader &header) { return header.name == "Priv-Answer-Mode"; }))
+    invite.headers.push_back({"Priv-Answer-Mode", "Auto"});
   // The REFER's own location body, if the entry has none ("if not already copied").
   const auto has_location = [this](const std::vector<BodyPart> &list) {
     return std::any_of(list.begin(), list.end(),
@@ -1095,14 +1268,25 @@ void McServer::pre_session_call(const std::string &dialog, const std::string &us
   // TS 24.379 clause 11.1.1.3.1.2: the private call's INVITE names the called user in a resource list, as the client's
   // own (clause 11.1.1.2.1.1 step 7).
   if (private_target) invite.parts.push_back({resource_lists_mime, private_call_resource_list(refer.entry.target)});
-  // Clause 11.1.1.3.1.2 steps 5 b and 16 a: a first-to-answer call's invitees, one per entry of the REFER's list.
+  // Clause 11.1.1.3.1.2 steps 5 b and 16 a: a first-to-answer call's invitees, one per entry of the REFER's list;
+  // with a <PrivateCall> list in the user profile only its entries (authorize_first_to_answer, as clause 11.1.1.3.1.1
+  // step 15 a); a list naming none of them is refused by the controlling function).
   if (first_to_answer) {
     std::vector<std::string> targets;
     for (const auto &uri : refer.entry_uris) targets.push_back(parse_refer_entry_uri(uri).target);
+    const auto decision =
+        authorize_first_to_answer(user_profile(user->id).value("private_call", Json::object()), user->id, targets);
+    if (decision) targets = decision.targets;
     invite.parts.push_back({resource_lists_mime, resource_list_xml(targets)});
   }
 
+  // A chat group call: TS 24.379 10.1.2.3.2.1 p3 3), 4), 5), 6), 8) and req 24.379:10.1.2.3.2.1/p3/7)*1,
+  // req 24.379:10.1.2.3.2.1/p3/7)*4 (the INVITE of clause 6.3.2.1.4 to the controlling function: the group from the
+  // entry in <mcptt-request-uri>, the REFER's Resource-Priority and location body); its implicit affiliation (TS 24.379
+  // 10.1.2.3.2.1 p2 9), p5 2), p7 1)) is the INVITE's own (invite_request, affiliation.cpp).
+  pre_session_entry_headers_ = refer.entry.headers;
   pre_session_dispatch(session, *user, std::move(invite), rejoin ? refer.session_identity : refer.entry.target);
+  pre_session_entry_headers_.clear();
 }
 
 //------------------------------------------------------------------------------
@@ -1124,6 +1308,8 @@ void McServer::pre_session_dispatch(const std::shared_ptr<PreSession> &session, 
     invite.remote_media->ice.reset();
     invite.remote_media->granted = false;
   }
+  // TS 24.379 11.1.6.3.1.4 p2 18) and p2 19): the call's INVITE, to this server's controlling function or, with
+  // separate servers, relayed to the controlling function's PSI (relay_outgoing).
   try {
     invite_request(invite, user, response);
   } catch (...) {
@@ -1144,9 +1330,17 @@ void McServer::pre_session_dispatch(const std::shared_ptr<PreSession> &session, 
     // Refused before a leg existed (TS 24.380 clause 9.3.2.4.11): Disconnect naming the session.
     auto failure = response;
     if (failure.status_code < 300) failure.status_code = 500; // no leg to carry the call
-    pre_session_refer_answered(*session, failure);
+    // An ad hoc group call's REFER is told and the Disconnect follows (TS 24.379 clause 17.3.2.2.1, 4xx steps 1, 2).
+    const bool told =
+        !session->refer_transaction.empty() && !session->adhoc_call && participating_refusal(failure);
+    // The REFER waiting for the call's answer (MCVideo, an ad hoc group call, a transfer or a call to a functional
+    // alias) gets the failure as well; any other gets its 200 (OK) when the INVITE was handled (pre_session_refer).
+    if (told || pre_session_no_media_control() || session->adhoc_call || session->refer_awaits_answer)
+      pre_session_refer_answered(*session, failure);
     event("pre_session_call_refused", {{"user_id", user.id}, {"status", response.status_code}});
-    if (pre_session_no_media_control()) { // MCVideo: the REFER's final response told the client
+    // MCVideo, and an MCPTT REFER refused by the participating function's checks (pre_session_refer): the REFER's
+    // final response told the client; the session is back to 'not in use'.
+    if (pre_session_no_media_control() || told) {
       session->control->client_released();
       return;
     }
@@ -1173,6 +1367,8 @@ void McServer::pre_session_dispatch(const std::shared_ptr<PreSession> &session, 
 // leg, the SIP answer.
 void McServer::answer_leg(const std::shared_ptr<Leg> &leg, const SipResponse &response) {
   if (leg->pre_session.empty()) return sip_.answer(leg->dialog, response);
+  // TS 24.379 11.1.6.3.1.4 p3 1), p4 1) and p5 1): over a pre-established session the responses to the call's INVITE
+  // are not forwarded; the media plane (Connect, Disconnect) tells the client.
   pre_session_answer(leg, response);
 }
 
@@ -1215,6 +1411,8 @@ void McServer::pre_session_answer(const std::shared_ptr<Leg> &leg, const SipResp
     state(leg->dialog, SipCallState::confirmed, 200);
     return;
   }
+  // TS 24.379 6.3.2.1.8.6 p2 2)b), p4 2)b): a first-to-answer call's answer with a=key-mgmt gives the key re-INVITE
+  // of clause 6.3.2.1.8.7 in the session, which carries it.
   const bool key_reinvite =
       leg->session && leg->session->first_to_answer && response.local_media && !response.local_media->key_mgmt.empty();
   // TS 24.379 clause 6.3.2.1.8.5 (clause 10.1.2.3.2, 2xx step 3): a priority call's 2xx gives the client a re-INVITE in
@@ -1227,6 +1425,8 @@ void McServer::pre_session_answer(const std::shared_ptr<Leg> &leg, const SipResp
     session->refer_priority.clear();
   else if (!session->adhoc_call)
     pre_session_priority_reinvite(*session, response);
+  // TS 24.379 10.1.2.3.2.1 p5 1) (a chat group call): the Contact of the 2xx (the MCPTT session identity) is kept for the
+  // Connect and the later requests of the call.
   const auto contact = response.contact_uri.empty() && leg->session ? leg->session->uri : response.contact_uri;
   if (session_type.empty() && leg->session)
     session_type = leg->session->private_call ? "private" : leg->session->chat ? "chat" : "prearranged";
@@ -1244,8 +1444,9 @@ void McServer::pre_session_answer(const std::shared_ptr<Leg> &leg, const SipResp
     auto offer = session->local;
     offer.key_mgmt = response.local_media->key_mgmt;
     try {
-      sip_.reinvite(session->dialog, offer, {},
+      session_reinvite(session->dialog, offer, {},
                     [this, dialog = session->dialog, id = leg->dialog, connect, response](const SipResponse &answer) {
+                      if (answer.status_code < 200) return; // the final answer only
                       const auto found = pre_sessions_.find(dialog);
                       if (found == pre_sessions_.end() || found->second->call_leg != id) return;
                       if (answer.status_code / 100 == 2) {
@@ -1281,12 +1482,15 @@ void McServer::pre_session_answer(const std::shared_ptr<Leg> &leg, const SipResp
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 10.1.2.3.2.1 p5 3), 3)a), 3)b) (a chat group call over the session).
 // TS 24.379 clause 6.3.2.1.8.5 (a prearranged or chat group call, clause 10.1.1.3.1.2 / 10.1.2.3.2, 2xx step 3) and
 // clause 6.3.2.1.8.10 (an ad hoc group call, clause 17.3.2.2.1, 2xx step 4): the 2xx, without a Warning with
 // mcptt-warn-code 149, to an INVITE that had the Resource-Priority of a priority call gives the client a re-INVITE in
 // the session with an offer of the session's SDP and that Resource-Priority. Clause 6.3.2.1.8.5's re-INVITE carries
 // the 2xx's MCPTT-Info (the call's priority state, TS 24.379 clause 6.2.8.1.16); clause 6.3.2.1.8.10 (steps 1 to 3)
 // names no MCPTT-Info.
+// TS 24.379 6.3.2.1.8.6 p2 1), 2)a), 3), 4): an emergency private call's 2xx without warning 149 gives the same
+// re-INVITE in the session (a private call is not an ad hoc call).
 void McServer::pre_session_priority_reinvite(PreSession &session, const SipResponse &response) {
   if (session.refer_priority.empty()) return;
   if (std::any_of(response.headers.begin(), response.headers.end(), [](const SipHeader &header) {
@@ -1298,8 +1502,9 @@ void McServer::pre_session_priority_reinvite(PreSession &session, const SipRespo
     for (const auto &part : response.parts)
       if (part.content_type == svc_.info_mime) info.push_back({part.content_type, part.body});
   try {
-    sip_.reinvite(session.dialog, session.local, info,
+    session_reinvite(session.dialog, session.local, info,
                   [this, user = session.user](const SipResponse &answer) {
+                    if (answer.status_code < 200) return; // the final answer only
                     event("pre_session_priority_reinvite", {{"user_id", user}, {"status", answer.status_code}});
                   },
                   {{"Resource-Priority", session.refer_priority}});
@@ -1312,6 +1517,7 @@ void McServer::pre_session_priority_reinvite(PreSession &session, const SipRespo
 //------------------------------------------------------------------------------
 // TS 24.380 clause 9.3.2.4.4: the client left the call keeping the session (REFER "BYE"): the leg leaves its call as
 // if its dialog ended, and the session's media come back; 'G: Pre-established session not in use'.
+// TS 24.379 10.1.1.3.3.2 p1.
 void McServer::pre_session_leave(const std::shared_ptr<PreSession> &session) {
   const auto id = session->call_leg;
   if (id.empty()) return;
@@ -1324,6 +1530,9 @@ void McServer::pre_session_leave(const std::shared_ptr<PreSession> &session) {
 //------------------------------------------------------------------------------
 // TS 24.380 clause 9.3.2.4.5: the controlling function released the call: Disconnect asking for an acknowledgement
 // (T56), the session's media back, the leg ends. bye() calls this for a leg over a session.
+// TS 24.379 10.1.1.3.4.2 p1 (the BYE from the controlling function for a user with a pre-established session).
+// (T56), the session's media back, the leg ends. bye() calls this for a leg over a session. TS 24.379 11.1.4.3.2.2 p1:
+// the release of a private call whose user is in it over its pre-established session, clause 11.1.3.2.2.2.
 void McServer::pre_session_end_call(const std::shared_ptr<Leg> &leg) {
   const auto found = pre_sessions_.find(leg->pre_session);
   const auto id = leg->dialog;
@@ -1435,6 +1644,11 @@ bool McServer::pre_session_invite_member(const std::shared_ptr<Session> &call, c
     const auto ids = sip_.dialog_identifiers(session->dialog);
     if (!ids) return false;
     leg->replaces = replaces_value(replaces_for(*ids));
+    // Step 1 a) iii) A) to D): with a SIP core supporting resource sharing, a Resource-Share "media-sharing" with origin
+    // "session-receiver", a timestamp and the rules (sharing keys and directionality) of the session's bearer.
+    if (!session->sharing_rules.empty())
+      leg->resource_share = "media-sharing;origin=session-receiver;rules=\"" + session->sharing_rules +
+                            "\";timestamp=" + std::to_string(std::time(nullptr));
     leg->local.payload_type = session->local.payload_type;
     leg->local.octet_aligned = session->local.octet_aligned;
     event("pre_session_replaced_invite", {{"user_id", user.id}, {"session_uri", session->uri}});
@@ -1495,8 +1709,17 @@ bool McServer::pre_session_invite_member(const std::shared_ptr<Session> &call, c
     }
   }
   try {
-    sip_.reinvite(session->dialog, offer, priority_parts(info),
-                  [this, dialog = session->dialog, id = leg->dialog, connect](const SipResponse &response) {
+    session_reinvite(session->dialog, offer, priority_parts(info),
+                  [this, dialog = session->dialog, id = leg->dialog, connect,
+                   call = std::weak_ptr<Session>(call)](const SipResponse &response) {
+                    // TS 24.379 clause 6.3.2.2.6.3: the client's 180 (Ringing) of a private call goes to the
+                    // controlling function, in this server: the caller hears it (clause 11.1.1.4.2). Other provisional
+                    // responses wait with the call for the final one.
+                    if (response.status_code < 200) {
+                      if (const auto alive = call.lock(); alive && response.status_code == 180 && alive->private_call)
+                        private_call_ringing(alive);
+                      return;
+                    }
                     const auto found = pre_sessions_.find(dialog);
                     if (found == pre_sessions_.end() || found->second->call_leg != id) return;
                     if (response.status_code / 100 == 2) {
@@ -1561,8 +1784,11 @@ bool McServer::pre_session_adhoc_reinvite(const std::shared_ptr<Session> &call, 
                         {"pre_established", true},
                         {"reinvite", true},
                         {"session_type", info.session_type}});
+  // TS 24.281 clause 22.4.2.1.1 p2 8): the initiator's location-info body, as in the INVITE this re-INVITE stands for.
+  auto parts = service_parts(info);
+  if (call->initiator_location) parts.push_back(*call->initiator_location);
   try {
-    sip_.reinvite(session->dialog, offer, service_parts(info),
+    session_reinvite(session->dialog, offer, std::move(parts),
                   [this, dialog = session->dialog, id = leg->dialog, user = user.id](const SipResponse &response) {
                     if (response.status_code < 200) return;
                     event("pre_session_adhoc_reinvite_answered", {{"user_id", user}, {"status", response.status_code}});

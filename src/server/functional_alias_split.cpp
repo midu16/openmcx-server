@@ -22,17 +22,6 @@ namespace mcx {
 
 namespace {
 //------------------------------------------------------------------------------
-// TS 24.379 clause 9A.3.1.2: the "expires" attribute (xs:dateTime) of an activation lasting `seconds` from now.
-std::string activation_expiry(std::uint64_t seconds) {
-  const auto at = static_cast<std::time_t>(std::time(nullptr) + static_cast<std::int64_t>(seconds));
-  std::tm calendar{};
-  gmtime_r(&at, &calendar);
-  char text[32];
-  std::strftime(text, sizeof text, "%Y-%m-%dT%H:%M:%SZ", &calendar);
-  return text;
-}
-
-//------------------------------------------------------------------------------
 // Helper: the user a per-functional alias document is about: the tuple id, or the "user" of its one entry.
 std::string document_user(const FunctionalAliasStatus &status, const std::string &alias) {
   if (!status.tuple_id.empty() && status.tuple_id != alias) return status.tuple_id;
@@ -70,7 +59,7 @@ SipResponse McServer::served_alias_publish(const SipMessage &message, const User
   }
   if (request.mcdata || request.mcvideo != (svc_.service == Service::mcvideo))
     return reject(400, "functional alias of another service");
-  if (request.user_id != user.id || request.client_id != user.client) return reject(403, "identity mismatch");
+  if (request.user_id == user.id && request.client_id != user.client) return reject(403, "identity mismatch");
 
   // Steps 4A and 4B (MCPTT only): the aliases the user may change, those whose <mcptt-user-list> names it.
   if (svc_.service == Service::mcptt)
@@ -92,6 +81,14 @@ SipResponse McServer::served_alias_publish(const SipMessage &message, const User
   if (!deactivate && expires != "4294967295") {
     response.status_code = 423;
     response.headers = {{"Min-Expires", "4294967295"}};
+    return response;
+  }
+  // Steps 8 and 9: the 200 (OK) with the candidate expiration time comes before the "entity" attribute of the PIDF's
+  // <presence> is looked at; one other than the served MC service ID goes no further.
+  if (request.user_id != user.id) {
+    event("functional_alias_entity_ignored", {{"user_id", user.id}, {"entity", request.user_id}});
+    response.status_code = 200;
+    response.headers = {{"Expires", deactivate ? "0" : "4294967295"}, {"SIP-ETag", random_id()}};
     return response;
   }
   // Steps 10 to 14: the candidate entries replace the served ones.
@@ -453,6 +450,28 @@ SipResponse McServer::owned_alias_subscribe(const SipMessage &message, const std
       } catch (const std::exception &) {
         return refuse(400, "invalid filter");
       }
+  // TS 24.379 clause 9A.2.2.3.7: a functional alias resolution subscription (clause 9A.2.2.2.8) names the alias in
+  // <mcptt-request-uri> and no user (condition 4: a per-functional alias filter): step 2, 423 unless Expires is 0 or
+  // 4294967295; step 3, 403 for an alias this server does not have; step 4, 200; then the NOTIFY of clause
+  // 9A.2.2.3.8 with every user that activated the alias, for the duration of the subscription.
+  // (clause 9A.3.2.2: the per-functional alias filter names the alias as the tuple id).
+  if (!info.request_uri.empty() && info.calling_user.empty() && filtered == info.request_uri) {
+    if (expires.empty() || (expires != "0" && expires != "4294967295")) {
+      response.headers = {{"Min-Expires", "4294967295"}};
+      return refuse(423, "Expires below 4294967295");
+    }
+    try {
+      internal("cms", "/internal/functional-alias?id=" + url_encode(info.request_uri));
+    } catch (const std::exception &) {
+      return refuse(403, "unknown functional alias " + info.request_uri);
+    }
+    peer_alias_subscriptions_[message.dialog_id] = {info.request_uri, {}, expires == "0"};
+    response.status_code = 200;
+    response.headers = {{"Expires", expires}};
+    event("functional_alias_resolution_subscribed", {{"peer", peer}, {"alias", info.request_uri}});
+    schedule([this, dialog = message.dialog_id] { notify_peer_alias(dialog); });
+    return response;
+  }
   if (info.request_uri.empty() || info.calling_user.empty() || filtered != info.calling_user)
     return refuse(403, "alias, user or filter missing");
   if (expires != "0" && expires != "4294967295") { // step 3
@@ -521,9 +540,14 @@ void McServer::notify_peer_alias(const std::string &dialog, const std::string &p
   status.entity = subscription.alias;
   status.per_alias = true;
   status.publish_id = publish_id;
-  if (functional_aliases_.active(subscription.alias, subscription.user)) {
+  if (subscription.user.empty()) {
+    // TS 24.379 clause 9A.2.2.3.8 steps 1 to 3: the users of the alias's information entry that activated it.
+    status.tuple_id = subscription.alias;
+    for (const auto &user : functional_alias_users(subscription.alias))
+      status.entries.push_back({{}, user, {}, alias_expiry(max_expires_s)});
+  } else if (functional_aliases_.active(subscription.alias, subscription.user)) {
     status.tuple_id = subscription.user;
-    status.entries.push_back({{}, subscription.user, {}, activation_expiry(max_expires_s)});
+    status.entries.push_back({{}, subscription.user, {}, alias_expiry(max_expires_s)});
   }
   sip_.notify(dialog, "presence", subscription.ended ? "terminated;reason=timeout" : "active", "application/pidf+xml",
               functional_alias_status_xml(status));

@@ -15,6 +15,9 @@ controls; the others call the usual way. The scenario checks that
   - PE-03 a group call client-c starts reaches client-a over the session, and client-a hears it (TS 24.380 clause
     9.3.2.4); split: mcptt-server's INVITE to mcptt-part-1 goes over the session (TS 24.379 clause 6.3.2.2.5.3);
   - PE-04 a private call client-a makes goes over the session by REFER (TS 24.379 clause 11.1.1.2.2.1);
+  - PE-11 a private call to client-a in manual commencement rings client-a by re-INVITE in the session's dialog;
+    its 180 (Ringing) reaches the controlling function and the caller (TS 24.379 clauses 6.3.2.2.6.3, 11.1.1.4.2;
+    split: mcptt-part-1 forwards it), and client-a's answer connects the call;
   - PE-05 the user modifies the session outside a call, asking for implicit floor control (clause 8.3.1.1);
   - PE-06 the participating function modifies it (clause 8.3.2.2: the operator's "pre-session-modify");
   - PE-07 the user releases it (clause 8.4.1.1); a group call then goes the usual way, with no REFER;
@@ -226,6 +229,27 @@ def main():
         command('client-a', 'hangup')
         wait('PE-04 the call is released', idle)
         wait('PE-04 the session stays, not in use', established, 10)
+
+        # PE-11 a private call to client-a in manual commencement: the participating function offers it by re-INVITE
+        # in the session's dialog (TS 24.379 clause 6.3.2.2.6.3 steps 2 to 5); client-a rings, 180 (Ringing), which
+        # reaches the controlling function (split: mcptt-part-1 forwards it, 180 steps 1 to 3) and the caller (clause
+        # 11.1.1.4.2); client-a's answer connects the call.
+        ringing = server_event('private_call_progress', 'mcptt-server', status=180)
+        forwarded = server_event('pre_session_progress_forwarded', status=180)
+        command('client-b', f"private {ids['client-a']} manual")
+        wait(
+            'PE-11 client-a is alerted of the private call over its session',
+            lambda: status('client-a').get('call_state') == 'ringing',
+        )
+        if split:
+            wait('PE-11 mcptt-part-1 forwards client-a\'s 180 (Ringing) to mcptt-server', forwarded)
+        wait('PE-11 the controlling function passes the 180 (Ringing) on to the caller', ringing)
+        command('client-a', 'answer')
+        wait('PE-11 the answered private call connects client-a and client-b', in_call(['client-a', 'client-b']))
+        wait('PE-11 the call is active for client-b', lambda: status('client-b').get('call_state') == 'active')
+        command('client-b', 'hangup')
+        wait('PE-11 the call is released', idle)
+        wait('PE-11 the session stays, not in use', established, 10)
 
         # PE-10 the emergency state of a call client-a is in over its session, raised and cancelled by client-b.
         site = json.loads((generated / 'site.json').read_text())

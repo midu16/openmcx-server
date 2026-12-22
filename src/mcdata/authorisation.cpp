@@ -79,6 +79,9 @@ SipResponse DataServer::authorise(const SipMessage &request, bool from_register)
   user.id = id;
   user.client = info.client_id;
   user.sip = asserted;
+  // TS 24.282 clauses 7.3.2 and 7.3.3: <gw-mcdata-usage> present and set to true: the client uses an MCData
+  // gateway UE.
+  user.gateway_ue = info.gateway_usage;
   if (csk) replace_csk(user, *csk, renewal, std::time(nullptr));
   user.expires = claims.at("exp").get<std::int64_t>();
   if (unknown_etag) return reject(412, "", asserted, "authorisation");
@@ -87,7 +90,10 @@ SipResponse DataServer::authorise(const SipMessage &request, bool from_register)
   response.headers = {{"SIP-ETag", user.auth_etag}, {"Expires", "4294967295"}};
   event(
       "mcdata_service_authorised",
-      {{"user_id", id}, {"client_id", info.client_id}, {"csk_id", user.csk ? Json(user.csk->csb_id) : Json(nullptr)}});
+      {{"user_id", id},
+       {"client_id", info.client_id},
+       {"csk_id", user.csk ? Json(user.csk->csb_id) : Json(nullptr)},
+       {"gateway_ue", user.gateway_ue}});
   pending_.push_back([this, asserted] {
     if (auto found = users_.find(asserted); found != users_.end()) implicit_affiliations(found->second);
   });

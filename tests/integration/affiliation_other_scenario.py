@@ -154,7 +154,7 @@ def main():
         probe = ['python3', '/tmp/affiliation_other_probe.py', '--config', f'/config/{sender}.json', '--target', target,
                  '--target-client', target_client, '--groups', ','.join(groups)]
         probe += [] if tls else ['--disable-tls']
-        probe += ['--if-match', if_match] if if_match else []
+        probe += [f'--if-match={if_match}'] if if_match else []  # an entity tag may start with '-'
         run = subprocess.run(cli + ['exec', '-T', sender] + probe, capture_output=True, text=True, timeout=60)
         if run.returncode:
             raise AssertionError(f'{name}: probe: ' + (run.stderr.strip() or run.stdout.strip())[-2000:])
@@ -250,7 +250,7 @@ def main():
                          '--service', 'mcdata', '--target', user, '--target-client',
                          served().get('client_id') or 'unknown', '--groups', ','.join(groups)]
             run_probe += [] if tls else ['--disable-tls']
-            run_probe += ['--if-match', if_match] if if_match else []
+            run_probe += [f'--if-match={if_match}'] if if_match else []  # an entity tag may start with '-'
             run_probe += ['--subscribe'] if subscribe else []
             run = subprocess.run(cli + ['exec', '-T', sender] + run_probe, capture_output=True, text=True, timeout=60)
             if run.returncode:

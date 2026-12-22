@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <ctime>
 
 namespace mcx {
 
@@ -28,14 +29,116 @@ Affiliation service_affiliation(const ServiceProfile &service, const std::string
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 9.2.2.2.5, TS 24.282 clause 8.3.2.5: every affiliated group, with status "affiliated".
+std::string_view affiliation_state_name(AffiliationState state) {
+  switch (state) {
+  case AffiliationState::affiliating: return "affiliating";
+  case AffiliationState::affiliated: return "affiliated";
+  case AffiliationState::deaffiliating: return "deaffiliating";
+  case AffiliationState::deaffiliated: return "deaffiliated";
+  }
+  return "affiliated";
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.5 step 3, TS 24.282 clause 8.3.2.5: the groups of `groups` with their entry's status, then
+// the entries being de-affiliated.
 Affiliation affiliation_status(const ServiceProfile &service, const ServedUser &user, std::string publication_id) {
   auto affiliation = service_affiliation(service, user.id, user.client, std::move(publication_id));
+  const auto now = static_cast<std::int64_t>(std::time(nullptr));
   for (const auto &group : user.groups) {
+    const auto entry = user.entries.find(group);
+    const bool affiliating = entry != user.entries.end() && entry->second.status == AffiliationState::affiliating;
     affiliation.groups.push_back(group);
-    affiliation.statuses.push_back("affiliated");
+    affiliation.statuses.emplace_back(affiliating ? "affiliating" : "affiliated");
   }
+  for (const auto &[group, entry] : user.entries)
+    if (entry.status == AffiliationState::deaffiliating && entry.expires > now && !user.groups.contains(group)) {
+      affiliation.groups.push_back(group);
+      affiliation.statuses.emplace_back("deaffiliating");
+    }
   return affiliation;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.3 steps 13 to 16 (and the candidate lists of clauses 9.2.2.2.12 and 9.2.2.2.15).
+std::set<std::string> set_affiliation_entries(ServedUser &user, const std::set<std::string> &wanted, std::int64_t now,
+                                              const std::string &pid) {
+  // Step 5: an affiliation lasts 4294967295 s; step 14 a ii B and step 15: a de-affiliation twice timer F.
+  const auto affiliation_end = now + static_cast<std::int64_t>(max_expires_s);
+  const auto deaffiliation_end = now + 2 * timer_f_s;
+  std::map<std::string, GroupEntry> candidate;
+  std::set<std::string> affiliating;
+  for (const auto &[group, entry] : user.entries) {
+    if (entry.expires <= now) continue; // expired: dropped, or new below (step 14 a iii B)
+    auto next = entry;
+    if (wanted.contains(group)) {
+      // Step 14 a i.
+      if (next.status == AffiliationState::deaffiliating || next.status == AffiliationState::deaffiliated) {
+        next.status = AffiliationState::affiliating;
+        next.affiliating_pid = pid;
+        affiliating.insert(group);
+      }
+      next.expires = affiliation_end;
+    } else if (next.status == AffiliationState::affiliated || next.status == AffiliationState::affiliating) {
+      // Step 14 a ii (and step 15).
+      next.status = AffiliationState::deaffiliating;
+      next.expires = deaffiliation_end;
+    }
+    candidate[group] = next;
+  }
+  // Step 14 a iii.
+  for (const auto &group : wanted)
+    if (!candidate.contains(group)) {
+      candidate[group] = GroupEntry{AffiliationState::affiliating, affiliation_end, pid, 0};
+      affiliating.insert(group);
+    }
+  user.entries = std::move(candidate); // step 16
+  user.groups = wanted;
+  return affiliating;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.15 steps 8 b, 8 c and 9.
+std::vector<std::string> configured_affiliations(const ServedUser &user, const std::vector<std::string> &configured,
+                                                 std::int64_t now, unsigned limit,
+                                                 const std::function<bool(const std::string &)> &admitted) {
+  std::vector<std::string> added;
+  auto count = user.groups.size();
+  for (const auto &group : configured) {
+    if (user.groups.contains(group) || std::find(added.begin(), added.end(), group) != added.end()) continue;
+    const auto held = user.entries.find(group);
+    if (held != user.entries.end() && held->second.expires > now &&
+        held->second.status != AffiliationState::deaffiliating && held->second.status != AffiliationState::deaffiliated)
+      continue;
+    if (limit && count >= limit) break; // step 9 c
+    if (!admitted(group)) continue;
+    added.push_back(group);
+    ++count;
+  }
+  return added;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.7 steps 1 a and 2, clause 9.2.2.2.6 (last paragraph).
+bool affiliation_outcome(ServedUser &user, const std::string &group, bool affiliated, std::int64_t now, bool refused) {
+  const auto found = user.entries.find(group);
+  if (found == user.entries.end()) return false;
+  auto &entry = found->second;
+  if (refused) {
+    user.entries.erase(found);
+    return true;
+  }
+  if (entry.expires <= now) return false;
+  if (affiliated) {
+    if (entry.status != AffiliationState::affiliating) return false;
+    entry.status = AffiliationState::affiliated;
+    entry.next_publish = now + (entry.expires - now) / 2;
+    return true;
+  }
+  if (entry.status != AffiliationState::affiliated && entry.status != AffiliationState::deaffiliating) return false;
+  // Step 2: "deaffiliated", expiring now: the entry is gone.
+  user.entries.erase(found);
+  return true;
 }
 
 //------------------------------------------------------------------------------

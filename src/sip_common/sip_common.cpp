@@ -159,6 +159,8 @@ void validate_aka_config(const SipConfig &config) {
 // only for debug), a SIP URI identity and complete TLS material.
 void validate_config(const SipConfig &config) {
   if (config.session_expires < 90) throw std::invalid_argument("SIP session expiry must be at least 90 seconds");
+  if (config.asserted_identity.find_first_of("\r\n") != std::string::npos)
+    throw std::invalid_argument("invalid SIP asserted identity");
   if (config.aka.enabled) return validate_aka_config(config);
   if (config.tls.enabled && !config.tls.verify_server) {
     throw std::invalid_argument("SIP peer certificate verification is mandatory");
@@ -265,6 +267,14 @@ std::string_view get_header(const std::vector<SipHeader> &headers, std::string_v
     }
   }
   return {};
+}
+
+//------------------------------------------------------------------------------
+// SipConfig::asserted_identity (TS 24.281 clause 6.3.2.2.8.1 p1 3) and its twins): the server's PSI on what it sends.
+bool asserts_identity(const SipConfig &config, std::string_view method,
+                      const std::vector<SipHeader> &headers) noexcept {
+  if (config.asserted_identity.empty() || method == "ACK" || method == "CANCEL" || method == "REGISTER") return false;
+  return get_header(headers, "P-Asserted-Identity").empty();
 }
 
 } // namespace mcx

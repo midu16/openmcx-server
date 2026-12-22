@@ -72,7 +72,9 @@ std::pair<std::string, std::string> PeerRegistration::info_of(const SipMessage &
 // (step 7) and the per-group affiliation PIDF with the user's client while it is affiliated (step 10). RFC 3856: Event
 // "presence". The bodies are protected as any body to that peer. A final response above 299 refuses the change (last
 // paragraph): an affiliation is removed from the user, a refused de-affiliation (clause 9.2.2.3.3 step 10 a0) keeps
-// the user affiliated (registration_refused).
+// the user affiliated (registration_refused). A 2xx response settles the user's group information entry
+// (registration_confirmed: TS 24.379 clause 9.2.2.2.7, the outcome this server takes from the answer rather than from a
+// subscription to the owning server's affiliation status).
 void PeerRegistration::publish_group(const std::string &id, const std::string &client, const std::string &group,
                                      const std::string &name, bool affiliate, bool refresh) {
   GroupAffiliation affiliation;
@@ -101,7 +103,10 @@ void PeerRegistration::publish_group(const std::string &id, const std::string &c
                                                                          {"server", name},
                                                                          {"affiliate", affiliate},
                                                                          {"status", status}});
-                      if (status < 300) return;
+                      if (status < 300) {
+                        host_.registration_confirmed(id, group, affiliate);
+                        return;
+                      }
                       // What was published matches the outcome: the user's change below publishes nothing.
                       if (affiliate) {
                         if (const auto found = published_.find(id); found != published_.end())
@@ -124,12 +129,12 @@ void PeerRegistration::publish_group(const std::string &id, const std::string &c
 // TS 24.379 clause 9.2.2.2.6 (NOTE 1: one user per PUBLISH): each group whose affiliation changed for a served user
 // goes to the controlling server owning that group, one PUBLISH per group: an affiliation for a group newly affiliated
 // (or for every group when the client changed, or on a refresh: "due to near expiration of the previously published
-// information"), a de-affiliation for a group no longer affiliated. A user whose service authorisation ended, who is
-// withdrawn, or whose affiliations are not current, is affiliated to no group.
+// information"), a de-affiliation for a group no longer affiliated. A user whose service authorisation ended, or who is
+// withdrawn, is affiliated to no group.
 void PeerRegistration::publish(const PeerUser &user, bool withdraw, bool refresh) {
   if (!user.peer.empty()) return;
   std::map<std::string, std::string> wanted;
-  if (!withdraw && user.expires > std::time(nullptr) && user.affiliations_current)
+  if (!withdraw && user.expires > std::time(nullptr))
     for (const auto &group : user.groups) {
       const auto name = host_.registration_group_controller(group);
       const auto peer = host_.peer_table().find(name);

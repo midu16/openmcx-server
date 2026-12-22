@@ -25,6 +25,17 @@ Json McServer::user_profile(const std::string &id) {
 }
 
 //------------------------------------------------------------------------------
+// Whether the CMS has a user profile for the MC service ID (a user of this system that has not registered here).
+bool McServer::has_user_profile(const std::string &id) {
+  try {
+    (void)user_profile(id);
+    return true;
+  } catch (const std::exception &) {
+    return false;
+  }
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 8.3.2.1 item 8g (clause 9.3.2.1 for MCVideo): the <MissionCriticalOrganization> of the user's
 // profile as the CMS gives it; empty when it cannot be read.
 std::string McServer::user_organization(const std::string &id) const {
@@ -178,9 +189,12 @@ std::optional<SipResponse> McServer::private_invite_admission(const SipMessage &
   const auto reject = [&](int status, const std::string &warning = {}) {
     return private_call_rejected(response, user, status, warning);
   };
-  if (info.client_id != user.client || (!info.calling_user.empty() && info.calling_user != user.id) ||
-      !info.calling_group.empty() || !accepts_mcptt(message))
-    return reject(403);
+  // TS 24.281 clause 10.2.2.4.2 p3 1)b) (TS 24.379 clause 11.1.1.4.1 step 1 b)): an inviting user whose
+  // <mcvideo-calling-user-id> (or client) is not its own is not authorised: 403 with a warning of clause 4.4, "100
+  // function not allowed due to user authorisation".
+  if (info.client_id != user.client || (!info.calling_user.empty() && info.calling_user != user.id))
+    return reject(403, warn(Warning::function_not_allowed, "user authorisation"));
+  if (!info.calling_group.empty() || !accepts_mcptt(message)) return reject(403);
   // Pre-established sessions and session-addressed rejoin are not implemented.
   if (message.request_uri != cfg_.at(svc_.name).at("service_uri").get<std::string>()) return reject(404);
   if (info.imminent_peril || info.broadcast.value_or(false))
@@ -508,10 +522,21 @@ std::optional<SipResponse> McServer::private_invitee_check(const SipMessage &mes
   };
   // TS 24.379 clause 11.1.1.3.2 step 4: immediate forwarding, before the binding of the called user is looked up.
   if (forwarding && forwarding->condition == "immediate") return forward("immediate");
+  // TS 24.281 clause 10.2.2.3.2 p2 3): a private call to a user whose client has not sent its Answer-Mode Indication
+  // (clauses 7.3.3, 7.3.4; no service authorisation, or an authorisation by REGISTER without settings) is refused 480
+  // with warning 146, before the binding of step 5 is looked up. MCVideo only: for MCPTT (TS 24.379 clause 11.1.1.3.2
+  // step 7a) a client authorised by REGISTER stays callable (docs/LIMITATIONS.md, group call answer mode). A user
+  // served by a peer server is judged there.
+  if (svc_.service == Service::mcvideo && info.session_type == "private" && (!callee || callee->peer.empty()) &&
+      (!registered || cached_answer_mode(*callee, std::time(nullptr)).empty())) {
+    callees.last_rejection = {480, warn(Warning::service_settings_unknown)};
+    return std::nullopt;
+  }
   if (!registered) {
     // TS 24.379 clause 11.1.1.3.2 step 6: an unregistered user with forwarding on no answer is forwarded at once.
     if (forwarding && forwarding->condition == "no-answer") return forward("no-answer");
-    callees.last_rejection = {480, ""};
+    // TS 24.379 clause 11.1.1.3.2 step 7: no binding between the MCPTT ID and a public user identity: 404 (Not Found).
+    callees.last_rejection = {svc_.service == Service::mcptt ? 404 : 480, ""};
     return std::nullopt;
   }
   if (!policy_read) {
@@ -524,7 +549,10 @@ std::optional<SipResponse> McServer::private_invitee_check(const SipMessage &mes
   }
   // TS 24.379 clause 11.1.1.3.2 step 11 (clause 6.3.2.5): TNP1 for forwarding on no answer, from the called
   // user's profile.
-  if (forwarding && forwarding->condition == "no-answer") callees.no_answer_forwarding = forwarding;
+  // A called user served by a peer: its terminating participating function runs TNP1 (clause 6.3.2.5,
+  // split_relay.cpp expire_relay_no_answer).
+  if (forwarding && forwarding->condition == "no-answer" && (!callee || callee->peer.empty()))
+    callees.no_answer_forwarding = forwarding;
   if (message.remote_media->protected_media)
     if (const auto refusal = protected_callee_refusal(*callee)) {
       callees.last_rejection = {488, *refusal};
@@ -551,6 +579,7 @@ McServer::make_private_session(const SipMessage &message, const User &user, cons
   auto session = std::make_shared<Session>();
   session->private_call = true;
   session->protected_private = message.remote_media->protected_media;
+  // TS 24.379 5.3.1 p13: the caller's private call keying material (a=key-mgmt) copied into the offer to the callee.
   session->private_key_mgmt = message.remote_media->key_mgmt;
   session->first_to_answer = first_to_answer;
   if (video_one_to_one(info.session_type)) session->video_mode = info.session_type;
@@ -587,7 +616,8 @@ McServer::make_private_session(const SipMessage &message, const User &user, cons
   session->arbitrator = make_media_control(session->members, floor_options());
 
   // TS 24.379 clause 11.1.2.4.2 and TS 24.281 clause 10.2.3: an offer without a media plane control
-  // channel asks for a private call without floor (or transmission) control.
+  // channel asks for a private call without floor (or transmission) control. TS 24.379 11.1.2.4.1 p1 and 11.1.2.3.2
+  // p1: the INVITE to the called user is then that of clause 11.1.1.4.1 (11.1.1.3.2) without floor control.
   session->no_media_control = message.remote_media->control == MediaControl::none;
   for (const auto &id : session->members) {
     try {
@@ -624,11 +654,12 @@ McServer::private_caller_answer(const SipMessage &message, const User &user, con
   leg->local.octet_aligned = message.remote_media->octet_aligned;
   leg->local.queueing = leg->local.queueing && message.remote_media->queueing;
   leg->local.floor_priority.reset(); // no group priority hierarchy in a private call
-  // TS 24.281 clause 13.2.2.1 with TS 24.581 clause 6.2: the pushing caller asks for the
-  // permission to transmit in its offer, which the answer accepts (TS 24.581 clause 14.3.5).
-  if (session->video_mode == "one-to-one video push")
-    leg->local.implicit_request = message.remote_media->implicit_request;
-  // TS 24.379 clause 11.1.1.2.1.1 step 13 with TS 24.380 clause 14.3.5: the caller's implicit floor request (MCPTT).
+  // The service's part of the answer (MCVideo): TS 24.281 clause 6.4 with TS 24.581 clause 14.3.5, the caller's
+  // implicit Transmission Request (a private call's, as a pushing caller's of TS 24.281 clause 13.2.2.1) is accepted,
+  // and the video takes the offer's payload type; nothing for MCPTT.
+  answer_service_media(*leg, *message.remote_media, true);
+  // TS 24.379 clause 11.1.1.2.1.1 step 13 with TS 24.380 clause 14.3.5: the caller's implicit floor request (MCPTT);
+  // TS 24.281 clause 6.4 (MCVideo).
   accept_implicit_floor_request(*leg, *message.remote_media, true);
   response.status_code = 200;
   response.local_media = initial_answer_media(*leg);
@@ -731,6 +762,19 @@ SipResponse McServer::private_invite(const SipMessage &message, const User &user
       return *refused;
   if (auto refused = private_call_media_refusal(message, user, info, first_to_answer, request, priority, response))
     return *refused;
+  // TS 24.379 clause 11.1.1.4.1 step 7) b) and annex G.9: a private call between two users in the in-progress emergency
+  // private call state is an emergency private call (its Resource-Priority, its service information), until the
+  // state is cancelled; an accepted emergency private call request enters it.
+  if (!first_to_answer && svc_.service == Service::mcptt) {
+    const auto pair = user_pair(user.id, request.target);
+    if (priority.emergency)
+      emergency_private_pairs_.insert(pair);
+    else if (emergency_private_pairs_.contains(pair)) {
+      priority.emergency = true;
+      priority.emergency_deadline = private_emergency_deadline();
+      event("private_call_emergency_state_kept", {{"user_id", user.id}, {"target", request.target}});
+    }
+  }
 
   auto policy = private_call_policy();
   policy["protect_floor"] = message.remote_media->protected_media;
@@ -764,6 +808,28 @@ SipResponse McServer::private_invite(const SipMessage &message, const User &user
                                                      ? "force-auto"
                                                      : answer_mode_value(request.answer_mode)}});
   return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 11.1.1.4.2: the first invitee's 180 (Ringing) brings the caller 180 (Ringing) in a private call,
+// 183 (Session Progress) in a first-to-answer call; once per call. The invitee's 180 comes to its INVITE, or, over its
+// pre-established session, to the participating function's re-INVITE (clause 6.3.2.2.6.3: forwarded to the
+// controlling function, here in the same server).
+void McServer::private_call_ringing(const std::shared_ptr<Session> &session) {
+  if (session->progress_sent) return;
+  session->progress_sent = true;
+  schedule([this, session] {
+    if (!current_session(session)) return;
+    event("private_call_progress",
+          {{"session_uri", session->uri}, {"status", session->first_to_answer ? 183 : 180}});
+    for (const auto &leg : session_legs(*session))
+      if (leg->awaiting_answer && leg->pre_session.empty()) { // over a session: no SIP dialog to answer
+        SipResponse progress;
+        progress.status_code = session->first_to_answer ? 183 : 180;
+        progress.reason = session->first_to_answer ? "Session Progress" : "Ringing";
+        sip_.answer(leg->dialog, progress);
+      }
+  });
 }
 
 //------------------------------------------------------------------------------
@@ -823,27 +889,17 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
     return;
   }
   if (!leg->replaces.empty()) headers.push_back({"Replaces", leg->replaces});
+  if (!leg->resource_share.empty()) headers.push_back({"Resource-Share", leg->resource_share});
   leg->local.key_mgmt = session->private_key_mgmt;
   leg->dialog = sip_.invite(
       user_request_uri(*callee), offer_media(*leg), priority_parts(info, &session->priority),
-      [this, weak = std::weak_ptr<Session>(session)](const SipResponse &response) {
+      [this, target, from_peer = !callee->peer.empty(), weak = std::weak_ptr<Session>(session)](const SipResponse &response) {
         const auto session = weak.lock();
         if (!session) return;
-        // TS 24.379 clause 11.1.1.4.2: the first invitee's 180 (Ringing) brings the caller 180 (Ringing) in a
-        // private call, 183 (Session Progress) in a first-to-answer call.
-        if (response.status_code == 180 && !session->progress_sent) {
-          session->progress_sent = true;
-          schedule([this, session] {
-            if (!current_session(session)) return;
-            for (const auto &leg : session_legs(*session))
-              if (leg->awaiting_answer && leg->pre_session.empty()) { // over a session: no SIP dialog to answer
-                SipResponse progress;
-                progress.status_code = session->first_to_answer ? 183 : 180;
-                progress.reason = session->first_to_answer ? "Session Progress" : "Ringing";
-                sip_.answer(leg->dialog, progress);
-              }
-          });
-        }
+        // TS 24.379 and TS 24.281 clause 6.3.3.2.3.2 step 7: the Warning header fields of the invitee's responses go
+        // into the 200 (OK) to the caller (complete_setup); a failure's Warning is relayed with it (failure_warning).
+        if (response.status_code < 300) session->received_warnings.add(target, response.headers);
+        if (response.status_code == 180) private_call_ringing(session);
         if (response.status_code >= 200 && response.status_code < 300 && session->transfer_announced)
           for (const auto &part : response.parts)
             if (part.content_type == svc_.info_mime) {
@@ -857,6 +913,7 @@ void McServer::invite_private_target(const std::shared_ptr<Session> &session, co
             }
         if (response.status_code < 300) return;
         session->failure_status = response.status_code;
+        session->failure_from_peer = from_peer;
         session->failure_warning = std::string(get_header(response.headers, "Warning"));
         session->failure_parts = relayed_failure_parts(!session->ambient.empty(), response.parts);
       },
@@ -992,10 +1049,20 @@ std::uint64_t McServer::private_emergency_deadline() const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 annex G.9: the in-progress emergency private call state of the call's users is cancelled.
+void McServer::cancel_emergency_private_state(const Session &session) {
+  const auto legs = session_legs(session);
+  for (const auto &a : legs)
+    for (const auto &b : legs)
+      if (a != b) emergency_private_pairs_.erase(user_pair(a->user, b->user));
+}
+
+//------------------------------------------------------------------------------
 // The in-progress emergency state of a private call reached its time limit (private_emergency_deadline): the call goes
 // on as a normal one, and each party is told in a re-INVITE as of a cancellation by the other (TS 24.379 clause
 // 11.1.1.4.6).
 void McServer::expire_private_emergency(Session &session) {
+  cancel_emergency_private_state(session);
   auto &state = session.priority;
   state.emergency = false;
   state.emergency_users.clear();
@@ -1215,7 +1282,11 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   } catch (const std::exception &) {
     return reject(403, "emergency Resource-Priority values are not provisioned");
   }
+  const auto previous = state;
   state = next;
+  // TS 24.281 clauses 10.2.2.4.3 and 10.2.2.4.4 (the last paragraphs; TS 24.379 clauses 11.1.1.4.3 and 11.1.1.4.4):
+  // the SIP INFO of clause 6.3.3.1.17 follows the ACK of the 200 (OK) with warning 149 (the on_ack callback,
+  // send_priority_correction), not the 200 (OK) itself.
   leg->pending_priority_info = correction;
   response.status_code = 200;
   // TS 24.379 clauses 6.4 and 11.1.1.2.1.5 step 4: the upgrade to an emergency private call may be an implicit floor
@@ -1229,16 +1300,111 @@ SipResponse McServer::private_reinvite(const SipMessage &message, const User &us
   if (!state.emergency) current.emergency = false; // a downgrade is signalled explicitly
   response.parts = priority_parts(current, &state);
   response.headers = headers;
-  if (correction) {
-    response.headers.push_back({"Warning", warning_value(warn(Warning::info_pending))});
-    schedule([this, dialog = leg->dialog] { send_priority_correction(dialog); });
+  if (correction) response.headers.push_back({"Warning", warning_value(warn(Warning::info_pending))});
+  if (svc_.service == Service::mcptt) {
+    if (state.emergency) {
+      for (const auto &other : session_legs(*session))
+        if (other->user != user.id) emergency_private_pairs_.insert(user_pair(user.id, other->user));
+    } else if (previous.emergency)
+      cancel_emergency_private_state(*session);
   }
-  notify_private_priority_change(*session, leg, user, info, headers);
   event("private_priority_changed", {{"user_id", user.id},
                                      {"session_uri", session->uri},
                                      {"priority", priority_name(state)},
                                      {"alerts", state.alerts}});
-  return response;
+  // TS 24.281 clause 10.2.2.4.3 (upgrade, with clause 10.2.2.3.1.3 at the participating function) and clause
+  // 10.2.2.4.4 (cancellation), TS 24.379 clauses 11.1.1.4.3 and 11.1.1.4.4: the re-INVITE goes on to the other party
+  // (clauses 10.2.2.4.5 and 10.2.2.4.6), and "upon receiving a SIP 200 (OK) response for the SIP re-INVITE request"
+  // the 200 (OK) goes to the inviting client; "any other SIP response that does not contain SDP, including any MIME
+  // bodies contained therein" is forwarded to it, and the call keeps its former priority state.
+  std::shared_ptr<Leg> other;
+  for (const auto &candidate : session_legs(*session))
+    if (candidate != leg && candidate->active) other = candidate;
+  if (!other || other->priority_notification_pending || !other->priority_notifications.empty()) {
+    // No other party to wait for, or one with a priority re-INVITE under way: told by the notification queue.
+    notify_private_priority_change(*session, leg, user, info, headers);
+    return response;
+  }
+  // TS 24.379 11.1.1.3.3 p2 2): the other party's MCPTT ID (<mcptt-request-uri>) gives the binding the re-INVITE goes
+  // to, its leg's dialog on this combined server. Step 3): without that binding (the other party logged off), 404.
+  if (const auto *bound = by_id(other->user);
+      svc_.service == Service::mcptt && (!bound || (bound->peer.empty() && bound->expires <= std::time(nullptr)))) {
+    state = previous;
+    leg->pending_priority_info.reset();
+    event("private_priority_refused", {{"user_id", user.id}, {"status", 404}, {"reason", "no binding of the other party"}});
+    SipResponse missing;
+    missing.status_code = 404;
+    return missing;
+  }
+  McpttInfo change;
+  change.session_type = "private";
+  change.request_uri = other->user;
+  change.calling_user = user.id;
+  change.emergency = state.emergency;
+  if (!state.emergency && info.alert == false) {
+    change.alert = false;
+    change.originated_by = info.originated_by;
+  }
+  if (change.emergency == true) change.alert = state.alerts.contains(user.id);
+  auto offer = offer_media(*other);
+  std::string pre_session_dialog;
+  if (const auto pre = pre_sessions_.find(other->pre_session); !other->pre_session.empty() && pre != pre_sessions_.end()) {
+    pre_session_dialog = pre->second->dialog;
+    offer = pre->second->local;
+    offer.floor_priority = other->local.floor_priority;
+  }
+  // TS 24.379 11.1.1.3.3 p2 5) and p2 6): the re-INVITE offers the session's current media (the other leg's, or its
+  // pre-established session's) and goes to the other party's client.
+  auto other_headers = headers;
+  other_headers.push_back({"Supported", "tdialog"});
+  try {
+    other->priority_notification_pending = true;
+    sip_.reinvite(
+        priority_reinvite_dialog(other->dialog, pre_session_dialog), offer, priority_parts(change, &state),
+        [this, weak = std::weak_ptr<Leg>(leg), other_weak = std::weak_ptr<Leg>(other), id = message.transaction_id,
+         response, previous](const SipResponse &answer) {
+          if (answer.status_code < 200) return;
+          schedule([this, weak, other_weak, id, response, previous, answer] {
+            if (const auto other = other_weak.lock()) other->priority_notification_pending = false;
+            const auto leg = weak.lock();
+            if (!leg || !current_session(leg->session)) {
+              SipResponse gone;
+              gone.status_code = 481; // the call ended meanwhile (RFC 3261 section 12.2.2)
+              sip_.respond(id, gone);
+              return;
+            }
+            if (answer.status_code < 300) {
+              // TS 24.379 11.1.1.3.1.3 step 4: the Warning header fields of the other party's 200 (OK) go back too.
+              auto reply = response;
+              for (const auto &header : answer.headers)
+                if (header.name == "Warning") reply.headers.push_back(header);
+              sip_.respond(id, reply);
+              return;
+            }
+            // TS 24.379 11.1.1.3.3 p4: any other response without SDP goes back with its MIME bodies.
+            SipResponse reply;
+            reply.status_code = answer.status_code;
+            reply.reason = answer.reason;
+            for (const auto &header : answer.headers)
+              if (header.name == "Warning") reply.headers.push_back(header);
+            for (const auto &part : answer.parts)
+              if (part.content_type != "application/sdp") reply.parts.push_back(part);
+            leg->session->priority = previous;
+            leg->pending_priority_info.reset();
+            event("private_priority_refused_by_peer", {{"user_id", leg->user}, {"status", answer.status_code}});
+            sip_.respond(id, reply);
+          });
+        },
+        other_headers);
+  } catch (const std::exception &error) {
+    other->priority_notification_pending = false;
+    event("private_priority_reinvite_failed", {{"user_id", other->user}, {"reason", error.what()}});
+    notify_private_priority_change(*session, leg, user, info, headers);
+    return response;
+  }
+  SipResponse deferred;
+  deferred.deferred = true;
+  return deferred;
 }
 
 //------------------------------------------------------------------------------
@@ -1278,8 +1444,11 @@ void McServer::release_not_selected(Leg &leg) {
   leg.active = false;
   McpttInfo reason;
   reason.release_reason = "not selected for call";
-  // An early leg is cancelled; the reason is still used if its 2xx crosses the CANCEL.
+  // An early leg is cancelled; the reason is still used if its 2xx crosses the CANCEL. TS 24.379 clause 11.1.1.4.2
+  // step 8) d): without the client's 487 (Request Terminated) in time, a BYE with that reason (tick).
   bye(leg.dialog, {}, {}, service_parts(reason));
+  if (!confirmed && svc_.service == Service::mcptt)
+    not_selected_byes_[leg.dialog] = monotonic_ms() + private_call_policy().value("not_selected_bye_ms", 8000u);
   event("first_to_answer_released", {{"user_id", leg.user}, {"confirmed", confirmed}});
 }
 

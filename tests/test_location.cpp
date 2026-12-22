@@ -386,6 +386,43 @@ int main() {
       check(!rep.configuration().non_emergency->coordinate, "a full configuration replaces them");
     }
     {
+      // TS 24.282 clause 17.3.4.1, TS 24.379 annex F.3.3: a move applied while the emergency triggers were active
+      // (the client learns of the end of its emergency only afterwards) is reported on the switch back: the
+      // non-emergency distance and area-exit triggers are still true (mcdata-location-protected MDL-12).
+      Reporter rep;
+      Configuration both;
+      both.non_emergency = Requested{};
+      both.non_emergency->coordinate = true;
+      both.emergency = Requested{};
+      both.emergency->coordinate = true;
+      trigger = {Trigger::Kind::Distance, "t3"};
+      trigger.amount = 1000;
+      both.triggers.push_back(trigger);
+      trigger = {Trigger::Kind::ExitArea, "t5"};
+      trigger.area = square(48.0, 2.0, 0.01);
+      both.triggers.push_back(trigger);
+      trigger = {Trigger::Kind::Periodic, "t7"};
+      trigger.amount = 60;
+      both.emergency_triggers.push_back(trigger);
+      rep.position(Point::at(48.0, 2.0), 0);
+      rep.configure(both, 0);
+      rep.signal(Event::InitialLogOn, 0);
+      rep.answer("logon", 0); // reported here, inside the area
+      rep.set_emergency(true);
+      check(rep.pending().empty(), "entering the emergency fires nothing by itself");
+      rep.position(Point::at(48.05, 2.05), 2000); // about 6.7 km away, outside the area
+      check(rep.pending().empty(), "the move fires no emergency trigger");
+      rep.set_emergency(false);
+      check(rep.pending().count("t3") && rep.pending().count("t5"),
+            "back out of the emergency: the travelled distance and the area exit fire");
+      const auto report = rep.poll(3000);
+      check(report && report->triggers == std::vector<std::string>{"t3", "t5"} && !report->emergency,
+            "and are reported");
+      rep.set_emergency(true);
+      rep.set_emergency(false);
+      check(rep.pending().empty(), "a switch without a move since the last report fires nothing");
+    }
+    {
       // TS 24.379 annex F.3.3: adaptive trigger: MinPeriod 5 s, PersistencePeriod 2 s, AdditionalTime 10 s, MinDistance 50 m.
       Reporter rep;
       Configuration adaptive;

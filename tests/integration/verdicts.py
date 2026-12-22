@@ -16,8 +16,12 @@ class Verdicts:
     """The test cases of one run, written below a directory."""
 
     # ------------------------------------------------------------------------------
-    def __init__(self, directory, run_id, dut, origin='Server'):
+    def __init__(self, directory, run_id, dut, origin='Server', skip_off_lab=False):
+        """skip_off_lab: a case whose only checks are 'na' checks of step 'lab' (the case runs on another lab variant)
+        writes no verdict.json, so that it does not hide the case's run on its own lab (the dashboard takes the newest
+        run of each case)."""
         self.directory, self.run_id, self.dut, self.origin, self.cases = directory, run_id, dut, origin, {}
+        self.skip_off_lab, self.skipped = skip_off_lab, []
 
     # ------------------------------------------------------------------------------
     def check(self, case, step, name, ref, result, expected='', actual='', note=''):
@@ -37,6 +41,9 @@ class Verdicts:
         total = {}
         for case, steps in self.cases.items():
             results = [entry['result'] for checks in steps.values() for entry in checks]
+            if self.skip_off_lab and list(steps) == ['lab'] and set(results) == {'na'}:
+                self.skipped.append(case)
+                continue
             for result in results:
                 total[result] = total.get(result, 0) + 1
             verdict = 'Fail' if 'fail' in results else 'Pass' if 'pass' in results else 'Inconclusive'

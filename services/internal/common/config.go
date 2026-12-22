@@ -175,6 +175,9 @@ type User struct {
 	RemoteGroupSelection []string `json:"remote_group_selection,omitempty"`
 	// <MaxAffiliationsN2>: simultaneous group affiliations; 0 means no limit.
 	MaxAffiliations int `json:"max_affiliations,omitempty"`
+	// <ImplicitAffiliations> in <OnNetwork> (TS 24.484 clause 8.3.2.1, TS 24.379 clause 9.2.2.2.15): the groups the
+	// user is affiliated to after service authorisation (TS 24.379 clauses 7.3.3 and 7.3.4 step 13).
+	ImplicitAffiliations []string `json:"implicit_affiliations,omitempty"`
 	// <allow-request-affiliated-groups> (TS 24.484 table 8.3.2.7-24): the user may determine another user's
 	// affiliation status (TS 24.379 clause 9.2.2.2.4 step 4).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
@@ -600,6 +603,10 @@ type Group struct {
 	RegroupedBy           *TemporaryRegroup `json:"regrouped_by,omitempty"`
 	// MCVideo settings of the group; nil when the group does not support MCVideo.
 	MCVideo *GroupMCVideo `json:"mcvideo,omitempty"`
+	// TS 24.379 clause 6.3.3.5.1 p2: the document of a prearranged group read without <on-network-maximum-duration>
+	// (and no call_policy maximum_duration_ms), as the MC servers read it (no TNG3). The GMS writes the default element
+	// for it all the same (TS 24.481 clause 7.2.7 requires it with <on-network-invite-members> true).
+	NoMaximumDuration bool `json:"no_maximum_duration,omitempty"`
 }
 
 // GroupMCVideo is the MCVideo part of a group: its members by MCVideo ID (TS 24.481
@@ -623,6 +630,9 @@ type GroupMCVideo struct {
 	// <preconfigured-group-use-only> for MCVideo (TS 24.481 with TS 24.281): the group's MCVideo part in the
 	// site.json form carries it, so provisioning (MCX Admin) must accept it.
 	PreconfiguredUseOnly bool `json:"preconfigured_use_only,omitempty"`
+	// TS 24.281 clause 6.3.3.5.1 p2: the MCVideo part of a prearranged group read without
+	// <mcvideo-on-network-maximum-duration> or <on-network-maximum-duration> (Group.NoMaximumDuration).
+	NoMaximumDuration bool `json:"no_maximum_duration,omitempty"`
 }
 
 // TemporaryRegroup is the <on-network-regrouped> element of a constituent group.
@@ -825,6 +835,13 @@ func (cfg Config) Validate() error {
 		for _, group := range user.MCData.ImplicitAffiliations {
 			if !cfg.knownGroup(group) {
 				return fmt.Errorf("user %q has unknown implicit affiliation group %q", user.MCDataID, group)
+			}
+		}
+	}
+	for _, user := range cfg.Users {
+		for _, group := range user.ImplicitAffiliations {
+			if !cfg.knownGroup(group) {
+				return fmt.Errorf("user %q has unknown implicit affiliation group %q", user.MCPTTID, group)
 			}
 		}
 	}

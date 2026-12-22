@@ -2,7 +2,7 @@
 // OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// SipEngine::Impl on reSIProcate: INVITE dialogs on the transaction layer (prototype/resiprocate/PLAN.md phase 3c,
+// SipEngine::Impl on reSIProcate: INVITE dialogs on the transaction layer (the reSIProcate migration plan, phase 3c,
 // decision 1: the engine's own dialog layer, not reSIProcate's DUM): the UAC's INVITE with a required session timer, its provisional and final responses, the ACK of a 2xx (and
 // of its retransmissions), CANCEL of an early call and BYE after a 2xx that crossed it; the UAS's dialog, deferred
 // and immediate answers, the 2xx retransmitted over UDP until its ACK, 487 to a cancelled INVITE; re-INVITE and UPDATE
@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdio>
 #include <stdexcept>
 
 namespace mcx {
@@ -342,6 +343,7 @@ std::string SipEngine::Impl::create_invite(std::string_view request_uri, const M
   if (!config.invite_accept.empty() && get_header(headers, "Accept").empty())
     request.headers.push_back({"Accept", config.invite_accept});
   merge_headers(request.headers, config.invite_request_headers);
+  if (config.served_user_headers) merge_headers(request.headers, config.served_user_headers(request_uri));
   std::tie(request.content_type, request.body) = sdp_body(dialog->local_sdp, parts);
 
   const auto id = dialog->id;
@@ -392,9 +394,13 @@ void SipEngine::Impl::send_ack(Dialog &dialog, std::uint32_t cseq, const std::st
 
 //------------------------------------------------------------------------------
 // RFC 3261 sections 13.2.2, 9.1 and 13.2.2.4: a response to the
-// initial INVITE. A provisional one with a tag makes the dialog early (reported once, with the first such response to
-// the handler; RFC 3262: a reliable one is acknowledged with PRACK). A 2xx is acknowledged; it confirms the call
-// (media, state, then the handler), or ends it with BYE when this side has cancelled it meanwhile. A failure ends it.
+// initial INVITE. A provisional one with a tag makes the dialog early (the call state reported early once, with the
+// first) and goes to the handler, each one in order of receipt (TS 24.281 and TS 24.379 clause 6.3.2.2.6.2 p3: the
+// terminating participating function forwards each 183 (Session Progress); clause 9.2.1.5.1 p3 2) (TS 24.379 clause
+// 10.1.1.5.1): the non-controlling function caches each; clause 6.3.3.2.3.2 step 7: the Warning header fields of all
+// of them reach the 200 (OK)); RFC 3262 section 4: a reliable one is acknowledged with PRACK, and a retransmission of a
+// reliable one already acknowledged is discarded. A 2xx is acknowledged; it confirms the call (media, state, then the
+// handler), or ends it with BYE when this side has cancelled it meanwhile. A failure ends it.
 void SipEngine::Impl::invite_response(const resip::SipMessage &message, Pending &entry) {
   const auto found = dialogs.find(entry.dialog_id);
   if (found == dialogs.end()) return;
@@ -403,34 +409,43 @@ void SipEngine::Impl::invite_response(const resip::SipMessage &message, Pending 
   const std::uint32_t cseq = message.header(resip::h_CSeq).sequence();
   if (status < 200) {
     if (status == 100 || !message.header(resip::h_To).exists(resip::p_tag)) return;
-    update_target(dialog, message, true);
-    const bool first = dialog.state == Dialog::State::calling;
-    if (first) dialog.state = Dialog::State::early;
-    // RFC 3262 section 4: PRACK with RAck for a reliable provisional response.
     const auto headers = resip_engine::headers_of(message);
+    // RFC 3262 section 4: PRACK with RAck for a reliable provisional response; "retransmissions of that response MUST
+    // be discarded", as is one whose RSeq is not above the last one acknowledged.
     if (lists(headers, "Require", "100rel") && !get_header(headers, "RSeq").empty()) {
+      std::uint32_t rseq = 0;
+      try {
+        rseq = static_cast<std::uint32_t>(std::stoul(std::string(get_header(headers, "RSeq"))));
+      } catch (const std::exception &) {
+        return; // an unreadable RSeq: no PRACK can name it
+      }
+      if (dialog.received_rseq != 0 && rseq <= dialog.received_rseq) return;
+      dialog.received_rseq = rseq;
+      update_target(dialog, message, true);
       auto prack = dialog_request(dialog, "PRACK");
-      prack.headers.push_back({"RAck", std::string(get_header(headers, "RSeq")) + " " + std::to_string(cseq) + " INVITE"});
+      prack.headers.push_back({"RAck", std::to_string(rseq) + " " + std::to_string(cseq) + " INVITE"});
       Pending pending_prack;
       pending_prack.purpose = Purpose::prack;
       send_in_dialog(dialog, std::move(prack), std::move(pending_prack));
+    } else {
+      update_target(dialog, message, true);
     }
-    if (first && !dialog.terminating) {
-      const auto id = dialog.id;
-      notify_call_state(id, SipCallState::early, status);
-      if (!dialog.provisional_reported) {
-        dialog.provisional_reported = true;
-        SipResponse response;
-        try {
-          response = response_from(message);
-        } catch (const std::exception &error) {
-          report_error(error.what());
-          return;
-        }
-        const auto handler = dialog.initial_handler;
-        dispatch_response(response, handler);
-      }
+    const bool first = dialog.state == Dialog::State::calling;
+    if (first) dialog.state = Dialog::State::early;
+    // A call this side has cancelled reports nothing more.
+    if (dialog.terminating) return;
+    const auto id = dialog.id;
+    if (first) notify_call_state(id, SipCallState::early, status);
+    SipResponse response;
+    try {
+      response = response_from(message);
+    } catch (const std::exception &error) {
+      report_error(error.what());
+      return;
     }
+    // The handler stays for the later responses (dispatch_response copies it).
+    const auto handler = dialog.initial_handler;
+    dispatch_response(response, handler);
     return;
   }
 
@@ -519,10 +534,58 @@ void SipEngine::Impl::offer_response(const resip::SipMessage &message, Pending &
     handler = std::move(dialog.offer_handler);
     dialog.offer_handler = {};
     dialog.offer_cseq = 0;
+    dialog.offer_answered_early = false;
   }
   const auto id = dialog.id;
   dispatch_response(response, handler);
   if ((status == 481 || status == 408) && dialogs.contains(id)) end_dialog(id, {}, {}, {});
+}
+
+//------------------------------------------------------------------------------
+// RFC 3261 sections 14.1 and 13.2.2.1: a provisional response (other than 100 (Trying)) to this side's re-INVITE goes to
+// the re-INVITE's handler, which keeps waiting for the final response (offer_response): TS 24.379 clause 6.3.2.2.6.3
+// (the participating function forwards the client's 180 (Ringing) or 183 (Session Progress) to its re-INVITE over a
+// pre-established session). RFC 3262 section 4: a reliable one is acknowledged with PRACK, and a retransmission of a
+// reliable one already acknowledged is discarded. The dialog's remote target changes only with the 2xx (RFC 3261
+// section 12.2.1.2); a response to an older re-INVITE than the pending one, or of a dialog being ended, is not passed.
+void SipEngine::Impl::offer_provisional(const resip::SipMessage &message, Pending &entry) {
+  const auto found = dialogs.find(entry.dialog_id);
+  if (found == dialogs.end()) return;
+  auto &dialog = *found->second;
+  const int status = status_of(message);
+  const std::uint32_t cseq = message.header(resip::h_CSeq).sequence();
+  if (status <= 100 || status >= 200 || cseq != dialog.offer_cseq || !dialog.offer_handler) return;
+  const auto headers = resip_engine::headers_of(message);
+  if (lists(headers, "Require", "100rel") && !get_header(headers, "RSeq").empty()) {
+    std::uint32_t rseq = 0;
+    try {
+      rseq = static_cast<std::uint32_t>(std::stoul(std::string(get_header(headers, "RSeq"))));
+    } catch (const std::exception &) {
+      return; // an unreadable RSeq: no PRACK can name it
+    }
+    if (dialog.offer_received_rseq != 0 && rseq <= dialog.offer_received_rseq) return;
+    dialog.offer_received_rseq = rseq;
+    {
+      const auto [early_type, early_body] = body_and_type(message);
+      if (!sdp_of(early_type, early_body).empty()) dialog.offer_answered_early = true;
+    }
+    auto prack = dialog_request(dialog, "PRACK");
+    prack.headers.push_back({"RAck", std::to_string(rseq) + " " + std::to_string(cseq) + " INVITE"});
+    Pending pending_prack;
+    pending_prack.purpose = Purpose::prack;
+    send_in_dialog(dialog, std::move(prack), std::move(pending_prack));
+  }
+  if (dialog.terminating) return;
+  SipResponse response;
+  try {
+    response = response_from(message);
+  } catch (const std::exception &error) {
+    report_error(std::string("received SIP response: ") + error.what());
+    return;
+  }
+  // The handler stays for the final response (dispatch_response copies it).
+  const auto handler = dialog.offer_handler;
+  dispatch_response(response, handler);
 }
 
 //------------------------------------------------------------------------------
@@ -549,7 +612,7 @@ void SipEngine::Impl::terminate(std::string dialog_id, int cause) {
   const auto found = dialogs.find(dialog_id);
   if (found == dialogs.end()) return;
   for (const auto timer : {Timer::answer_retransmit, Timer::answer_timeout, Timer::session_refresh,
-                           Timer::session_expiry})
+                           Timer::session_expiry, Timer::prack_retransmit, Timer::prack_timeout})
     cancel(timer, dialog_id);
   dialogs.erase(found);
   notify_call_state(dialog_id, SipCallState::disconnected, cause);
@@ -573,9 +636,12 @@ void SipEngine::Impl::report_media(const Dialog &dialog, const std::string &cont
 
 //------------------------------------------------------------------------------
 // RFC 4028 sections 7, 8, 9 and 10: the session timer from a received request (this side answers it: the refresher it
-// names, else the one this side chooses for an initial INVITE, SipConfig::uas_refresher) or from a 2xx to this side's
+// names, else the one this side chooses for an initial INVITE: the application's answer's SipResponse::uas_refresher,
+// else SipConfig::uas_refresher) or from a 2xx to this side's
 // request (the refresher it names); this side refreshes half way, or ends the session shortly before its expiry.
-void SipEngine::Impl::session_timer_from(Dialog &dialog, const resip::SipMessage &message, bool as_uas) {
+// TS 24.379 6.3.3.1.3.1 p1 1): the session timer started on the 2xx to the server's INVITE (as_uas false).
+void SipEngine::Impl::session_timer_from(Dialog &dialog, const resip::SipMessage &message, bool as_uas,
+                                         std::optional<bool> uas_refresher) {
   const auto [interval, refresher] = session_expires_of(resip_engine::headers_of(message));
   if (interval == 0) {
     if (!as_uas) {
@@ -594,7 +660,7 @@ void SipEngine::Impl::session_timer_from(Dialog &dialog, const resip::SipMessage
   else if (refresher == "uac")
     dialog.refresher = false;
   else if (initial)
-    dialog.refresher = config.uas_refresher; // RFC 4028 section 9: the UAS chooses
+    dialog.refresher = uas_refresher.value_or(config.uas_refresher); // RFC 4028 section 9: the UAS chooses
   // else: a refresh without refresher keeps the dialog's
   cancel(Timer::session_refresh, dialog.id);
   cancel(Timer::session_expiry, dialog.id);
@@ -637,6 +703,8 @@ void SipEngine::Impl::refresh_session(const std::string &dialog_id) {
     std::tie(request.content_type, request.body) = sdp_body(dialog.local_sdp, {});
   }
   dialog.offer_cseq = request.cseq;
+  dialog.offer_received_rseq = 0;
+  dialog.offer_answered_early = false;
   dialog.offer_handler = [](const SipResponse &) {};
   Pending entry;
   entry.purpose = Purpose::offer;
@@ -658,7 +726,11 @@ void SipEngine::Impl::send_offer(std::string_view dialog_id, std::string_view me
   if (found == dialogs.end() || found->second->terminating)
     throw std::invalid_argument(std::string(method) + " requires active dialog");
   auto &dialog = *found->second;
-  if (dialog.state != Dialog::State::confirmed || dialog.offer_handler || dialog.incoming_offer)
+  // RFC 3311 section 5.1: in an early dialog (or during a re-INVITE) once this side answered the INVITE's offer in a
+  // reliable provisional response and its PRACK came (SipResponse::reliable).
+  const bool early_update = method == "UPDATE" && dialog.early_answer_sent && !dialog.prack_rseq;
+  if ((dialog.state != Dialog::State::confirmed && !early_update) || dialog.offer_handler ||
+      (dialog.incoming_offer && !early_update))
     throw std::runtime_error("an offer is already pending or the dialog is not confirmed (RFC 3311 section 5.1)");
   for (const auto &header : headers) resip_engine::check_header(header);
   auto request = dialog_request(dialog, method);
@@ -687,6 +759,8 @@ void SipEngine::Impl::send_offer(std::string_view dialog_id, std::string_view me
     std::tie(request.content_type, request.body) = sdp_body(dialog.local_sdp, parts);
   }
   dialog.offer_cseq = request.cseq;
+  dialog.offer_received_rseq = 0;
+  dialog.offer_answered_early = false;
   dialog.offer_handler = handler ? std::move(handler) : [](const SipResponse &) {};
   Pending entry;
   entry.purpose = Purpose::offer;
@@ -740,9 +814,28 @@ void SipEngine::Impl::end_dialog(std::string_view dialog_id, SipResponseHandler 
 }
 
 //------------------------------------------------------------------------------
+bool SipEngine::Impl::bye_early(std::string_view dialog_id) {
+  ensure_started();
+  const auto found = dialogs.find(std::string(dialog_id));
+  if (found == dialogs.end()) return false;
+  auto &dialog = *found->second;
+  if (!dialog.uac || !dialog.terminating || dialog.state != Dialog::State::early || dialog.remote_tag.empty())
+    return false;
+  auto bye = dialog_request(dialog, "BYE");
+  if (!dialog.bye_parts.empty()) {
+    bye.content_type = dialog.bye_parts.front().content_type;
+    bye.body = dialog.bye_parts.front().body;
+  }
+  Pending entry;
+  entry.purpose = Purpose::bye;
+  send_in_dialog(dialog, std::move(bye), std::move(entry));
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // Helper: a response in a dialog: the dialog's tag in To, the extra header fields first.
-void SipEngine::Impl::send_dialog_response(Dialog &dialog, const resip::SipMessage &request,
-                                           const SipResponse &response, const std::vector<SipHeader> &extra) {
+std::string SipEngine::Impl::send_dialog_response(Dialog &dialog, const resip::SipMessage &request,
+                                                  const SipResponse &response, const std::vector<SipHeader> &extra) {
   SipResponse full = response;
   full.headers = extra;
   full.headers.insert(full.headers.end(), response.headers.begin(), response.headers.end());
@@ -758,6 +851,112 @@ void SipEngine::Impl::send_dialog_response(Dialog &dialog, const resip::SipMessa
     }
     schedule(Timer::answer_timeout, kT1 * 64, dialog.id);
   }
+  return text;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3262 sections 3 and 5 (UAS): a reliable provisional answer: the request supports or requires "100rel"; Require
+// "100rel" and the next RSeq; with local media the SDP answer to the request's offer (RFC 3264 section 4: the dialog's
+// origin, as for a 2xx), with the parts when the application gives them (provisional_parts), which completes the
+// offer and answer: the final 2xx then carries no SDP, and this side may send an UPDATE with a new offer once the PRACK
+// has come (RFC 3311 section 5.1).
+void SipEngine::Impl::reliable_provisional(Dialog &dialog, const resip::SipMessage &request,
+                                           const SipResponse &response, SipResponse &answer,
+                                           std::vector<SipHeader> &extra) {
+  const auto headers = resip_engine::headers_of(request);
+  if (!lists(headers, "Require", "100rel") && !lists(headers, "Supported", "100rel"))
+    throw std::invalid_argument("a reliable provisional response needs a request supporting 100rel (RFC 3262)");
+  if (dialog.prack_rseq) throw std::runtime_error("a reliable provisional response is already awaiting its PRACK");
+  extra.push_back({"Require", "100rel"});
+  extra.push_back({"RSeq", std::to_string(++dialog.rseq)});
+  const auto parts = response.provisional_parts ? response.parts : std::vector<BodyPart>{};
+  answer.content_type.clear();
+  answer.body.clear();
+  answer.parts.clear();
+  if (response.local_sdp || response.local_media) {
+    if (response.local_sdp)
+      record_sdp_text(dialog.sdp_origin, *response.local_sdp);
+    else
+      next_sdp_origin(dialog.sdp_origin, *response.local_media);
+    dialog.local_sdp = response.local_sdp ? *response.local_sdp
+                                          : make_sdp(*response.local_media, dialog.sdp_origin.id,
+                                                     dialog.sdp_origin.version);
+    std::tie(answer.content_type, answer.body) = sdp_body(dialog.local_sdp, parts);
+    dialog.early_answer_sent = true;
+  } else if (!parts.empty()) {
+    std::tie(answer.content_type, answer.body) = message_body(parts, "mcx-" + resip_engine::random_hex(8));
+  }
+  dialog.prack_rseq = dialog.rseq;
+  dialog.prack_cseq = request.header(resip::h_CSeq).sequence();
+  dialog.on_prack = response.on_prack;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3262 section 3: the reliable provisional response just sent is retransmitted over UDP (T1, doubling) until its
+// PRACK; 64*T1 without one ends the wait (prack_timed_out).
+void SipEngine::Impl::arm_prack(Dialog &dialog, const resip::SipMessage &request, std::string text) {
+  if (request.getSource().getType() == resip::UDP) {
+    dialog.prack_text = std::move(text);
+    dialog.prack_interval = kT1;
+    schedule(Timer::prack_retransmit, kT1, dialog.id);
+  }
+  schedule(Timer::prack_timeout, kT1 * 64, dialog.id);
+}
+
+//------------------------------------------------------------------------------
+// RFC 3262 section 3: the PRACK of the reliable provisional answer came: the answers the application gave the initial
+// INVITE meanwhile go on in order, until one of them is reliable again (the rest then wait for its PRACK) or final.
+void SipEngine::Impl::send_held_answers(const std::string &dialog_id) {
+  for (;;) {
+    const auto found = dialogs.find(dialog_id);
+    if (found == dialogs.end()) return;
+    auto &dialog = *found->second;
+    if (dialog.final_answer || dialog.terminating || !dialog.invite_request) {
+      dialog.held_answers.clear();
+      return;
+    }
+    if (dialog.prack_rseq || dialog.held_answers.empty()) return;
+    const auto next = std::move(dialog.held_answers.front());
+    dialog.held_answers.erase(dialog.held_answers.begin());
+    try {
+      answer_invite(dialog, next);
+    } catch (const std::exception &error) {
+      report_error(error.what());
+    }
+  }
+}
+
+//------------------------------------------------------------------------------
+// RFC 3262 section 3: no PRACK for the reliable provisional response in 64*T1: "the UAS SHOULD reject the original
+// request with a 5xx response": an initial INVITE here (500, which ends the call); the application hears it (false)
+// and answers a re-INVITE itself.
+void SipEngine::Impl::prack_timed_out(const std::string &dialog_id) {
+  const auto found = dialogs.find(dialog_id);
+  if (found == dialogs.end() || !found->second->prack_rseq) return;
+  auto &dialog = *found->second;
+  report_error("SIP: no PRACK for the reliable provisional response of dialog " + dialog_id + " (RFC 3262 section 3)");
+  dialog.prack_rseq = 0;
+  dialog.prack_text.clear();
+  cancel(Timer::prack_retransmit, dialog_id);
+  auto callback = std::move(dialog.on_prack);
+  dialog.on_prack = {};
+  const bool initial = !dialog.uac && !dialog.final_answer && dialog.invite_request &&
+                       dialog.invite_request->header(resip::h_CSeq).sequence() == dialog.prack_cseq;
+  // The answers held for the PRACK (a 2xx too) are not sent: the INVITE is refused.
+  dialog.held_answers.clear();
+  if (initial) {
+    SipResponse failure;
+    failure.status_code = 500;
+    failure.reason = "Server Internal Error";
+    answer_invite(dialog, failure);
+  }
+  if (callback) {
+    try {
+      callback(false);
+    } catch (const std::exception &error) {
+      report_error(error.what());
+    }
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -766,18 +965,35 @@ void SipEngine::Impl::send_dialog_response(Dialog &dialog, const resip::SipMessa
 // the INVITE requires 100rel) makes the dialog early; a 2xx (the Contact, Allow, the session timer, the SDP answer
 // with the parts and the dialog parts, the success header fields of the configuration) waits for its ACK; a failure
 // ends the call. The final answer keeps the last provisional answer's header fields that it does not set itself,
-// except Alert-Info (RFC 3261 section 20.4).
+// except Alert-Info (RFC 3261 section 20.4) and P-Answer-State (RFC 4964 section 4: the state of the response that
+// carries it; TS 24.379 and TS 24.281 clause 6.3.2.2.6.2 step 3: the final answer has it only if the client's had).
 void SipEngine::Impl::answer_invite(Dialog &dialog, const SipResponse &response) {
   const int status = response.status_code;
   const auto &invite = *dialog.invite_request;
+  // RFC 3262 section 3 ("The UAS MUST NOT send a second reliable provisional response until the first is
+  // acknowledged"), TS 24.379 and TS 24.281 clause 6.3.2.2.5.2 p3 2)b): while a reliable provisional answer awaits its
+  // PRACK, a further provisional answer and the 2xx wait for it: the 2xx goes only once the PRACK has been answered
+  // 200 (OK) (send_held_answers). A failure answer goes at once (RFC 3262 section 3 allows it) and drops them.
+  if (dialog.prack_rseq && status > 100 && status < 300) {
+    dialog.held_answers.push_back(response);
+    return;
+  }
+  if (status >= 300) dialog.held_answers.clear();
   std::vector<SipHeader> extra;
   if (status > 100 && status < 300) extra.push_back({"Contact", dialog.response_contact});
   if (status > 100) extra.push_back({"Allow", kAllowAnswer});
+  // SipConfig::served_user_headers for the served user whose initial INVITE this answers (its asserted identity).
+  if (status > 100 && status < 300 && config.served_user_headers) {
+    const auto request_headers = resip_engine::headers_of(invite);
+    auto user = get_header(request_headers, "P-Asserted-Identity");
+    if (user.empty()) user = get_header(request_headers, "From");
+    for (auto &header : config.served_user_headers(user)) extra.push_back(std::move(header));
+  }
   SipResponse answer = response;
   if (status >= 200) {
     std::vector<SipHeader> kept;
     for (const auto &header : dialog.provisional_headers) {
-      if (ascii_equal(header.name, "Alert-Info")) continue;
+      if (ascii_equal(header.name, "Alert-Info") || ascii_equal(header.name, "P-Answer-State")) continue;
       const bool replaced = std::any_of(response.headers.begin(), response.headers.end(),
                                         [&](const SipHeader &own) { return ascii_equal(own.name, header.name); });
       if (!replaced) kept.push_back(header);
@@ -788,20 +1004,32 @@ void SipEngine::Impl::answer_invite(Dialog &dialog, const SipResponse &response)
   if (status / 100 == 2) {
     const auto session = session_headers(dialog, false);
     extra.insert(extra.end(), session.begin(), session.end());
-    if (response.local_sdp)
+    if (dialog.early_answer_sent) {
+      // The SDP of the dialog is that of the reliable provisional answer, or of an UPDATE since.
+    } else if (response.local_sdp)
       record_sdp_text(dialog.sdp_origin, *response.local_sdp);
     else if (response.local_media)
       next_sdp_origin(dialog.sdp_origin, *response.local_media);
-    if (response.local_sdp || response.local_media)
+    if (!dialog.early_answer_sent && (response.local_sdp || response.local_media))
       dialog.local_sdp = response.local_sdp ? *response.local_sdp
                                             : make_sdp(*response.local_media, dialog.sdp_origin.id,
                                                        dialog.sdp_origin.version);
     auto parts = response.parts;
     if (response.dialog_parts)
       for (auto &part : response.dialog_parts(dialog.local_tag, dialog.remote_tag)) parts.push_back(std::move(part));
-    std::tie(answer.content_type, answer.body) = sdp_body(dialog.local_sdp, parts);
+    // RFC 3262 section 5 and RFC 3264: an offer answered in a reliable provisional response: no SDP in the 2xx.
+    if (dialog.early_answer_sent) {
+      answer.content_type.clear();
+      answer.body.clear();
+      if (!parts.empty())
+        std::tie(answer.content_type, answer.body) = message_body(parts, "mcx-" + resip_engine::random_hex(8));
+    } else
+      std::tie(answer.content_type, answer.body) = sdp_body(dialog.local_sdp, parts);
     answer.parts.clear();
     merge_headers(answer.headers, config.invite_success_headers);
+  } else if (status > 100 && status < 200 && response.reliable) {
+    merge_headers(answer.headers, config.invite_provisional_headers);
+    reliable_provisional(dialog, invite, response, answer, extra);
   } else if (status > 100 && status < 200) {
     merge_headers(answer.headers, config.invite_provisional_headers);
     if (dialog.reliable) {
@@ -817,7 +1045,27 @@ void SipEngine::Impl::answer_invite(Dialog &dialog, const SipResponse &response)
       std::tie(answer.content_type, answer.body) = message_body(response.parts, "mcx-" + resip_engine::random_hex(8));
     answer.parts.clear();
   }
-  send_dialog_response(dialog, invite, answer, extra);
+  if (status >= 200 && dialog.prack_rseq) {
+    // RFC 3262 section 3: the final (failure) answer ends the wait for the PRACK.
+    dialog.prack_rseq = 0;
+    dialog.prack_text.clear();
+    dialog.on_prack = {};
+    cancel(Timer::prack_retransmit, dialog.id);
+    cancel(Timer::prack_timeout, dialog.id);
+  }
+  const auto text = send_dialog_response(dialog, invite, answer, extra);
+  if (status > 100 && status < 200 && response.reliable) {
+    arm_prack(dialog, invite, text);
+  } else if (status > 100 && status < 200 && dialog.reliable) {
+    // RFC 3262 section 3: a provisional answer made reliable by the INVITE's Require "100rel" is retransmitted until
+    // its PRACK like one the application asked for (TS 24.379 and TS 24.281 clause 6.3.2.2.5.2: the 183 (Session
+    // Progress) of automatic commencement, then sent reliably); the 2xx waits for that PRACK (held_answers).
+    dialog.prack_rseq = dialog.rseq;
+    dialog.prack_cseq = invite.header(resip::h_CSeq).sequence();
+    dialog.on_prack = {};
+    arm_prack(dialog, invite, text);
+  }
+  if (status >= 200) dialog.early_answer_sent = false;
   const auto id = dialog.id;
   if (status < 200) {
     dialog.provisional_headers = response.headers;
@@ -913,7 +1161,7 @@ bool SipEngine::Impl::receive_initial_invite(const resip::SipMessage &message, S
   const auto id = dialog->id;
   dialogs[id] = std::move(dialog);
   try {
-    if (interval != 0) session_timer_from(stored, message, true);
+    if (interval != 0) session_timer_from(stored, message, true, response.uas_refresher);
     answer_invite(stored, response);
   } catch (...) {
     // The INVITE is answered 500 in its dialog where that is still possible, and the dialog goes.
@@ -1030,11 +1278,36 @@ void SipEngine::Impl::receive_in_dialog(const resip::SipMessage &message) {
   const auto id = dialog.id;
 
   if (method == resip::BYE && dialog.invite) {
-    respond(200, "OK");
-    try {
-      (void)safe_application_response(message_from(message));
-    } catch (const std::exception &error) {
-      report_error(error.what());
+    if (dialog.application_answers_bye) {
+      // SipEngine::answer_bye_later: the application answers the BYE, deferred (SipEngine::respond) until the BYE it
+      // sends on is answered (TS 24.379 and TS 24.281 clauses 6.3.2.1.5 and 6.3.2.2.8.1); the dialog ends here.
+      SipMessage request = message_from(message);
+      request.transaction_id = std::to_string(++next_transaction);
+      answering_transaction = request.transaction_id;
+      early_answer.reset();
+      SipResponse response;
+      response.status_code = 200;
+      response.reason = "OK";
+      try {
+        response = safe_application_response(request);
+      } catch (const std::exception &error) {
+        report_error(error.what());
+      }
+      answering_transaction.clear();
+      if (response.deferred) {
+        deferred[request.transaction_id] = std::make_unique<resip::SipMessage>(message);
+        if (auto answer = std::exchange(early_answer, std::nullopt)) respond_deferred(request.transaction_id, *answer);
+      } else {
+        early_answer.reset();
+        send_response(message, response);
+      }
+    } else {
+      respond(200, "OK");
+      try {
+        (void)safe_application_response(message_from(message));
+      } catch (const std::exception &error) {
+        report_error(error.what());
+      }
     }
     const auto again = dialogs.find(id);
     if (again == dialogs.end()) return;
@@ -1047,11 +1320,40 @@ void SipEngine::Impl::receive_in_dialog(const resip::SipMessage &message) {
     terminate(id, 200);
     return;
   }
-  if (method == resip::PRACK && dialog.invite) return respond(200, "OK");
+  if (method == resip::PRACK && dialog.invite) {
+    // RFC 3262 section 3: the PRACK of this side's pending reliable provisional response (RAck: its RSeq, the CSeq
+    // number and method of the request) stops its retransmission; the application hears it.
+    respond(200, "OK");
+    if (!dialog.prack_rseq) return;
+    unsigned long rseq = 0, rcseq = 0;
+    const auto rack = std::string(get_header(resip_engine::headers_of(message), "RAck"));
+    if (std::sscanf(rack.c_str(), "%lu %lu", &rseq, &rcseq) != 2 || rseq != dialog.prack_rseq ||
+        rcseq != dialog.prack_cseq)
+      return;
+    dialog.prack_rseq = 0;
+    dialog.prack_text.clear();
+    cancel(Timer::prack_retransmit, id);
+    cancel(Timer::prack_timeout, id);
+    auto callback = std::move(dialog.on_prack);
+    dialog.on_prack = {};
+    if (callback) {
+      try {
+        callback(true);
+      } catch (const std::exception &error) {
+        report_error(error.what());
+      }
+    }
+    // TS 24.379 and TS 24.281 clause 6.3.2.2.5.2 p3 2)b): the PRACK answered 200 (OK) above, the 2xx held for it goes.
+    send_held_answers(id);
+    return;
+  }
   const auto [type, body] = body_and_type(message);
   const bool offer = !sdp_of(type, body).empty();
   if (dialog.invite && (method == resip::INVITE || (method == resip::UPDATE && offer))) {
-    if (dialog.offer_handler) return respond(491, "Request Pending");
+    // RFC 3311 section 5.1: an UPDATE offer once this side's re-INVITE offer has its answer in a reliable provisional
+    // response (offer_answered_early) is no glare.
+    if (dialog.offer_handler && !(method == resip::UPDATE && dialog.offer_answered_early))
+      return respond(491, "Request Pending");
     if (dialog.incoming_offer) return respond(500, "Server Internal Error", {{"Retry-After", "1"}});
     update_target(dialog, message, false);
     return receive_offer(dialog, message);
@@ -1072,12 +1374,25 @@ void SipEngine::Impl::receive_in_dialog(const resip::SipMessage &message) {
   // for a SUBSCRIBE refresh).
   SipMessage request = message_from(message);
   request.transaction_id = std::to_string(++next_transaction);
-  SipResponse response = safe_application_response(request);
+  // A final response the application gives while still handling the request (SipEngine::respond on this transaction,
+  // e.g. a REFER over a pre-established session refused by the call it starts) is kept and sent once it is deferred.
+  answering_transaction = request.transaction_id;
+  early_answer.reset();
+  SipResponse response;
+  try {
+    response = safe_application_response(request);
+  } catch (...) {
+    answering_transaction.clear();
+    throw;
+  }
+  answering_transaction.clear();
   if (response.deferred) {
     if (method == resip::SUBSCRIBE) throw std::invalid_argument("an in-dialog SUBSCRIBE cannot be deferred");
     deferred[request.transaction_id] = std::make_unique<resip::SipMessage>(message);
+    if (auto answer = std::exchange(early_answer, std::nullopt)) respond_deferred(request.transaction_id, *answer);
     return;
   }
+  early_answer.reset();
   // The application may have ended the dialog meanwhile.
   const auto still = dialogs.find(id);
   if (still == dialogs.end()) {
@@ -1244,7 +1559,8 @@ void SipEngine::Impl::receive_offer(Dialog &dialog, const resip::SipMessage &mes
     SipResponse refused;
     refused.status_code = 488;
     refused.reason = "Not Acceptable Here";
-    return send_dialog_response(dialog, message, refused, {});
+    (void)send_dialog_response(dialog, message, refused, {});
+    return;
   }
   request.transaction_id = std::to_string(++next_transaction);
   dialog.incoming_offer = std::make_unique<resip::SipMessage>(message);
@@ -1252,7 +1568,9 @@ void SipEngine::Impl::receive_offer(Dialog &dialog, const resip::SipMessage &mes
   const auto response = safe_application_response(request);
   const auto found = dialogs.find(id);
   if (found == dialogs.end()) return;
-  if (response.deferred && message.method() == resip::INVITE) {
+  // A re-INVITE or (RFC 3311) an UPDATE answered later (SipEngine::respond): the participating function relays the
+  // controlling function's UPDATE of the Resource-Priority correction to the client (TS 24.379 clause 6.3.3.1.8).
+  if (response.deferred && (message.method() == resip::INVITE || message.method() == resip::UPDATE)) {
     deferred[request.transaction_id] = std::make_unique<resip::SipMessage>(message);
     return;
   }
@@ -1267,6 +1585,15 @@ void SipEngine::Impl::receive_offer(Dialog &dialog, const resip::SipMessage &mes
 // without SDP, the final answer still to come. The negotiated media then reach on_media.
 void SipEngine::Impl::answer_offer(Dialog &dialog, const resip::SipMessage &offer, SipResponse response) {
   const bool invite = offer.method() == resip::INVITE;
+  if (invite && response.status_code > 100 && response.status_code < 200 && response.reliable) {
+    // RFC 3262 to a re-INVITE: the SDP answer in a reliable provisional response (reliable_provisional).
+    SipResponse provisional = response;
+    merge_headers(provisional.headers, config.invite_provisional_headers);
+    std::vector<SipHeader> extra{{"Contact", dialog.contact}};
+    reliable_provisional(dialog, offer, response, provisional, extra);
+    arm_prack(dialog, offer, send_dialog_response(dialog, offer, provisional, extra));
+    return;
+  }
   if (invite && response.status_code > 100 && response.status_code < 200) {
     // RFC 3261 section 20.10 (Contact in a 1xx) and, as for the initial INVITE, the configured provisional header
     // fields: a re-INVITE that offers a call (TS 24.379 clauses 10.1.1.2.2.2 and 11.1.1.2.2.2 apply the initial
@@ -1280,21 +1607,48 @@ void SipEngine::Impl::answer_offer(Dialog &dialog, const resip::SipMessage &offe
     return;
   }
   if (response.status_code < 200) response.status_code = 500;
-  if (response.status_code < 300 && !response.local_media && !response.local_sdp) {
+  const bool answered_early = invite && dialog.early_answer_sent;
+  dialog.early_answer_sent = false;
+  if (dialog.prack_rseq) {
+    dialog.prack_rseq = 0;
+    dialog.prack_text.clear();
+    dialog.on_prack = {};
+    cancel(Timer::prack_retransmit, dialog.id);
+    cancel(Timer::prack_timeout, dialog.id);
+  }
+  if (response.status_code < 300 && !response.local_media && !response.local_sdp && !answered_early) {
     response.status_code = 488;
     response.reason = "Not Acceptable Here";
   }
   std::vector<SipHeader> extra;
   if (response.status_code < 300) {
+    // RFC 3261 section 12.2: an application's public Contact URI (SipResponse::contact_uri) becomes this side's
+    // Contact for the dialog from this answer on (a target refresh): the session identity a relay presents for a
+    // dialog it started itself (TS 24.281 clauses 9.2.2.3.1.4 and 6.3.2.2.4.2 step 3 c)).
+    if (!response.contact_uri.empty()) {
+      auto contact = "<" + checked_public_uri(response.contact_uri) + ">" +
+                     (response.contact_tags.empty() ? sip_detail::service_tags(config) : response.contact_tags) +
+                     (response.focus ? ";isfocus" : "") + config.media_feature_tags;
+      if (dialog.sips && contact.compare(1, 4, "sip:") == 0) contact.insert(4, "s");
+      dialog.contact = contact;
+    }
     session_timer_from(dialog, offer, true);
-    if (response.local_sdp)
-      record_sdp_text(dialog.sdp_origin, *response.local_sdp);
-    else
-      next_sdp_origin(dialog.sdp_origin, *response.local_media);
-    dialog.local_sdp = response.local_sdp ? *response.local_sdp
-                                          : make_sdp(*response.local_media, dialog.sdp_origin.id,
-                                                     dialog.sdp_origin.version);
-    std::tie(response.content_type, response.body) = sdp_body(dialog.local_sdp, response.parts);
+    if (answered_early) {
+      // RFC 3262 section 5: the offer was answered in the reliable provisional response: no SDP in the 2xx.
+      response.content_type.clear();
+      response.body.clear();
+      if (!response.parts.empty())
+        std::tie(response.content_type, response.body) = message_body(response.parts, "mcx-reinvite");
+    } else {
+      if (response.local_sdp)
+        record_sdp_text(dialog.sdp_origin, *response.local_sdp);
+      else
+        next_sdp_origin(dialog.sdp_origin, *response.local_media);
+      dialog.local_sdp = response.local_sdp ? *response.local_sdp
+                                            : make_sdp(*response.local_media, dialog.sdp_origin.id,
+                                                       dialog.sdp_origin.version);
+      std::tie(response.content_type, response.body) = sdp_body(dialog.local_sdp, response.parts);
+    }
     response.parts.clear();
     extra.push_back({"Contact", dialog.contact});
     extra.push_back({"Allow", kAllowAnswer});

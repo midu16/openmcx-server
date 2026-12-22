@@ -281,6 +281,135 @@ void Clause_9_2_1_2_ReplacedCsk() {
   replace_csk(user, first, false, 2020);
   assert(user.csk->csb_id == first.csb_id && !user.csk_replaced && !receiving_csk(user, third.csb_id, 2020));
 }
+//------------------------------------------------------------------------------
+// TS 24.281 clause 8.2.2.2.2 (TS 24.379 clause 9.2.2.2.2): each group information entry has an affiliation status, an
+// expiration time, an affiliating p-id and a next publishing time. TS 24.281 clause 8.2.2.2.3 steps 14 and 15: a new
+// group is "affiliating" with the p-id (step 14 a iii), a group left out is "deaffiliating" for twice timer F (step 14
+// a ii B), a group listed again while "deaffiliating" is "affiliating" again (step 14 a i B), Expires 0 makes every
+// entry "deaffiliating" (step 15). Clause 8.2.2.2.7: the owning server's outcome sets "affiliated" with the next
+// publishing time half way to the expiration (step 1 a), and ends a de-affiliated entry (step 2); clause 8.2.2.2.6:
+// a refusal removes the entry. Clause 8.2.2.2.5 step 3: the notification lists "affiliating", "affiliated" and
+// "deaffiliating" entries, not expired ones. Clause 8.2.2.2.12 step 7 b ii and clause 8.2.2.2.15 step 8 b ii take
+// the same candidate list (a new entry "affiliating").
+void Clause_8_2_2_2_GroupEntries() {
+  ServedUser user;
+  user.id = "alice";
+  user.client = "c1";
+  const std::int64_t now = 1000;
+  auto added = set_affiliation_entries(user, {"g1", "g2"}, now, "pid-1");
+  assert((added == std::set<std::string>{"g1", "g2"}) && (user.groups == std::set<std::string>{"g1", "g2"}));
+  // TS 24.281 8.2.2.2.2 p4 2), TS 24.281 8.2.2.2.2 p4 5): each group information entry holds an affiliation status and
+  // a next publishing time (none yet: 0); the same entries for MCPTT: TS 24.379 9.2.2.2.2 p4 2),
+  // TS 24.379 9.2.2.2.2 p4 5).
+  assert(user.entries.at("g2").status == AffiliationState::affiliating && user.entries.at("g2").next_publish == 0);
+  // TS 24.281 8.2.2.2.3 14)a)iii)+2B): the new entry of a group without one is in the "affiliating" state (MCPTT:
+  // TS 24.379 9.2.2.2.3 p2 14)a)iii)+2B)).
+  assert(user.entries.at("g2").status == AffiliationState::affiliating);
+  // TS 24.281 8.2.2.2.3 p2 14)a)iii)+2D): the new entry's affiliating p-id is the <p-id> of the client's PUBLISH (MCPTT:
+  // TS 24.379 9.2.2.2.3 p2 14)a)iii)+2D)).
+  assert(user.entries.at("g1").status == AffiliationState::affiliating &&
+         user.entries.at("g1").affiliating_pid == "pid-1");
+  assert(user.entries.at("g1").expires == now + static_cast<std::int64_t>(4294967295ULL));
+  // Clause 8.2.2.2.7 step 1 a.
+  assert(affiliation_outcome(user, "g1", true, now + 2));
+  assert(user.entries.at("g1").status == AffiliationState::affiliated);
+  assert(user.entries.at("g1").next_publish == now + 2 + (user.entries.at("g1").expires - now - 2) / 2);
+  assert(!affiliation_outcome(user, "g1", true, now + 3)); // already affiliated
+  // Step 14 a ii: g1 left out.
+  added = set_affiliation_entries(user, {"g2"}, now + 10, "pid-2");
+  assert(added.empty() && (user.groups == std::set<std::string>{"g2"}));
+  // TS 24.281 8.2.2.2.3 p2 14)a)ii)B) with its first sentence (req 24.281:8.2.2.2.3/p2/14)a)ii)B)-1): the copied entry
+  // of the "affiliated" group left out is "deaffiliating" (MCPTT: req 24.379:9.2.2.2.3/p2/14)a)ii)B)-1).
+  assert(user.entries.at("g1").status == AffiliationState::deaffiliating);
+  // Its second sentence (req 24.281:8.2.2.2.3/p2/14)a)ii)B)-2): its expiration time is now plus twice timer F (MCPTT:
+  // req 24.379:9.2.2.2.3/p2/14)a)ii)B)-2).
+  assert(user.entries.at("g1").expires == now + 10 + 2 * timer_f_s);
+  // Step 14 a i B: listed again before its outcome.
+  added = set_affiliation_entries(user, {"g1", "g2"}, now + 11, "pid-3");
+  assert((added == std::set<std::string>{"g1"}) && user.entries.at("g1").status == AffiliationState::affiliating);
+  assert(user.entries.at("g1").affiliating_pid == "pid-3");
+  // Step 15: Expires 0, every entry "deaffiliating"; the notification lists them, the affiliated set is empty.
+  set_affiliation_entries(user, {}, now + 20);
+  assert(user.groups.empty() && user.entries.size() == 2);
+  // TS 24.281 8.2.2.2.3 p2 15)a)ii): each copied entry (both "affiliating" here) is set "deaffiliating" (MCPTT:
+  // TS 24.379 9.2.2.2.3 p2 15)a)ii)).
+  for (const auto &[group, entry] : user.entries) assert(entry.status == AffiliationState::deaffiliating);
+  // Clause 8.2.2.2.7 step 2: the outcome ends g2's entry.
+  assert(affiliation_outcome(user, "g2", false, now + 21) && !user.entries.contains("g2"));
+  // Clause 8.2.2.2.6: a refusal removes the entry.
+  assert(affiliation_outcome(user, "g1", false, now + 21, true) && user.entries.empty());
+  // A "deaffiliating" entry expires (twice timer F) and is dropped at the next change; a new one for the group is
+  // "affiliating" (step 14 a iii B).
+  set_affiliation_entries(user, {"g3"}, now + 30);
+  affiliation_outcome(user, "g3", true, now + 30);
+  set_affiliation_entries(user, {}, now + 31);
+  added = set_affiliation_entries(user, {"g3"}, now + 31 + 2 * timer_f_s);
+  assert((added == std::set<std::string>{"g3"}) && user.entries.at("g3").status == AffiliationState::affiliating);
+  assert(affiliation_state_name(AffiliationState::deaffiliating) == "deaffiliating");
+
+  // Clause 8.2.2.2.5 step 3 with the clock of today: "affiliating", "affiliated" and "deaffiliating" listed.
+  const auto &video = mcvideo_service;
+  ServedUser bob;
+  bob.id = "bob";
+  bob.client = "c2";
+  const auto today = static_cast<std::int64_t>(std::time(nullptr));
+  set_affiliation_entries(bob, {"a", "b", "c"}, today);
+  affiliation_outcome(bob, "b", true, today);
+  affiliation_outcome(bob, "c", true, today);
+  set_affiliation_entries(bob, {"a", "b"}, today);
+  const auto status = affiliation_status(video, bob, "p");
+  std::map<std::string, std::string> listed_status;
+  for (std::size_t i = 0; i < status.groups.size(); ++i) listed_status[status.groups[i]] = status.statuses[i];
+  assert((listed_status == std::map<std::string, std::string>{
+                               {"a", "affiliating"}, {"b", "affiliated"}, {"c", "deaffiliating"}}));
+  // Step 3 a: an expired "deaffiliating" entry is not listed.
+  bob.entries.at("c").expires = today - 1;
+  assert(affiliation_status(video, bob, "p").groups.size() == 2);
+  // A user without entries (the MCData server): its groups, "affiliated".
+  ServedUser carol;
+  carol.groups = {"x"};
+  const auto plain = affiliation_status(video, carol, {});
+  assert(plain.groups == std::vector<std::string>{"x"} && plain.statuses == std::vector<std::string>{"affiliated"});
+}
+//------------------------------------------------------------------------------
+// TS 24.281 clause 8.2.2.2.15 steps 8 and 9 (TS 24.379 clause 9.2.2.2.15): the configured groups the candidate list
+// adds: those without a live entry (step 8 b), none when every one is held (step 8 c), no more than N2 with the groups
+// the user has (step 9 c, the held ones kept first), a group of which the user is no member left out.
+void Clause_8_2_2_2_15_ConfiguredAffiliations() {
+  const auto all = [](const std::string &) { return true; };
+  ServedUser user;
+  const std::int64_t now = 5000;
+  // A new binding: every configured group, in order.
+  assert((configured_affiliations(user, {"g1", "g2", "g3"}, now, 0, all) ==
+          std::vector<std::string>{"g1", "g2", "g3"}));
+  // Step 9 c: N2 2.
+  assert((configured_affiliations(user, {"g1", "g2", "g3"}, now, 2, all) == std::vector<std::string>{"g1", "g2"}));
+  // A member of g2 only.
+  assert((configured_affiliations(user, {"g1", "g2"}, now, 0, [](const std::string &g) { return g == "g2"; }) ==
+          std::vector<std::string>{"g2"}));
+  // The client chose g3: kept first, then g1 (N2 2).
+  set_affiliation_entries(user, {"g3"}, now);
+  affiliation_outcome(user, "g3", true, now);
+  assert((configured_affiliations(user, {"g1", "g2", "g3"}, now, 2, all) == std::vector<std::string>{"g1"}));
+  // Step 8 c: every configured group held, nothing added.
+  set_affiliation_entries(user, {"g1", "g2", "g3"}, now);
+  assert(configured_affiliations(user, {"g1", "g2", "g3"}, now, 0, all).empty());
+  // TS 24.281 8.2.2.2.15 p2 8)b)ii) (MCPTT: TS 24.379 9.2.2.2.15 p2 8)b)ii)): a configured group without an entry gets
+  // a new one in the "affiliating" state
+  // (McServer::configured_affiliation hands the added groups to apply_affiliation, which takes the candidate list of
+  // set_affiliation_entries).
+  {
+    ServedUser fresh;
+    const auto configured = configured_affiliations(fresh, {"g4"}, now, 0, all);
+    assert(configured == std::vector<std::string>{"g4"});
+    set_affiliation_entries(fresh, {configured.begin(), configured.end()}, now, "pid-4");
+    assert(fresh.entries.at("g4").status == AffiliationState::affiliating);
+  }
+  // Step 8 b: a group being de-affiliated (the client left it out) is added again.
+  set_affiliation_entries(user, {"g1", "g3"}, now + 1);
+  assert(user.entries.at("g2").status == AffiliationState::deaffiliating);
+  assert((configured_affiliations(user, {"g1", "g2", "g3"}, now + 1, 0, all) == std::vector<std::string>{"g2"}));
+}
 } // namespace
 
 int main() {
@@ -294,5 +423,7 @@ int main() {
   Clause_7_3_4_Rfc3903();
   Clause_7_3_4_Settings();
   Section_4_2_2_UnprotectableNotify();
+  Clause_8_2_2_2_GroupEntries();
+  Clause_8_2_2_2_15_ConfiguredAffiliations();
   std::cout << "served_users: all checks passed\n";
 }

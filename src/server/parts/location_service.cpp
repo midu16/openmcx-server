@@ -78,7 +78,9 @@ SipResponse LocationService::refusal(int status, const std::string &warning) {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.3.2 NOTE 3: the participating function serving a user this one does not serve: the peer it
 // is registered through, or <service>.location.peers by MC service ID or by "@domain" (how
-// it is determined is left to implementation); empty when none is known.
+// it is determined is left to implementation); else, for a participating function only, its controlling function,
+// which knows the participating functions of the users of its calls and groups and passes the request on
+// (serve_peer_targets; TS 24.281 clause 18.2.2A step 7 b)); empty when none is known.
 std::string LocationService::peer_of(const std::string &target) {
   std::string registered;
   host_.each_location_user([&](const std::string &id, const std::string &peer) {
@@ -90,7 +92,7 @@ std::string LocationService::peer_of(const std::string &target) {
   const auto at = target.rfind('@');
   if (at != std::string::npos && peers.contains(target.substr(at)))
     return peers.at(target.substr(at)).get<std::string>();
-  return {};
+  return host_.location_controller();
 }
 
 //------------------------------------------------------------------------------
@@ -534,7 +536,13 @@ std::optional<SipResponse> LocationService::from_peer(const SipMessage &message,
   }
   count("requests");
   event(event_name("location_peer_request"), {{"server", peer}, {"requester", requester}, {"targets", targets}});
-  host_.schedule([this, peer, content, targets, requester] { serve_peer_targets(content, targets, requester, peer); });
+  // The requesting user as forward() names it to a further participating function: its public user identity is the
+  // asserted identity of the request (forward()).
+  auto requesting = host_.location_user_by_id(requester).value_or(LocationUser{requester, {}, peer, 0});
+  if (requesting.sip.empty()) requesting.sip = asserted_identity(message);
+  host_.schedule([this, peer, content, targets, requesting, location_part = *loc] {
+    serve_peer_targets(content, targets, requesting, peer, location_part);
+  });
   SipResponse response;
   response.status_code = 200;
   return response;
@@ -542,11 +550,20 @@ std::optional<SipResponse> LocationService::from_peer(const SipMessage &message,
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.2B steps 3 to 5 and clause 13.2.3.3 steps 3 and 4, after the answer: each target served here
-// that shares its location is located or configured.
+// that shares its location is located or configured. A target served by another peer is one a participating function
+// only sent to its controlling function (peer_of): the request goes on to the target's participating function, as
+// the requesting function would have sent it (TS 24.281 clause 18.2.2A step 7 b), TS 24.379 clause 13.2.2A step 7b).
 void LocationService::serve_peer_targets(const location::Content &content, const std::vector<std::string> &targets,
-                                         const std::string &requester, const std::string &peer) {
+                                         const LocationUser &requesting, const std::string &peer,
+                                         const BodyPart &location_part) {
+  const auto &requester = requesting.id;
   for (const auto &target : targets) {
     const auto target_user = host_.location_user_by_id(target);
+    if (target_user && !target_user->peer.empty() && target_user->peer != peer && host_.peer_known(target_user->peer)) {
+      const auto *request = std::get_if<location::Request>(&content);
+      forward(target_user->peer, target, requesting, location_part, request ? request->id : "");
+      continue;
+    }
     if (!target_user || !target_user->peer.empty() || !shares(target, requester)) {
       event(event_name("location_not_shared"), {{"user_id", target}, {"requester", requester}, {"server", peer}});
       continue;

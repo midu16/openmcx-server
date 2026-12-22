@@ -234,9 +234,11 @@ type profileOnNetwork struct {
 	GroupInfo         *profileEntryList `xml:"MCPTTGroupInfo,omitempty"`
 	MaxAffiliationsN2 int               `xml:"MaxAffiliationsN2,omitempty"`
 	// Added when the document is served (profile_mandatory.go).
-	MaxTransmissionsN7 int                  `xml:"MaxSimultaneousTransmissionsN7,omitempty"`
-	EmergencyAlert     *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
-	AnyExt             *profileOnNetworkExt `xml:"anyExt,omitempty"`
+	MaxTransmissionsN7 int `xml:"MaxSimultaneousTransmissionsN7,omitempty"`
+	// <ImplicitAffiliations> (TS 24.379 clause 9.2.2.2.15).
+	ImplicitAffiliations *profileEntryList    `xml:"ImplicitAffiliations,omitempty"`
+	EmergencyAlert       *profileAlert        `xml:"PrivateEmergencyAlert,omitempty"`
+	AnyExt               *profileOnNetworkExt `xml:"anyExt,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -743,7 +745,9 @@ func userProfileXML(user User) profileXML {
 			on.AnyExt.RemoteSelection.Entries = append(on.AnyExt.RemoteSelection.Entries, profileEntry{URI: id})
 		}
 	}
-	if on.GroupInfo != nil || on.MaxAffiliationsN2 > 0 || on.EmergencyAlert != nil || on.AnyExt != nil {
+	on.ImplicitAffiliations = newProfileEntryList(user.ImplicitAffiliations)
+	if on.GroupInfo != nil || on.MaxAffiliationsN2 > 0 || on.EmergencyAlert != nil || on.AnyExt != nil ||
+		on.ImplicitAffiliations != nil {
 		doc.OnNetwork = on
 	}
 	return doc

@@ -548,15 +548,17 @@ func (cfg Config) groupDocument(group Group, withList bool) ([]byte, error) {
 	// <on-network-invite-members> (TS 24.481 clause 7.2.4.2): true for a prearranged group, whose members are invited
 	// to its calls; a chat group has none (TS 24.379 clause 10.1.2).
 	// <on-network-maximum-duration>, which TS 24.481 clause 7.2.7 requires with it: the duration the MCPTT server
-	// enforces (call_policy maximum_duration_ms, by default one hour).
+	// enforces (call_policy maximum_duration_ms, by default one hour). A chat group has it only when its call_policy
+	// sets one (optional for a chat group, TS 24.379 clause 6.3.3.5.1 NOTE 1): without it no TNG3 runs (p2).
 	if group.Type != "chat" {
 		invite := true
 		ls.InviteMembers = &invite
-		durationMs := defaultMaximumDurationMs
-		if value, ok := group.CallPolicy["maximum_duration_ms"].(float64); ok && value > 0 {
-			durationMs = value
-		}
-		ls.MaxDuration = fmt.Sprintf("PT%dS", int(durationMs/1000))
+	}
+	ls.MaxDuration = maximumDurationElement(group.CallPolicy, group.Type != "chat")
+	// <mcvideo-on-network-maximum-duration> of the MCVideo group document (TS 24.481 clause 7.2.8): the value of TNG3
+	// of the group's MCVideo calls (TS 24.281 clause 6.3.3.5.1), from the MCVideo call_policy as the MCPTT one.
+	if group.MCVideo != nil {
+		ls.MCVideoMaxDuration = maximumDurationElement(group.MCVideo.CallPolicy, group.Type != "chat")
 	}
 	ls.SupportedServices.Services = supportedServices(group)
 	// TS 24.481 clause 7.2.8: an absent protection element means "true", so an unprotected group says "false" for its
@@ -750,6 +752,22 @@ func readMaximumDuration(policy *map[string]interface{}, duration string) error 
 		setPolicy(policy, "maximum_duration_ms", ms)
 	}
 	return nil
+}
+
+// ------------------------------------------------------------------------------
+// Helper: the maximum duration element of a call_policy (maximum_duration_ms), the default when the group needs one
+// (prearranged, TS 24.481 clause 7.2.7), empty otherwise.
+func maximumDurationElement(policy map[string]interface{}, required bool) string {
+	durationMs := 0.0
+	if value, ok := policy["maximum_duration_ms"].(float64); ok && value > 0 {
+		durationMs = value
+	} else if required {
+		durationMs = defaultMaximumDurationMs
+	}
+	if durationMs == 0 {
+		return ""
+	}
+	return fmt.Sprintf("PT%dS", int(durationMs/1000))
 }
 
 // ------------------------------------------------------------------------------
@@ -1024,6 +1042,18 @@ func readGroupDocument(raw []byte) (Group, error) {
 	}
 	if err := readAcknowledgement(&group, ls); err != nil {
 		return Group{}, err
+	}
+	// TS 24.379 and TS 24.281 clause 6.3.3.5.1 p2: a prearranged group's document without the maximum duration
+	// (TS 24.481 clause 7.2.7 requires it; another GMS may leave it out): no TNG3 (the MC servers read it so,
+	// src/protocol/group_document.cpp). For the MCVideo part <mcvideo-on-network-maximum-duration> (TS 24.481 clause
+	// 7.2.8), or <on-network-maximum-duration>, which TS 24.281 clause 6.3.3.5.1 names.
+	if group.Type != "chat" {
+		_, limited := group.CallPolicy["maximum_duration_ms"]
+		group.NoMaximumDuration = strings.TrimSpace(ls.MaxDuration) == "" && !limited
+		if video := group.MCVideo; video != nil {
+			_, limited := video.CallPolicy["maximum_duration_ms"]
+			video.NoMaximumDuration = strings.TrimSpace(ls.MCVideoMaxDuration) == "" && strings.TrimSpace(ls.MaxDuration) == "" && !limited
+		}
 	}
 	return group, nil
 }

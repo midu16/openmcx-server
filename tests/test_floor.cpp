@@ -588,6 +588,43 @@ void test_queue_depth() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.2.2 (audio cut-in floor control): each new Floor Request revokes the floor from the current
+// talker (Floor Revoke cause #4) and grants it to the requester at once, as T3 counts as zero (clause 6.3.4.5.1),
+// whatever the priorities and without queueing; clause 6.3.5.4.4: the request goes to the arbitration logic.
+// req 24.380:6.3.4.5.1/p2
+// req 24.380:6.3.5.4.4/p1/1.
+// req 24.380:6.3.5.4.4/p1/2.
+void test_audio_cut_in() {
+  using mcx::FloorNoticeKind;
+  mcx::FloorArbitratorOptions options;
+  options.audio_cut_in = true;
+  options.queue_enabled = false;
+  options.revoke_grace_ms = 0;
+  mcx::FloorArbitrator floor({"a", "b", "c"}, options);
+  (void)floor.request("a", 0, 15, true, 1); // a high, pre-emptive priority does not protect the talker
+  floor.media_received("a", 10);
+  auto cut = floor.request("b", 100, 1, true, 0);
+  assert(cut.size() >= 3);
+  assert_notice(cut[0], FloorNoticeKind::Revoke, "a", "a", 4);
+  assert_notice(cut[1], FloorNoticeKind::Granted, "b", "b");
+  bool a_taken = false, no_position = true;
+  for (const auto &notice : cut) {
+    a_taken = a_taken || (notice.kind == FloorNoticeKind::Taken && notice.recipient == "a" && notice.participant == "b");
+    no_position = no_position && notice.kind != FloorNoticeKind::QueuePosition;
+  }
+  assert(a_taken && no_position);
+  assert(floor.owner() == "b" && floor.state() == mcx::FloorState::Taken);
+  // The next request cuts in again; nobody is queued.
+  auto again = floor.request("c", 200, 0, true, 0);
+  assert_notice(again[0], FloorNoticeKind::Revoke, "b", "b", 4);
+  assert(floor.owner() == "c");
+  assert(floor.queued_requests().empty());
+  // The talker's release leaves the floor idle (nobody waits).
+  auto released = floor.release("c", 300);
+  assert(!released.empty() && released[0].kind == FloorNoticeKind::Idle);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 6.3.4.4.9 and clause 6.3.4.4.10: the Floor Granted to a queued participant is repeated on
 // timer T20 (Floor Granted) up to counter C20; then timer T1 (clause 6.3.4.4.3) moves on to the next queued
 // participant, whose first RTP media stops T20.
@@ -1018,6 +1055,31 @@ void test_preemption_preserves_queue_and_release() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.5.4.4 p6 5. and 6.: only the first pre-emptive request revokes a talker that is not
+// pre-emptive; a further pre-emptive request of a client that did not negotiate queueing, while that request is
+// queued, gets Floor Deny with cause #1 (Another MCPTT client has permission); a queue-capable one is queued.
+void test_second_preemptive_request_denied() {
+  mcx::FloorArbitratorOptions options;
+  options.queue_enabled = true;
+  options.revoke_grace_ms = 300;
+  mcx::FloorArbitrator floor({"a", "b", "c", "d"}, options);
+  (void)floor.request("a", 0, 5);
+  auto first = floor.request("b", 1, 5, true, 3);
+  assert(first[0].kind == mcx::FloorNoticeKind::Revoke && first[0].recipient == "a" && first[0].reject_cause == 4);
+  auto second = floor.request("c", 2, 5, false, 3);
+  assert(second.size() == 1 && second[0].kind == mcx::FloorNoticeKind::Denied && second[0].recipient == "c" &&
+         second[0].reject_cause == 1);
+  assert(floor.queued_requests().size() == 1 && floor.state() == mcx::FloorState::PendingRevoke);
+  // The requester's own queued pre-emptive request does not count as "other": b asks again and stays queued.
+  auto own = floor.request("b", 3, 5, false, 3);
+  assert(own.empty() || own[0].kind != mcx::FloorNoticeKind::Denied);
+  auto queued = floor.request("d", 4, 5, true, 3);
+  assert(queued.size() == 1 && queued[0].kind == mcx::FloorNoticeKind::QueuePosition &&
+         floor.queued_requests().size() == 2);
+  assert(floor.release("a", 5)[0].recipient == "b");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 6.3.4.4.11: when the permitted participant leaves the call the floor becomes idle for the
 // others.
 void test_departure_releases_owner() {
@@ -1029,6 +1091,39 @@ void test_departure_releases_owner() {
   assert(!floor.owner().has_value());
   assert(!floor.is_authorized("alice"));
   assert(floor.remove("unknown", 30).empty());
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.5.2.2 p1 3.b.iv. and TS 24.581 clause 6.3.5.2.2 p1 3.c.iv. (shared arbitration): a joining
+// client's implicit request queued ahead of others gives each other queued client that requested its queue status
+// (Queue Position Request) and whose position changed a Queue Position Info with its new position and priority; a
+// queued client that never asked, or whose position did not change, gets none; the joining client gets its own.
+void test_queue_position_updates() {
+  mcx::FloorArbitratorOptions options;
+  options.queue_enabled = true;
+  mcx::FloorArbitrator floor({"a", "b", "c", "d", "e"}, options);
+  (void)floor.request("a", 0, 3);
+  (void)floor.request("b", 1, 1, true); // b: priority 1, position 1
+  (void)floor.request("c", 2, 0, true); // c: priority 0, position 2
+  (void)floor.request("d", 3, 0, true); // d: priority 0, position 3, never asks
+  const auto asked_b = floor.queue_status("b");
+  const auto asked_c = floor.queue_status("c");
+  assert(asked_b.queue_position == 1 && asked_c.queue_position == 2);
+
+  // e (priority 2) is queued at the head: b, c and d move back; b and c asked, d did not.
+  const auto joined = floor.request("e", 4, 2, true);
+  assert(joined.size() == 3);
+  assert(joined[0].recipient == "e" && joined[0].queue_position == 1 && joined[0].priority == 2);
+  // TS 24.581 6.3.5.2.2 p1 3.c.iv.B. (TS 24.380 6.3.5.2.2 p1 3.b.iv.): the updated Queue Position Info to b and c
+  assert(joined[1].kind == mcx::FloorNoticeKind::QueuePosition && joined[1].recipient == "b");
+  assert(joined[2].kind == mcx::FloorNoticeKind::QueuePosition && joined[2].recipient == "c");
+  // TS 24.581 6.3.5.2.2 p1 3.c.iv.A. (TS 24.380 6.3.5.2.2 p1 3.b.iv.A): the queue position and priority in Queue Info
+  assert(joined[1].queue_position == 2 && joined[1].priority == 1);
+  assert(joined[2].queue_position == 3 && joined[2].priority == 0);
+
+  // A request queued behind them changes no position: no update to anyone else.
+  const auto tail = floor.request("d", 5, 0, true); // d again (same priority): stays last
+  assert(tail.size() == 1 && tail[0].recipient == "d" && tail[0].queue_position == 4);
 }
 
 //------------------------------------------------------------------------------
@@ -1353,7 +1448,8 @@ void test_floor_ssrc_without_multiplexing() {
 
 //------------------------------------------------------------------------------
 // TS 24.380 clause 6.3.4.8 ('G: Initialising' of a temporary group session): clause 6.3.4.8.2 entry (no Floor Idle,
-// no timer), clause 6.3.4.1 (a Floor Request or Floor Release in it is discarded), clause 6.3.4.8.3 (the floor
+// no timer), clauses 6.3.5.10.5 and 6.3.5.10.7 (a Floor Request in 'U: not permitted and initiating' is queued with
+// Floor Queue Position Info, or denied with cause #1 without queueing; a Floor Release removes it), clause 6.3.4.8.3 (the floor
 // requests of the constituent groups are cached) and clause 6.3.4.8.4 (all final SIP responses: step 1 the highest
 // priority among the cached "general" requests and the initiator's implicit request is granted, the others get
 // Floor Revoke cause #4; step 2 "dual" requests are not acted on; step 3a the initiator's implicit request alone is
@@ -1366,9 +1462,19 @@ void test_initialising() {
   {
     mcx::FloorArbitrator floor({"alice", "bob"}, options);
     floor.initialise();
+    // TS 24.380 6.3.4.8.2 p1 1.
     assert(floor.state() == mcx::FloorState::Initialising);
-    assert(floor.request("bob", 10).empty());
+    // TS 24.380 6.3.5.10.5 p1 4.: no queueing: Floor Deny cause #1.
+    const auto denied = floor.request("bob", 10);
+    assert(denied.size() == 1);
+    assert_notice(denied[0], mcx::FloorNoticeKind::Denied, "bob", "", 1);
+    // TS 24.380 6.3.5.10.5 p1 1., 2., 3.: queued by its priority, Floor Queue Position Info.
+    const auto queued = floor.request("bob", 12, 5, true);
+    assert(queued.size() == 1 && queued[0].kind == mcx::FloorNoticeKind::QueuePosition);
+    assert(queued[0].queue_position == 1 && queued[0].priority == 5);
+    // TS 24.380 6.3.5.10.7 p1 2., 3., 4.: the queued request removed, the state kept.
     assert(floor.release("bob", 20).empty());
+    assert(floor.state() == mcx::FloorState::Initialising && !floor.admitted_priority("bob"));
     assert(floor.add("carol").empty());
     floor.start_idle(30);
     assert(floor.tick(10000).empty()); // no timers run (clause 6.3.4.8.1)
@@ -1407,6 +1513,7 @@ void test_initialising() {
     floor.cache_constituent_request({"frank", true, 200, 3}); // dual: not acted on
     const auto notices = floor.initialised(mcx::InitiatorFloorRequest{"alice", 5, 0}, 100);
     assert(notices.size() == 4);
+    // TS 24.380 6.3.4.8.3 p1 1. (The bodies cached in 'G: Initialising' are those arbitrated when it is left.)
     assert_notice(notices[0], mcx::FloorNoticeKind::Revoke, "carol", "carol", 4);
     assert(notices[0].priority == 7);
     assert_notice(notices[1], mcx::FloorNoticeKind::Granted, "erin", "erin");
@@ -1444,6 +1551,26 @@ void test_initialising() {
     assert_notice(notices[0], mcx::FloorNoticeKind::Granted, "carol", "carol");
     assert_notice(notices[1], mcx::FloorNoticeKind::Taken, "alice", "carol");
   }
+  // A request queued in 'U: not permitted and initiating' (clause 6.3.5.10.5) is granted on entering 'G: Floor Idle'
+  // (clause 6.3.4.3.2) when nobody else is a candidate; with a candidate it stays queued.
+  {
+    mcx::FloorArbitrator floor({"alice", "bob"}, options);
+    floor.initialise();
+    assert(floor.request("bob", 10, 3, true).size() == 1);
+    const auto notices = floor.initialised(std::nullopt, 100);
+    assert_notice(notices[0], mcx::FloorNoticeKind::Granted, "bob", "bob");
+    assert(floor.owner() == std::optional<std::string>{"bob"});
+  }
+  {
+    mcx::FloorArbitrator floor({"alice", "bob"}, options);
+    floor.initialise();
+    assert(floor.request("bob", 10, 3, true).size() == 1);
+    const auto notices = floor.initialised(mcx::InitiatorFloorRequest{"alice", 5, 0}, 100);
+    assert_notice(notices[0], mcx::FloorNoticeKind::Granted, "alice", "alice");
+    assert(floor.admitted_priority("bob") == std::optional<std::uint8_t>{3});
+    const auto next = floor.release("alice", 200);
+    assert_notice(next[0], mcx::FloorNoticeKind::Granted, "bob", "bob");
+  }
   // Only "dual" requests cached: as without a cached request (step 3).
   {
     mcx::FloorArbitrator floor({"alice", "bob"}, options);
@@ -1457,9 +1584,33 @@ void test_initialising() {
 
 //------------------------------------------------------------------------------
 // Runs every floor control test.
+//------------------------------------------------------------------------------
+// TS 24.380 clause 8.2.13 with clause 6.3.4.4.3 step 5a: a Floor Release Multi Talker for a talker ends the
+// retransmission of a Floor Taken naming that talker, and leaves one naming a talker who still talks.
+// req 24.380:6.3.4.4.3/p1/5.
+void test_taken_retry_of_released_talker() {
+  mcx::FloorAckRetry retry(7, 8, 2, 100, 3);
+  mcx::FloorPacket taken{mcx::FloorType::Taken,
+                         true,
+                         7,
+                         {mcx::message_sequence_field(1), mcx::granted_party_identity_field("sip:x@example.org")}};
+  retry.send(taken, 0, "sip:x@example.org");
+  retry.cancel(mcx::FloorType::Taken, "sip:y@example.org");
+  assert(retry.pending() == 1); // the release of another talker keeps it
+  assert(retry.tick(100).size() == 1); // still repeated
+  retry.cancel(mcx::FloorType::Taken, "sip:x@example.org");
+  assert(retry.pending() == 0 && retry.tick(200).empty()); // the named talker's release ends it
+  assert(retry.take_failed().empty()); // cancelled, not failed
+  retry.send(taken, 300, "sip:y@example.org");
+  retry.cancel(mcx::FloorType::Idle, "sip:y@example.org");
+  assert(retry.pending() == 1); // the tag counts only with the type
+}
+
 int main() {
+  test_taken_retry_of_released_talker();
   test_preemptive_floor_request();
   test_preemption_preserves_queue_and_release();
+  test_second_preemptive_request_denied();
   test_literal_packets();
   test_field_helpers();
   test_bounds_and_malformed_packets();
@@ -1470,6 +1621,7 @@ int main() {
   test_arbitration();
   test_timed_arbitration_and_queue();
   test_queue_depth();
+  test_audio_cut_in();
   test_queued_grant_retransmission();
   test_granted_duration();
   test_participant_timers();
@@ -1481,6 +1633,7 @@ int main() {
   test_idle_retransmissions();
   test_dynamic_authorization();
   test_departure_releases_owner();
+  test_queue_position_updates();
   test_queued_requests_cancel();
   test_queued_requests_messages();
   test_floor_revoke_request();

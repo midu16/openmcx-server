@@ -14,6 +14,7 @@
 #pragma once
 
 #include "mcx/transmission.hpp"
+#include "reception_control.hpp"
 #include "server.hpp"
 
 #include <map>
@@ -25,6 +26,7 @@ namespace mcx {
 // TS 24.281: the MCVideo server: the shared core with the MCVideo service profile and transmission control
 // (TS 24.581).
 class McvideoServer final : public McServer {
+private:
   // ---- MCVideo transmission control server (transmission_control.cpp): TS 24.581 clause 6.3 ----
   void send_transmission_notice(Leg &leg, const FloorNotice &notice);
 
@@ -35,6 +37,14 @@ class McvideoServer final : public McServer {
   void transmission_notification(Leg &leg, const std::string &transmitter);
 
   Leg *transmitter_leg(const std::shared_ptr<Session> &session);
+  std::size_t active_participants(const Session &session) const;
+
+  // TS 24.581 clause 9.2.3.11: the Transmission Indicator of the call's messages (none in a normal call).
+  std::optional<std::uint16_t> call_indicator(const Session &session);
+
+  // TS 24.581 clauses 6.3.4.3.3 step 1b, 6.3.4.4.7A step 1b and 6.3.5.4.4: whether the participant may only receive
+  // (its Transmission Requests rejected with cause #5).
+  bool receive_only(const Leg &leg, const Session &session);
 
   // TS 24.581 clauses 6.3.7.3.7 and 6.3.7.4.7: the transmission each participant was last told of with a Media
   // Transmission Notification (by leg dialog), for the Transmission End Notify once it ends (end_notify).
@@ -45,6 +55,29 @@ class McvideoServer final : public McServer {
   std::map<std::string, NotifiedTransmission> notified_;
 
   void end_notify(Leg &leg);
+
+  // ---- Reception control (reception.cpp, the machine in reception_control.cpp): TS 24.581 clauses 6.3.6 and 6.3.7 ----
+  // One 'general reception control operation' per call (clause 6.3.6.1), with the machines towards its participants
+  // (by leg dialog); dropped once the call is gone (reception_tick).
+  struct ReceptionCall {
+    std::weak_ptr<Session> session;
+    ReceptionControl machine;
+    std::map<std::string, std::string> users; // the participants' MCVideo IDs by leg dialog, for the events
+  };
+  std::map<const Session *, ReceptionCall> reception_;
+  ReceptionControl &reception(const std::shared_ptr<Session> &session);
+  // Clause 6.3.7.2.2: the participant's machine (and the call's) once its SIP session is established.
+  ReceptionControl &reception_join(Leg &leg);
+  // The transmission a Receive Media Request or a Media Reception End names: the current transmitter's, or the
+  // server's own in a one-from-server video pull; none when nobody transmits.
+  std::optional<ReceptionStream> current_stream(const std::shared_ptr<Session> &session);
+  // Clause 6.3.7.4.3: whether the video RTP with this SSRC goes to the participant of this leg.
+  bool forwards_video(const Leg &leg, std::uint32_t ssrc);
+  // Clause 6.3.6.3.5: T5 (Reception Inactivity) of the call, and the machines of the legs and calls that are gone.
+  void reception_tick(const std::shared_ptr<Session> &session, std::uint64_t now);
+  void reception_release(std::uint64_t now);
+  std::uint64_t reception_inactivity_ms(const Session &session) const;
+  unsigned max_video_streams(const std::string &user);
 
   // ---- Lab-only transmission control commands (lab_commands.cpp): off unless the operator sends one ----
   // One-shot stimuli of a conformance bench, by MCVideo ID: the x bit on the next message of a type (tc_ack_), the
@@ -133,6 +166,12 @@ class McvideoServer final : public McServer {
   // imminent peril call (transmission_control.cpp).
   void upgrade_floor_request(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) override;
 
+  //------------------------------------------------------------------------------
+  // TS 24.581 clauses 14.3.4 and 6.3.4.2.2 step 3b: the 200 (OK) grants the implicit Transmission Request with
+  // "mc_granted" when configured (mcvideo_server.cpp).
+  void grant_implicit_in_answer(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session,
+                                SipResponse &response) override;
+
   std::unique_ptr<UdpSocket> service_media(MediaDescription &local, unsigned offset,
                                            const std::string &address) override;
 
@@ -146,12 +185,21 @@ class McvideoServer final : public McServer {
   std::unique_ptr<NonControllingRelay> make_non_controlling() override;
   void non_controlling_state(Leg &leg, const Session &session) override;
   void non_controlling_unpermitted(Leg &leg) override;
+  void non_controlling_leave(Session &session, const std::string &client) override;
+  void move_floor_queue(Session &session) override;
 
   //------------------------------------------------------------------------------
-  // TS 24.281 clause 12.2.3.2.5 step 2: a one-from-server video pull streams its recording.
+  // TS 24.281 clause 12.2.3.2.5 step 2: a one-from-server video pull streams its recording; TS 24.581 clause 6.3.6.3.5:
+  // T5 (Reception Inactivity).
   void service_session_tick(const std::shared_ptr<Session> &session, std::uint64_t now) override {
     if (session->server_video == "stream") stream_tick(session, now);
+    reception_tick(session, now);
   }
+
+  //------------------------------------------------------------------------------
+  // TS 24.581 clauses 6.3.6.6.1 and 6.3.7.2.1: the reception control machines of the calls that are gone (reception.cpp).
+  void service_tick(std::uint64_t now) override { reception_release(now); }
+  void split_transmission_kept(Session &session, const Leg &talker) override;
 
   [[nodiscard]] bool video_one_to_one(const std::string &session_type) const override;
 

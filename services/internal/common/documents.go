@@ -44,6 +44,8 @@ type publicUser struct {
 	FunctionalAliasQuery    bool `json:"functional_alias_query,omitempty"`
 	FunctionalAliasBinding  bool `json:"functional_alias_binding,omitempty"`
 	MaxAffiliations         int  `json:"max_affiliations,omitempty"`
+	// <ImplicitAffiliations> (TS 24.379 clause 9.2.2.2.15).
+	ImplicitAffiliations []string `json:"implicit_affiliations,omitempty"`
 	// <allow-request-affiliated-groups> and <allow-request-to-affiliate-other-users> (TS 24.484 tables 8.3.2.7-24
 	// and 8.3.2.7-25).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
@@ -770,7 +772,7 @@ func (svc *service) getInternalUser(writer http.ResponseWriter, request *http.Re
 		user.Regroup = regroup // one record, two services
 	}
 	writeJSON(writer, http.StatusOK, publicUser{ProfileIndex: active, MCID: user.MCID, MCPTTID: user.MCPTTID, SIPURI: user.SIPURI, ClientID: user.ClientID, Groups: user.Groups, PrivateCall: user.PrivateCall, AdhocCall: user.AdhocCall, GroupCall: user.GroupCall,
-		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations,
+		FunctionalAliasTakeover: user.FunctionalAliasTakeover, FunctionalAliasQuery: user.FunctionalAliasQuery, FunctionalAliasBinding: user.FunctionalAliasBinding, MaxAffiliations: user.MaxAffiliations, ImplicitAffiliations: user.ImplicitAffiliations,
 		RequestAffiliatedGroups: user.RequestAffiliatedGroups, AffiliateOthers: user.AffiliateOthers, RecommendAffiliation: user.RecommendAffiliation,
 		Regroup: user.Regroup, LocationWhenTalking: user.LocationWhenTalking, TriggerRemoteFloorRequest: user.TriggerRemoteFloorRequest, RemoteGroupSelection: user.RemoteGroupSelection, MCDataID: user.MCDataID, MCData: user.MCData, MCVideoID: user.MCVideoID, MCVideo: user.MCVideo, Location: user.Location, Organization: svc.cfg.organization()})
 }

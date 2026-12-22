@@ -13,7 +13,8 @@ upstream release with OpenMCS's patches as commits on a release branch, each bui
 Licence: the Vovida Software License 1.0 (BSD-style, with a clause on the name "VOCAL") for rutil, the stack and DUM;
 the bundled `rutil/dns/ares` is under the MIT-style c-ares licence. OpenMCS's commits are under the same licence.
 
-The SIP stack of the SIP engine (`src/sip/`), which replaced pjproject (`prototype/resiprocate/PLAN.md`). The
+The SIP stack of the SIP engine (`src/sip/`), which replaced pjproject (the migration plan and the prototype were removed on 2026-12-19; both are in the git
+history up to commit d9206d7, `prototype/resiprocate/`). The
 development image builds it (`docker/Dockerfile.dev`, into `/opt/resiprocate`; `docker/Dockerfile.centos` likewise).
 `build.sh` downloads the pinned tag unless the work directory already has it, checks its SHA-256 and builds the static
 rutil, resip and dum libraries with OpenSSL (repro, media, TURN, tests, popt, GeoIP and DTLS off), with the licence in

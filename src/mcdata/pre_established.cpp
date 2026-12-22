@@ -671,6 +671,9 @@ void DataServer::pre_session_reinvite_parts(const std::shared_ptr<PreSession> &p
   const bool offerless = sdp.empty() && pre_state_without_offer(state);
   try {
     auto answered = [this, dialog, state, owner = pre->owner, handler](const SipResponse &response) {
+      // The final answer only: the client's provisional ones (SipEngine::reinvite passes 180 and 183) keep the
+      // re-INVITE pending.
+      if (response.status_code < 200) return;
       event("mcdata_pre_session_reinvite", {{"user_id", owner}, {"state", state}, {"status", response.status_code}});
       if (handler) handler(response);
       pending_.push_back([this, dialog] { pre_session_reinvite_done(dialog); });

@@ -114,6 +114,10 @@ type MCPTTServiceConfiguration struct {
 	// MCPTT client does not set up an ad hoc group call within a pre-established session (TS 24.379 clause
 	// 17.2.2.2.1, first paragraph: "does not exist, or is set to a value of "false"").
 	AdhocGroupCall *AdhocGroupCallConfiguration `json:"adhoc_group_call,omitempty"`
+	// <num-levels-priority-hierarchy> of <on-network> (TS 24.484 clause 8.4.2.1, 4 to 256): the number of floor
+	// priority levels, which bounds the "mc_priority" of the controlling function's SDP answer (TS 24.380 clause
+	// 14.3.3 step 2.a.iii). Not set, the element is not written.
+	NumLevelsPriorityHierarchy int `json:"num_levels_priority_hierarchy,omitempty"`
 	// <max-immediate-forwardings> of the <anyExt> of <on-network> (TS 24.484 clause 8.4.2.1 item 13 c), clause 8.4.2.7
 	// item 46): the most immediate forwardings of a private call (TS 24.379 clause 11.1.1.3.2 step 4 a), warning 174).
 	// Written always, as an xs:positiveInteger; 1 when not set (this implementation's default, one immediate
@@ -131,6 +135,10 @@ type MCVideoServiceConfiguration struct {
 	// <adhoc-group-call> of the <anyExt> of <on-network> (TS 24.484 clause 9.4.2.1 item c): absent, the MCVideo
 	// system does not support ad hoc group calls (clause 9.4.2.6).
 	AdhocGroupCall *AdhocGroupCallConfiguration `json:"adhoc_group_call,omitempty"`
+	// <num-levels-priority-hierarchy> (4 to 256), which the clause 9.4.2.3 schema has only in <off-network>: the
+	// number of transmission priority levels, which bounds the "mc_priority" of the controlling function's SDP answer
+	// (TS 24.581 clause 14.3.3 step 2.a.iii). Not set, the element (and an <off-network> without it) is not written.
+	NumLevelsPriorityHierarchy int `json:"num_levels_priority_hierarchy,omitempty"`
 }
 
 // ------------------------------------------------------------------------------
@@ -287,6 +295,9 @@ func (sc ServiceConfiguration) Validate() error {
 		if err := sc.MCPTT.ResourcePriority.validate("mcptt"); err != nil {
 			return err
 		}
+		if err := validPriorityLevels("mcptt", sc.MCPTT.NumLevelsPriorityHierarchy); err != nil {
+			return err
+		}
 		if sc.MCPTT.MaxImmediateForwardings < 0 {
 			return fmt.Errorf("service_config.mcptt.max_immediate_forwardings: %d is not a positive integer", sc.MCPTT.MaxImmediateForwardings)
 		}
@@ -300,11 +311,23 @@ func (sc ServiceConfiguration) Validate() error {
 		if err := sc.MCVideo.ResourcePriority.validate("mcvideo"); err != nil {
 			return err
 		}
+		if err := validPriorityLevels("mcvideo", sc.MCVideo.NumLevelsPriorityHierarchy); err != nil {
+			return err
+		}
 	}
 	if sc.MCData != nil {
 		if err := sc.MCData.ResourcePriority.validate("mcdata"); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ------------------------------------------------------------------------------
+// TS 24.484 clauses 8.4.2.3 and 9.4.2.3 priorityhierarchyType: 4 to 256, or 0 (not set).
+func validPriorityLevels(service string, levels int) error {
+	if levels != 0 && (levels < 4 || levels > 256) {
+		return fmt.Errorf("service_config.%s.num_levels_priority_hierarchy: %d is not 4 to 256", service, levels)
 	}
 	return nil
 }
@@ -420,6 +443,7 @@ type mcpttServiceConfigXML struct {
 	Params  struct {
 		Domain    string `xml:"domain,attr"`
 		OnNetwork struct {
+			NumLevels    int `xml:"num-levels-priority-hierarchy,omitempty"`
 			TransmitTime struct {
 				TimeLimit string `xml:"time-limit"`
 			} `xml:"transmit-time"`
@@ -478,6 +502,11 @@ type mcvideoServiceConfigXML struct {
 				AdhocGroupCall    *adhocGroupCallXML `xml:"adhoc-group-call,omitempty"`
 			} `xml:"anyExt"`
 		} `xml:"on-network"`
+		// <off-network> (clause 9.4.2.3 off-networkType): only <num-levels-priority-hierarchy>, which TS 24.581 clause
+		// 14.3.3 reads for the on-network controlling function as well.
+		OffNetwork *struct {
+			NumLevels int `xml:"num-levels-priority-hierarchy"`
+		} `xml:"off-network,omitempty"`
 	} `xml:"service-configuration-params"`
 }
 
@@ -529,6 +558,7 @@ func (svc *service) serviceConfigDocument(auid string) ([]byte, string, *documen
 		var out mcpttServiceConfigXML
 		out.Params.Domain = svc.cfg.Domain
 		on := &out.Params.OnNetwork
+		on.NumLevels = conf.NumLevelsPriorityHierarchy
 		on.TransmitTime.TimeLimit = durationOf(conf.TransmitTimeLimitMs)
 		if conf.FloorQueue {
 			on.Queue = &struct {
@@ -561,6 +591,11 @@ func (svc *service) serviceConfigDocument(auid string) ([]byte, string, *documen
 		on.Emergency, on.Imminent, on.Normal = resourcePriorityElement(rp.Emergency), resourcePriorityElement(rp.Imminent), resourcePriorityElement(rp.Normal)
 		on.AnyExt.MaxAuthorizations = maxSimultaneousAuthorizations
 		on.AnyExt.AdhocGroupCall = adhocGroupCallElement(conf.AdhocGroupCall)
+		if conf.NumLevelsPriorityHierarchy > 0 {
+			out.Params.OffNetwork = &struct {
+				NumLevels int `xml:"num-levels-priority-hierarchy"`
+			}{NumLevels: conf.NumLevelsPriorityHierarchy}
+		}
 		on.SignallingProtection = signallingProtectionElement(conf.SignallingProtection)
 		if between := conf.ProtectionBetweenServers; between != nil {
 			on.BetweenServers = serverProtectionElement(serverProtectionXML{AllowSignalling: between.AllowSignalling,

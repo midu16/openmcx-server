@@ -18,7 +18,7 @@ namespace mcx {
 // unless configured otherwise (local policy of TS 24.379 clause 6.3.8.1 item 3); TS 24.281 clause 6.3.8.1 item 3
 // limits that to a pre-arranged MCVideo group call, so an MCVideo ad hoc group call goes on without its initiator.
 Json McServer::adhoc_call_policy() const {
-  auto policy = cfg_.at(svc_.name).value("adhoc_call", Json::object());
+  auto policy = adhoc_service();
   // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the service configuration document (TS 24.484 clauses
   // 8.4.2.7 and 9.4.2.7), in place of the server's own.
   const auto settings = call_settings();
@@ -65,7 +65,13 @@ std::shared_ptr<McServer::Leg> McServer::incoming_leg(const SipMessage &message,
   leg->local.payload_type = message.remote_media->payload_type;
   leg->local.octet_aligned = message.remote_media->octet_aligned;
   leg->local.queueing = leg->local.queueing && message.remote_media->queueing;
-  leg->local.floor_priority.reset(); // no group priority hierarchy for an ad hoc group
+  // TS 24.380 clause 14.3.3 2.: the lowest of the offered "mc_priority" and <num-levels-priority-hierarchy> (an ad hoc
+  // group has no group document, so no <user-priority>); none when the offer has none.
+  leg->local.floor_priority.reset();
+  if (svc_.service == Service::mcptt)
+    if (const auto offered = message.remote_media->floor_priority)
+      leg->local.floor_priority = static_cast<std::uint8_t>(
+          std::min({unsigned(*offered), call_settings().value("priority_levels", 99u), 99u}));
   return leg;
 }
 
@@ -91,9 +97,14 @@ SipResponse McServer::adhoc_rejoin(const SipMessage &message, const User &user, 
     if (candidate->adhoc && candidate->uri == message.request_uri) session = candidate;
   if (!session || (!info.request_uri.empty() && info.request_uri != session->group)) return reject(404);
 
-  // Invited members are implicitly affiliated to the ad hoc group (TS 24.379 clause 17.4.2.2 step 16).
-  if (std::find(session->members.begin(), session->members.end(), user.id) == session->members.end())
-    return reject(403, warn(Warning::adhoc_participation_not_allowed));
+  // Invited members are implicitly affiliated to the ad hoc group (TS 24.379 clause 17.4.2.2 step 16); one who is
+  // not, or whose affiliation ended with its removal, is refused with warning 120 (TS 24.281 clauses 22.4.4.1.1 p1 8)
+  // and 22.4.5.1.1 p2 4)v), TS 24.379 clause 17.4.4.1.1 step 8; 188 of step 7 is for criteria no longer met).
+  if (std::find(session->members.begin(), session->members.end(), user.id) == session->members.end()) {
+    const bool criteria_unmet = !session->criteria.empty() && !session->criteria_matches.contains(user.id) &&
+                                !session->manual_invites.contains(user.id);
+    return reject(403, warn(criteria_unmet ? Warning::adhoc_participation_not_allowed : Warning::not_affiliated));
+  }
   if (has_leg(*session, user.id)) return reject(486);
   if (auto refused = adhoc_joined_security(message, user, *session, response)) return *refused;
   auto leg = incoming_leg(message, user, session);
@@ -196,6 +207,7 @@ std::optional<SipResponse> McServer::adhoc_priority(const SipMessage &message, c
     return adhoc_policy.is_object() && adhoc_policy.contains(key) && adhoc_policy.at(key).is_boolean() &&
            adhoc_policy.at(key).get<bool>();
   };
+  // TS 24.379 6.3.3.1.13.12 p1 1), p2: <allow-imminent-peril-adhoc-group-call> (flag "imminent").
   if ((info.adhoc_emergency == true && !flag("emergency")) || (info.imminent_peril == true && !flag("imminent"))) {
     McpttInfo current;
     if (info.adhoc_emergency)
@@ -290,8 +302,9 @@ std::shared_ptr<McServer::Session> McServer::make_adhoc_session(const User &user
   session->participant_aliases = via_alias; // reused for the called alias per invitee
   session->used_priority = info.user_requested_priority; // TS 24.379 clause 17.4.2.2 step 14C, not modified
   session->broadcast = info.broadcast.value_or(false);
+  // TS 24.379 clause 6.3.3.4 step 2) b) iv) A): the initiator's conference <functional-alias> is the one of its INVITE.
   if (!info.functional_alias.empty() && functional_alias_active(info.functional_alias, user.id))
-    session->initiator_alias = info.functional_alias;
+    session->initiator_alias = session->participant_aliases[user.id] = info.functional_alias;
   // TNG2 (in-progress emergency group call timer) releases the ad hoc session (TS 24.379 clause 17.4.2.2 step 14A).
   if (priority.emergency)
     session->priority.emergency_deadline = monotonic_ms() + call_settings().value("group_emergency_ms", session_policy_timeout("emergency_timeout_ms", 300000u));
@@ -308,6 +321,23 @@ std::shared_ptr<McServer::Session> McServer::make_adhoc_session(const User &user
 }
 
 //------------------------------------------------------------------------------
+// TS 24.281 clause 22.4.2.1.1 p2 8) (TS 24.379 clause 17.4.2.1.1 step 8): the location-info body of the received
+// INVITE is copied into the INVITEs to the invitees (invite_adhoc_member). For an initiator served here, this server is
+// its originating participating function too: the body as that function passes it on (TS 24.281 clause 22.3.2.1.1 p2
+// 17), TS 24.379 clause 17.3.2.1.1 step 17, talking_location_parts); one served by a peer server was judged there.
+void McServer::keep_adhoc_location(Session &session, const SipMessage &message, const User &user,
+                                   const McpttInfo &info) {
+  auto received = application_parts(parts_of(message));
+  if (user.peer.empty())
+    received = talking_location_parts(std::move(received), user, info,
+                                      message.remote_media && message.remote_media->implicit_request);
+  if (const auto *location = part_of(received, svc_.location_mime))
+    session.initiator_location = *location;
+  else
+    session.initiator_location.reset();
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 17.4.2.1.1: invite each listed user of a new ad hoc group call, then complete the setup.
 void McServer::schedule_adhoc_invitations(const std::shared_ptr<Session> &session,
                                           const std::vector<std::string> &invitees) {
@@ -320,6 +350,10 @@ void McServer::schedule_adhoc_invitations(const std::shared_ptr<Session> &sessio
         event("adhoc_invite_failed", {{"reason", error.what()}, {"user_id", id}});
       }
     }
+    // TS 24.281 clause 22.4.2.1.1 p2 8): the location body "from the received SIP INVITE request" goes into the setup's
+    // INVITEs only; a later invitation (a modification, clause 22.4.5, or the criteria, clause 17.4.6.1) follows
+    // another request or none.
+    session->initiator_location.reset();
     complete_setup(session);
   };
   // TS 24.379 clause 11.1.6.4.3: an ambient listening call of the initiator or an invitee being released ends first,
@@ -378,7 +412,7 @@ SipResponse McServer::adhoc_invite(const SipMessage &message, const User &user, 
   PriorityState priority;
   if (auto refused = adhoc_priority(message, user, info, adhoc_policy, response, priority)) return *refused;
   const bool has_criteria = !info.participant_criteria.empty() && !alert_group;
-  const auto service_policy = cfg_.at(svc_.name).value("adhoc_call", Json::object());
+  const auto service_policy = adhoc_service();
   const auto decision = authorize_adhoc_call(service_policy, adhoc_policy, user.id, invitees, has_criteria, svc_);
   if (!decision) return reject(decision.status, decision.warning);
 
@@ -389,6 +423,7 @@ SipResponse McServer::adhoc_invite(const SipMessage &message, const User &user, 
     return *refused;
 
   auto session = make_adhoc_session(user, info, alert_group, has_criteria, priority, invitees, via_alias);
+  keep_adhoc_location(*session, message, user, info);
   if (auto refused = adhoc_end_to_end_security(message, user, info, invitees, *session, response)) return *refused;
   // TS 33.180 clause 9.4.2: protected floor control needs the caller's CSK (as for a prearranged group call).
   if (session->policy.value("protect_floor", false) && (!floor_keys(user) || !floor_keys(user)->floor_ready()))
@@ -439,6 +474,19 @@ void McServer::invite_adhoc_member(const std::shared_ptr<Session> &session, cons
   if (!current_session(session)) return;
   const auto *user = by_id(id);
   if (user && user->expires <= std::time(nullptr)) user = nullptr;
+  // TS 24.281 clause 22.3.2.1.2 p2 3) (the terminating participating function): an invitee whose client has not sent
+  // its Answer-Mode Indication (no service authorisation, or one by REGISTER without settings) is not invited (480,
+  // warning 146, before the binding of step 5); a call that then has no participant fails with that warning
+  // (group_call.cpp). MCVideo only, as for private calls (private_invitee_check). A member served by a peer server is
+  // judged there.
+  if (svc_.service == Service::mcvideo && (!user || (user->peer.empty() &&
+                                                    cached_answer_mode(*user, std::time(nullptr)).empty()))) {
+    const auto warning = warn(Warning::service_settings_unknown);
+    event("adhoc_invitee_rejected",
+          {{"user_id", id}, {"group_id", session->group}, {"status", 480}, {"warning", warning}});
+    if (session->failure_warning.empty()) session->failure_warning = warning_value(warning);
+    return;
+  }
   if (!user || has_leg(*session, id)) return;
 
   // TS 24.379 clause 17.4.2.2.1 step 6 (the terminating participating function): an invitee whose user profile has no
@@ -464,6 +512,19 @@ void McServer::invite_adhoc_member(const std::shared_ptr<Session> &session, cons
   release_listened_to(id, ambient_reason("for"));
   auto leg = make_leg(id, session);
   leg->local.floor_priority.reset();
+  // TS 24.581 clause 14.2.3: "When inviting an MCVideo client [...] to [...] an adhoc group call, the controlling
+  // MCVideo function [...] shall include [...] the "mc_priority" fmtp attribute with the value of the <user-priority>
+  // element in the <entry> element" of the group document: an ad hoc group has none, so the preconfigured group's of an
+  // end-to-end protected call, otherwise the default 0. MCPTT (TS 24.380 clause 14.2.3, the same text) offers none.
+  if (svc_.service == Service::mcvideo && leg->local.control == MediaControl::transmission) {
+    Json profile = Json::object();
+    if (!session->security_group.empty()) try {
+        profile = group_profile(session->security_group);
+      } catch (const std::exception &) {
+        // The preconfigured group's document is not available: the default.
+      }
+    negotiate_priority(*leg, profile, std::uint8_t{99});
+  }
   McpttInfo info;
   info.session_type = "adhoc";
   info.request_uri = id;
@@ -501,7 +562,26 @@ void McServer::invite_adhoc_member(const std::shared_ptr<Session> &session, cons
     event("adhoc_call_invite", {{"user_id", id}, {"group_id", session->group}, {"pre_established", true}});
     return;
   }
-  leg->dialog = sip_.invite(user_request_uri(*user), offer_media(*leg), service_parts(info), {}, user_route(*user, headers));
+  auto parts = service_parts(info);
+  // TS 24.281 clause 22.4.2.1.1 p2 8) (TS 24.379 clause 17.4.2.1.1 step 8): the initiator's location-info body.
+  if (session->initiator_location) parts.push_back(*session->initiator_location);
+  leg->dialog = sip_.invite(user_request_uri(*user), offer_media(*leg), std::move(parts),
+                            [this, id, weak = std::weak_ptr<Session>(session)](const SipResponse &response) {
+        // TS 24.379 and TS 24.281 clause 6.3.3.2.3.2 step 7 (complete_setup).
+        if (const auto held = weak.lock(); held && response.status_code < 300)
+          held->received_warnings.add(id, response.headers);
+        // TS 24.379 clause 6.3.3.4 step 2) b) iv) B) II): the <connected-functional-alias-URI> of the member's 200
+        // (OK) is its conference <functional-alias>.
+        if (const auto held = weak.lock(); held && response.status_code / 100 == 2)
+          for (const auto &part : response.parts)
+            if (part.content_type == svc_.info_mime) try {
+                if (const auto alias = parse_service_info_(part.body).connected_functional_alias; !alias.empty())
+                  held->participant_aliases[id] = alias;
+              } catch (const std::exception &) {
+                // Unreadable service information: no alias.
+              }
+      },
+                            user_route(*user, headers));
   add_leg(leg);
   event("adhoc_call_invite", {{"user_id", id}, {"group_id", session->group}, {"answer_mode", mode}});
 }
@@ -556,7 +636,7 @@ void McServer::remove_adhoc_participant(const std::shared_ptr<Session> &session,
 void McServer::apply_participant_criteria(const std::shared_ptr<Session> &session) {
   const auto resolved = resolve_participant_criteria(session->criteria, session->initiator);
   const std::set<std::string> now(resolved.begin(), resolved.end());
-  const auto limit = cfg_.at(svc_.name).value("adhoc_call", Json::object()).value("max_participants", 0u);
+  const auto limit = adhoc_service().value("max_participants", 0u);
   const auto member = [&](const std::string &id) {
     return std::find(session->members.begin(), session->members.end(), id) != session->members.end();
   };
@@ -620,7 +700,7 @@ SipResponse McServer::adhoc_modify(const SipMessage &message, const User &user, 
     }
   }
 
-  const auto limit = cfg_.at(svc_.name).value("adhoc_call", Json::object()).value("max_participants", 0u);
+  const auto limit = adhoc_service().value("max_participants", 0u);
   if (!entries.empty()) {
     ParticipantChanges changes;
     try {
@@ -657,16 +737,32 @@ SipResponse McServer::adhoc_modify(const SipMessage &message, const User &user, 
     for (const auto &id : changes.remove)
       if (std::find(session->members.begin(), session->members.end(), id) != session->members.end()) --count;
     if (count > limit) return reject(403, warn(Warning::adhoc_too_many_participants));
+    // TS 24.379 clause 17.4.5.1.1 step 4 a) (TS 24.281 clause 22.4.5.1.1 step 4 a) A)): on the ad hoc group of an
+    // emergency alert, clause 12.1A.3.3 is followed with the users to invite considered to meet the criteria (I):
+    // added to the alert) and those to remove considered not to meet them any more (II): withdrawn from it).
+    const bool alerting = adhoc_alerts_.contains(session->group);
     for (const auto &id : changes.remove) {
       remove_adhoc_participant(session, id);
       session->manual_invites.erase(id);
       session->manual_removals.insert(id);
+      if (alerting && id != session->initiator)
+        schedule([this, group = session->group, id] {
+          if (const auto alert = adhoc_alerts_.find(group);
+              alert != adhoc_alerts_.end() && alert->second.recipients.contains(id))
+            adhoc_alert_left(group, id);
+        });
     }
     for (const auto &id : changes.invite)
       if (id != session->initiator) {
         add_adhoc_participant(session, id);
         session->manual_removals.erase(id);
         session->manual_invites.insert(id);
+        if (alerting)
+          schedule([this, group = session->group, id] {
+            if (const auto alert = adhoc_alerts_.find(group);
+                alert != adhoc_alerts_.end() && !alert->second.recipients.contains(id))
+              adhoc_alert_joined(group, id);
+          });
       }
   }
   if (criteria) {
@@ -692,13 +788,16 @@ SipResponse McServer::adhoc_modify(const SipMessage &message, const User &user, 
 // (<adhoc-alert-ind> "true") or its withdrawal ("false").
 // A cancellation (canceller set) is the notification of clause 12.1A.3.2 step 4 d) (adhoc_alert_cancel_info): the
 // canceller as <mcptt-calling-user-id> and the request's <originated-by>.
+// At the combined server this is also the terminating participating function's MESSAGE: TS 24.379 12.1A.2.2 p2 2),
+// 5), 6), p3 (the user named in <mcptt-request-uri>, the MESSAGE of clause 6.3.2.2.11 to its public user identity).
 void McServer::send_adhoc_alert(const AdhocAlert &alert, const std::string &group, const std::string &target,
-                                bool active, const std::string &canceller, const std::string &originated_by) {
+                                bool active, const std::string &canceller, const std::string &originated_by,
+                                const std::string &additional) {
   auto *user = by_id(target);
   if (!user || user->expires <= std::time(nullptr)) return;
   McpttInfo info;
   if (!active && !canceller.empty()) {
-    info = adhoc_alert_cancel_info(group, target, canceller, originated_by, alert.criteria);
+    info = adhoc_alert_cancel_info(group, target, canceller, originated_by, alert.criteria, additional);
   } else {
     info.request_uri = target;
     info.calling_user = alert.initiator;
@@ -709,6 +808,8 @@ void McServer::send_adhoc_alert(const AdhocAlert &alert, const std::string &grou
   // TS 24.379 clause 12.1A.3.3 1) d): to a user meeting the criteria, the <used-priority> (the original request's
   // <user-requested-priority>).
   if (active) info.used_priority = alert.used_priority;
+  // TS 24.379 6.3.3.1.23 p3 1), 2), 5): the MCPTT-Info of the alert to a participant (with <mcpttinfo>) and the
+  // location-info copied from the request.
   // TS 24.379 clause 6.3.3.1.23 steps 3 and 4: the <mc-org> of the alert's originator, the
   // <MissionCriticalOrganization> of its user profile.
   if (active) info.organization = user_organization(alert.initiator);
@@ -847,6 +948,7 @@ SipResponse McServer::adhoc_alert_message(const SipMessage &message, const User 
     return reject(403, "");
   const auto policy = user_profile(user.id).value("adhoc_call", Json::object());
   if (*info.adhoc_alert) {
+    // TS 24.379 6.3.3.1.13.8 p1 1), p2: <allow-activate-adhoc-group-emergency-alert>.
     if (!policy.is_object() || !policy.value("alert", false))
       return reject(
           403, warn(Warning::function_not_allowed, "user authorisation: adhoc group emergency alert not authorized"));
@@ -905,7 +1007,8 @@ SipResponse McServer::adhoc_alert_message(const SipMessage &message, const User 
   // Step 4 d): every member of the ad hoc group (the canceller too when a member), with the canceller as
   // <mcptt-calling-user-id> and the request's <originated-by>.
   for (const auto &id : *notified)
-    send_adhoc_alert(found->second, found->first, id, false, user.id, info.originated_by);
+    send_adhoc_alert(found->second, found->first, id, false, user.id, info.originated_by,
+                     info.adhoc_additional_information);
   event("adhoc_alert_cancelled", {{"user_id", user.id},
                                   {"group_id", found->first},
                                   {"originated_by", info.originated_by},
@@ -990,6 +1093,8 @@ SipResponse McServer::adhoc_alert_modify(const SipMessage &message, const User &
 // MESSAGE to the originator confirming receipt of the ad hoc group emergency alert (<adhoc-alert-ind> "true"), of its
 // cancellation ("false") or of a participant criteria modification (<resp-type>), with <adhoc-alert-ind-rcvd> "true"
 // and the ad hoc group identity (adhoc_alert_receipt_info).
+// At the combined server also TS 24.379 12.1A.2.3 p1 2), 4), 4)a), 4)b), 5), p2: the terminating participating
+// function's MESSAGE to the originating client, with the Accept-Contact header fields; a 2xx ends the transaction.
 void McServer::send_adhoc_alert_receipt(const std::string &group, const std::string &id, const std::string &client,
                                         bool active, const std::string &criteria, bool modification) {
   auto *target = by_id(id);
@@ -1014,7 +1119,7 @@ void McServer::revalidate_adhoc(const std::shared_ptr<Session> &session) {
     // Only the initiator's authority and the service are rechecked; the
     // participant set may change by modification or criteria.
     std::vector<std::string> none;
-    const auto decision = authorize_adhoc_call(cfg_.at(svc_.name).value("adhoc_call", Json::object()),
+    const auto decision = authorize_adhoc_call(adhoc_service(),
                                                user_profile(session->initiator).value("adhoc_call", Json::object()),
                                                session->initiator, none, true, svc_);
     if (!decision) throw std::runtime_error(decision.warning);
@@ -1055,7 +1160,7 @@ std::optional<SipResponse> McServer::adhoc_end_to_end_security(const SipMessage 
   if (!keys_) return refuse("end-to-end security for adhoc group call without key management");
   if (svc_.service == Service::mcptt && (media.payload_type != 96 || media.octet_aligned))
     return adhoc_rejected(response, user, 488);
-  auto chosen = select_adhoc_security_group(cfg_.at(svc_.name).value("adhoc_call", Json::object()), user.id, invitees,
+  auto chosen = select_adhoc_security_group(adhoc_service(), user.id, invitees,
                                             [this](const std::string &id) { return group_profile(id); });
   if (chosen.group.empty())
     return refuse("end-to-end security for adhoc group call without a preconfigured group");
@@ -1088,7 +1193,7 @@ std::optional<SipResponse> McServer::adhoc_joined_security(const SipMessage &mes
 //------------------------------------------------------------------------------
 // Helper: a timeout of the configured ad hoc call policy (configuration "adhoc_call"), or the fallback.
 unsigned McServer::session_policy_timeout(const char *key, unsigned fallback) const {
-  return cfg_.at(svc_.name).value("adhoc_call", Json::object()).value(key, fallback);
+  return adhoc_service().value(key, fallback);
 }
 
 //------------------------------------------------------------------------------
@@ -1112,7 +1217,9 @@ void McServer::adhoc_redirection_notify(const Session &session, const std::strin
     if (!user || user->expires <= std::time(nullptr)) continue;
     const auto info = adhoc_redirection_info(target, session.group, partner, leaving);
     const auto [type, body] = message_body(service_parts(info), "mcx-" + random_id());
-    sip_.request("MESSAGE", user->sip, type, body,
+    // TS 24.379 clause 6.3.3.1.26 step 4): to the public service identity of the user's terminating participating
+    // function (its own identity when served here).
+    sip_.request("MESSAGE", user_request_uri(*user), type, body,
                  user_route(*user, {{"P-Asserted-Service", svc_.icsi},
                                     {"P-Asserted-Identity", "<" + own_service_uri() + ">"},
                                     {"Accept-Contact", feature_accept()},

@@ -17,8 +17,10 @@
 //                                     Cause (clause 9.2.10.2); with #7 (Queue the transmission) its Queue Position
 //                                     Request queues it again.
 //   tc-end <user> [<cause>]           the server's Transmission End Request to the transmitting user (clauses
-//                                     6.3.4.5.2, 6.3.5.5.10, 9.2.20; default cause #2, Media burst too long); its
-//                                     Transmission End Response ends the permission (clause 6.3.4.5.7).
+//                                     6.3.4.4.13, 6.3.4.5.2, 6.3.5.5.10, 9.2.20; default cause #8, No receiving
+//                                     participant, clause 6.3.4.4.13 step 2): T4 stopped, 'G: pending Transmission
+//                                     Revoke' with T3; its Transmission End Response ends the permission (clause
+//                                     6.3.4.5.7).
 //   tc-reception-end <user>           Media Reception End Request to a receiving user (clause 6.3.7.4.8).
 //   tc-override <user> [<overrider>]  Media Reception Override Notify to a receiving user (clause 6.3.7.4.6; 9.2.28).
 //   tc-reject <user> [<cause>]        the user's next Transmission Request is rejected (clause 9.2.6.2; default #1).
@@ -144,7 +146,7 @@ bool McvideoServer::service_command(const std::string &command) {
   if (verb == "tc-revoke" || verb == "tc-end") {
     auto *leg = participant_leg(user, true);
     if (!leg) return done(false, "the user does not transmit");
-    const auto cause = number(verb == "tc-end" ? 2 : 5);
+    const auto cause = number(verb == "tc-end" ? 8 : 5);
     if (verb == "tc-revoke") {
       // TS 24.581 clauses 6.3.4.5.2 and 6.3.5.5.5: the Transmission Revoke with its Reject Cause. Cause #7: the
       // participant leaves the transmission, which ends for the others, and asks for its queue position next.
@@ -155,13 +157,18 @@ bool McvideoServer::service_command(const std::string &command) {
       }
       return done(true);
     }
+    // TS 24.581 clause 6.3.4.4.13 (S: Transmission End Request): T4 (Transmission Grant) stopped (step 1) and 'G:
+    // pending Transmission Revoke' entered (step 3, clause 6.3.4.5.2), the participant's interface in 'U pending Transmit
+    // Revoke' with T3 (Transmission Revoke) started (clauses 6.3.5.5.10 and 6.3.5.6.2): the arbitrator's revoke, whose
+    // Transmission Revoke send_transmission_notice sends as this Transmission End Request (tc_ending_), again while
+    // the revoke is pending. Its Transmission End Response ends the permission (clause 6.3.4.5.7), else T3 expiry.
     tc_ending_.insert(user);
-    send_transmission({Type::EndRequest,
-                       false,
-                       leg->remote->floor_ssrc,
-                       {transmitting_user_field(user), audio_ssrc_field(leg->audio_ssrc),
-                        video_ssrc_field(leg->video_ssrc), reject_cause_field(cause)}},
-                      *leg);
+    const auto outcome = leg->session->arbitrator->revoke(user, monotonic_ms(), cause);
+    if (outcome.empty()) {
+      tc_ending_.erase(user);
+      return done(false, "a revoke is already pending");
+    }
+    notices(*leg->session, outcome);
     return done(true);
   }
   if (verb == "tc-reception-end" || verb == "tc-override") {
@@ -170,8 +177,9 @@ bool McvideoServer::service_command(const std::string &command) {
     const auto *transmitter = transmitter_leg(leg->session);
     if (!transmitter) return done(false, "no transmitter");
     if (verb == "tc-reception-end") {
-      // TS 24.581 clause 6.3.7.4.8: stop sending the media, Media Reception End Request naming the transmission.
-      leg->receiving = false;
+      // TS 24.581 clause 6.3.7.4.8: stop sending the media (step 1), Media Reception End Request naming the
+      // transmission (steps 2 and 3), 'U: not permitted to receive' (step 4).
+      reception_join(*leg).reception_end_requested(leg->dialog, monotonic_ms());
       send_transmission({Type::ReceptionEndRequest, false, leg->remote->floor_ssrc,
                          transmitter_fields(leg->session)},
                         *leg);

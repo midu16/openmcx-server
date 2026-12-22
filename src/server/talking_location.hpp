@@ -32,10 +32,11 @@ constexpr bool talking_location_gated(std::string_view session_type, std::string
 //------------------------------------------------------------------------------
 // Helper: a call type whose implicit floor request step adds the function's own location of the user when the
 // request carries none ("otherwise" of clauses 10.1.1.3.1.1 step 9, 10.1.2.3.1.1 step 8, 11.1.1.3.1.1 step 21,
-// 11.1.6.3.1.1 step 15 and their REFER twins); the ad hoc steps have no such branch.
+// 11.1.6.3.1.1 step 15 and their REFER twins), and the ad hoc group call's (clause 17.3.2.1.1 step 17 b) and its
+// REFER twin, clause 17.3.2.2.1 step 16 b)).
 constexpr bool talking_location_own(std::string_view session_type, std::string_view ambient) {
   return session_type == "prearranged" || session_type == "chat" || session_type == "private" ||
-         session_type == "first-to-answer" || session_type == ambient;
+         session_type == "first-to-answer" || session_type == ambient || session_type == "adhoc";
 }
 
 //------------------------------------------------------------------------------

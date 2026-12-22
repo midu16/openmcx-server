@@ -17,6 +17,9 @@ server directly (a loose Route naming mcptt-server or mcptt-part-1, RFC 3261 sec
 - an INVITE of mcptt-server for client-a answered over the session (TS 24.379 clause 6.3.2.2.5.3): its 2xx has
   P-Answer-State "Unconfirmed" (step 4), the session's ports and the floor SSRC client-a offered for the session
   (TS 24.380 clause 14.3.8), and no INVITE goes to client-a for it;
+- TS 24.379 clause 6.3.2.2.6.3: a private call mcptt-server offers to client-a in manual commencement goes by
+  re-INVITE in the session's dialog; client-a's 180 (Ringing) to it is forwarded to mcptt-server (P-Asserted-Identity
+  mcptt-part-1's PSI) before the 200 (OK);
 - the media plane call control (TS 24.380 clause 8.3) on the session's control channel: Connects (at least one per
   call, the originated and the received), the client's Acknowledges and the Disconnects;
 - the floor control client-a sends on its session reaches mcptt-server with the SSRC mcptt-server's SDP gave
@@ -97,6 +100,21 @@ def rtcp_app(path):
             payload[0] & 0x0F,  # the subtype without the acknowledgement bit (TS 24.380 clause 8.3.2)
             struct.unpack_from('!I', payload, 4)[0],
         )
+
+
+# ------------------------------------------------------------------------------
+def answer_to_status(messages, request, status):
+    """The first response of the given status to request (its Call-ID and CSeq)."""
+    cseq = header(request, 'cseq')
+    return next(
+        (
+            m
+            for m in messages
+            if not m['request'] and m['call_id'] == request['call_id'] and header(m, 'cseq') == cseq
+            and m['status'] == status
+        ),
+        None,
+    )
 
 
 # ------------------------------------------------------------------------------
@@ -260,6 +278,56 @@ def main():
         ]
         check(not onward, f'the call of INVITE {invite["call_id"]} reaches client-a with no INVITE of its own')
     check(terminated > 0, 'at least one call of mcptt-server is answered over the session ("Unconfirmed")')
+
+    # TS 24.379 clause 6.3.2.2.6.3 (manual commencement over the session, PE-11): mcptt-part-1 offers mcptt-server's
+    # private call to client-a by re-INVITE in the session's dialog; client-a's 180 (Ringing) to it is forwarded to
+    # mcptt-server as a 180 (Ringing) to its INVITE (180 steps 1) to 3)), P-Asserted-Identity mcptt-part-1's PSI (the
+    # Request-URI of mcptt-server's INVITE), before the 200 (OK).
+    session_call_ids = {s['call_id'] for s in sessions}
+    manual = 0
+    for invite in initial:
+        reinvite = next(
+            (
+                m
+                for m in messages
+                if m['request']
+                and m['method'] == 'INVITE'
+                and m['call_id'] in session_call_ids
+                and 0 <= m['time'] - invite['time'] < 2
+            ),
+            None,
+        )
+        if reinvite is None:
+            continue
+        ringing = answer_to_status(messages, reinvite, 180)
+        if ringing is None:
+            continue
+        manual += 1
+        forwarded = answer_to_status(messages, invite, 180)
+        check(
+            forwarded is not None and forwarded['time'] >= ringing['time'],
+            f'TS 24.379 6.3.2.2.6.3 p2 3): client-a\'s 180 (Ringing) to re-INVITE {reinvite["call_id"]} is forwarded '
+            f'to mcptt-server\'s INVITE {invite["call_id"]}',
+        )
+        if forwarded is None:
+            continue
+        asserted = header(forwarded, 'p-asserted-identity')
+        check(
+            invite['target'].split(';')[0] in asserted,
+            f'TS 24.379 6.3.2.2.6.3 p2 2): the forwarded 180 asserts mcptt-part-1\'s PSI ({asserted})',
+        )
+        contact = header(forwarded, 'contact')
+        check(
+            'g.3gpp.mcptt' in contact and 'urn%3Aurn-7%3A3gpp-service.ims.icsi.mcptt' in contact.replace(':', '%3A'),
+            f'TS 24.379 6.3.2.2.6.3 p2 1): the forwarded 180 is generated as in clause 6.3.2.2.4.1, its Contact with '
+            f'g.3gpp.mcptt and the MCPTT ICSI ({contact})',
+        )
+        final = answer_to(invite)
+        check(
+            final is not None and final['time'] >= forwarded['time'],
+            f'the forwarded 180 to INVITE {invite["call_id"]} precedes its final response',
+        )
+    check(manual > 0, 'TS 24.379 6.3.2.2.6.3: at least one call over the session rings client-a by re-INVITE (PE-11)')
 
     # The media plane: call control on the session's control channel, floor control relayed with the right SSRC.
     packets = list(rtcp_app(args.capture))

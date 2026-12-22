@@ -1247,6 +1247,24 @@ void Reporter::position(const Point &point, std::uint64_t) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 13.3.4.1 and annex F.3.3 (TS 24.282 clause 17.3.4.1): entering or leaving the emergency state
+// switches between the emergency and the non-emergency triggers. Those now active only saw the positions of their
+// own state: what changed meanwhile (an area left or entered, the distance from the last reported position) fires
+// them now, as a trigger that is "still true" is reported. Without this, a move made just before the switch (the
+// position applied while the other triggers were active) would never be reported.
+void Reporter::set_emergency(bool emergency) {
+  if (emergency == emergency_) return;
+  emergency_ = emergency;
+  if (!configured_ || !position_) return;
+  evaluate_areas();
+  if (!reported_position_) return;
+  const double moved =
+      distance(reported_position_->lat(), reported_position_->lon(), position_->lat(), position_->lon());
+  for (const auto &entry : active())
+    if (entry.kind == Trigger::Kind::Distance && moved >= double(entry.amount)) fire(entry.id);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 annex F.3.3: a new serving radio identity (cell, tracking area, PLMN, MBMS SA, MBSFN area, 5G MBSFSA,
 // RAT); the any-change, enter and exit triggers of that dimension may fire.
 void Reporter::radio(Dimension dimension, const std::string &value, std::uint64_t) {

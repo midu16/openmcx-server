@@ -204,6 +204,15 @@ int main() {
             video_refused.client_id == client && video_refused.originated_by.empty(),
         "MCVideo receipt of an unauthorised alert cancellation with the emergency state cancellation");
 
+  // Clause 11.2.3.2 2) j) i) B): an authorised alert cancellation with an unauthorised emergency call cancellation
+  // while the group stays in the in-progress emergency state: <alert-ind> "false", <alert-ind-rcvd> "true",
+  // <emergency-ind> "true".
+  auto video_kept = sent_video(mcvideo_priority_receipt_info(request(false, false), group, alice, true, true));
+  common(video_kept, "MCVideo alert cancel, emergency kept");
+  check(video_kept.alert == false && video_kept.alert_received == true && video_kept.emergency == true &&
+            video_kept.client_id == client,
+        "MCVideo receipt of an authorised alert cancellation with an unauthorised emergency call cancellation");
+
   // TS 24.379 clause 12.1.3.2 1) b) vii) to ix): an unauthorised MCPTT alert cancellation with an authorised emergency
   // call cancellation, a call ongoing: <alert-ind> "true", <alert-ind-rcvd> "true", <emergency-ind> "false",
   // <mcptt-client-id>; no <emergency-ind-rcvd>.
@@ -217,6 +226,29 @@ int main() {
   auto video_imminent = sent_video(mcvideo_priority_receipt_info(request({}, {}, false), group, alice, true));
   check(video_imminent.imminent_peril == false && !video_imminent.alert && !video_imminent.alert_received,
         "MCVideo imminent peril state cancellation notification");
+
+  // How a priority indication in a call is told (priority_indication). TS 24.379 clause 10.1.1.4.7 step 6 c), d):
+  // emergency, new or further.
+  check(priority_indication(request(true, true), false, true, false, false) == PriorityIndication::new_state,
+        "new emergency state");
+  check(priority_indication(request(true, true), true, true, false, false) == PriorityIndication::additional,
+        "further emergency indication");
+  // TS 24.281 clauses 9.2.1.4.8 p3 1)a)i), 9.2.2.4.1.1 p2 14)b)i), 9.2.2.4.1.3 p2 2)b)i) (TS 24.379 clauses
+  // 10.1.1.4.8 1) a) i), 10.1.2.4.1.1 14) b) i), 10.1.2.4.1.3 2) b) i)): a further imminent peril indication while
+  // the group is in imminent peril: the MESSAGE to every other affiliated member.
+  check(priority_indication(request({}, {}, true), false, false, true, true) == PriorityIndication::additional,
+        "further imminent peril indication");
+  // Clause 9.2.1.4.8 p3 1) b) (10.1.1.4.8 1) b)): a new imminent peril state is a state change (re-INVITEs).
+  check(priority_indication(request({}, {}, true), false, false, false, true) == PriorityIndication::none,
+        "new imminent peril state");
+  // An imminent peril indication while the group is in emergency (clause 9.2.1.4.8 p3 1) applies only with the
+  // in-progress emergency state "false"), an imminent peril cancellation and no indication: none.
+  check(priority_indication(request({}, {}, true), true, true, false, false) == PriorityIndication::none,
+        "imminent peril indication in an emergency state");
+  check(priority_indication(request({}, {}, false), false, false, true, false) == PriorityIndication::none,
+        "imminent peril cancellation");
+  check(priority_indication(request({}, {}), false, false, true, true) == PriorityIndication::none,
+        "no priority indication");
 
   if (failures) {
     std::fprintf(stderr, "%d check(s) failed\n", failures);

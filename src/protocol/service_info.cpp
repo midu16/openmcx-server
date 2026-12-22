@@ -12,6 +12,8 @@
 
 #include "mcx/refer.hpp"
 
+#include <functional>
+
 namespace mcx {
 
 //------------------------------------------------------------------------------
@@ -183,6 +185,9 @@ std::string service_info_xml(const McpttInfo &info, const ServiceProfile &servic
     ext += "<transmission-state>" + xml_escape(info.floor_state) + "</transmission-state>";
   if (!info.participant_criteria.empty())
     ext += "<" + names.criteria + ">" + xml_escape(info.participant_criteria) + "</" + names.criteria + ">";
+  if (!info.adhoc_additional_information.empty())
+    ext += "<adhoc-additional-information>" + xml_escape(info.adhoc_additional_information) +
+           "</adhoc-additional-information>";
 
   // contentType in TS 24.379 annex F.1.2 and TS 24.281 annex F.1.2: the URI in <mcpttURI> or <mcvideoURI>.
   const auto uri = [&](const char *name, const std::string &value) {
@@ -192,6 +197,7 @@ std::string service_info_xml(const McpttInfo &info, const ServiceProfile &servic
   };
   uri("functional-alias-URI", info.functional_alias);
   uri("called-functional-alias-URI", info.called_functional_alias);
+  uri("connected-functional-alias-URI", info.connected_functional_alias);
   // TS 24.379 clause 6.3.3.1.26 5) c) ii), iii) (<partner-mcptt-id>, <primary-mcptt-id>) and TS 24.281 annex F.1.3
   // (<partner-mcvideo-id>, <primary-mcvideo-id>): the migrated user's IDs of an ad hoc group call redirection.
   const auto partner = "partner-" + names.prefix + "-id", primary = "primary-" + names.prefix + "-id";
@@ -320,7 +326,11 @@ std::string regroup_xml(const Regroup &regroup, const ServiceProfile &service) {
   if (regroup.action != "create" && regroup.action != "remove") invalid("unsupported regroup action");
   const bool create = regroup.action == "create";
   if (regroup.regroup_uri.empty() || (create && regroup.preconfigured_group.empty())) invalid("incomplete regroup");
-  if (!regroup.groups.empty() && !regroup.users.empty()) invalid("a regroup names groups or users, not both");
+  // TS 24.281 annex F.6.3 (TS 24.379 annex F.7.3): groups or users, "but not both", save in a group regroup's
+  // creation notice to a terminating participating function, which names the constituent groups and, in
+  // <users-for-regroup>, the members it serves (TS 24.281 clauses 21.2.4.1 and 21.2.4.3 steps 6) and 7), annex F.6.3
+  // 1)c)); the server checks the rule on the requests it takes (McServer::regroup_message, regroup_from_function).
+  if (!create && !regroup.groups.empty() && !regroup.users.empty()) invalid("a regroup names groups or users, not both");
   if (create && regroup.groups.empty() && regroup.users.empty()) invalid("a regroup names groups or users");
 
   // Every identity is a URI (TS 24.379 annex F.7.2: the group and user IDs and the regroup URI are anyURI).
@@ -385,9 +395,10 @@ Regroup parse_regroup(std::string_view xml, const ServiceProfile &service) {
   list("groups-for-regroup", "group", out.groups);
   list("users-for-regroup", "user", out.users);
 
-  // TS 24.379 annex F.7.3: groups or users, not both. A removal names neither (TS 24.379 clause 16.2.1.2 step 9,
-  // clause 16.2.2.5 step 3 e, clause 16.2.3.3), or the users it concerns (clause 16.2.3.2 step 6 f).
-  if (!out.groups.empty() && !out.users.empty()) invalid("a regroup names groups or users, not both");
+  // TS 24.379 annex F.7.3: groups or users, not both, save in a group regroup's creation notice to a terminating
+  // participating function (see regroup_xml). A removal names neither (TS 24.379 clause 16.2.1.2 step 9, clause
+  // 16.2.2.5 step 3 e, clause 16.2.3.3), or the users it concerns (clause 16.2.3.2 step 6 f).
+  if (!create && !out.groups.empty() && !out.users.empty()) invalid("a regroup names groups or users, not both");
   if (create && out.groups.empty() && out.users.empty()) invalid("a regroup names groups or users");
   return out;
 }
@@ -554,6 +565,8 @@ void parse_info_extensions(xmlNode *ext, const InfoNames &names, McpttInfo &out)
   }
   if (auto criteria = unique_child(ext, names.criteria.c_str(), info_ns, false))
     out.participant_criteria = scalar(criteria);
+  if (auto additional = unique_child(ext, "adhoc-additional-information", info_ns, false))
+    out.adhoc_additional_information = scalar(additional);
   parse_service_elements(ext, names, out);
   out.forwarding_immediate_list = forwarding_list(ext, "forwarding-immediate-list", info_ns);
   out.forwarding_other_list = forwarding_list(ext, "forwarding-other-list", info_ns);
@@ -575,6 +588,7 @@ void parse_info_extensions(xmlNode *ext, const InfoNames &names, McpttInfo &out)
     }
   out.functional_alias = ext_uri(ext, "functional-alias-URI", names);
   out.called_functional_alias = ext_uri(ext, "called-functional-alias-URI", names);
+  out.connected_functional_alias = ext_uri(ext, "connected-functional-alias-URI", names);
   out.call_to_functional_alias = ext_flag(ext, "call-to-functional-alias-ind", info_ns);
   out.emergency_alert_area = ext_flag(ext, "emergency-alert-area-ind", info_ns);
   out.group_geo_area = ext_flag(ext, "group-geo-area-ind", info_ns);
@@ -668,6 +682,33 @@ McpttInfo parse_service_info(std::string_view xml, const ServiceProfile &service
       }
   }
 
+  return out;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clauses 6.3.2.3.1 and 6.3.2.3.2: the <GKTP> elements of the <MKFC-GKTPs> of a service information
+// document, each an I_MESSAGE carrying an MKFC (TS 24.481 clause 7.7.2: hexBinary content). Annex F.1 has no place for
+// <MKFC-GKTPs>: it is looked for anywhere under the root (<mcvideo-Params> or its <anyExt>).
+std::vector<std::string> service_info_mkfc_gktps(std::string_view xml, const ServiceProfile &service) {
+  const InfoNames names(service);
+  auto doc = document(xml);
+  auto root = xmlDocGetRootElement(doc.get());
+  if (!is(root, names.root.c_str(), names.ns.c_str())) invalid("wrong MCPTT root namespace");
+  std::vector<std::string> out;
+  const auto local = [](xmlNode *node, const char *name) {
+    return node->type == XML_ELEMENT_NODE && xmlStrcmp(node->name, reinterpret_cast<const xmlChar *>(name)) == 0;
+  };
+  const std::function<void(xmlNode *)> walk = [&](xmlNode *node) {
+    for (auto child = node->children; child; child = child->next) {
+      if (local(child, "MKFC-GKTPs")) {
+        for (auto gktp = child->children; gktp; gktp = gktp->next)
+          if (local(gktp, "GKTP")) out.push_back(trim(text(gktp)));
+      } else if (child->type == XML_ELEMENT_NODE) {
+        walk(child);
+      }
+    }
+  };
+  walk(root);
   return out;
 }
 

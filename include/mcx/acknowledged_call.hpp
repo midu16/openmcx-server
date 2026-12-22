@@ -10,8 +10,11 @@
 // 6.3.3.3, TS 24.481 V19.3.0 (Rel-19) clause 7.2.4.2.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <initializer_list>
 #include <string_view>
+#include <vector>
 
 namespace mcx {
 
@@ -75,5 +78,24 @@ constexpr AcknowledgedDecision acknowledged_decision(const AcknowledgedSetup &se
 // TS 24.481 clause 7.2.4.2 u) and table 7.2.2-1: the action is "proceed" or "abandon"; any other value "is
 // interpreted as having the value specified by the abandon-action ABNF rule". An absent element is taken the same way.
 constexpr bool acknowledgement_abandons(std::string_view action) { return action != "proceed"; }
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.1.5.2.2 p7 2) (TS 24.379 clause 10.1.1.5.2.2 likewise): once every invited client has refused,
+// the non-controlling function selects "the highest prioritized cached reject response code as specified in IETF RFC
+// 3261": RFC 3261 section 16.7 step 6, a 6xx response if any, otherwise one of the lowest response class, within the
+// 4xx class 401, 407, 415, 420 and 484 first; a selected 503 becomes 500. 0 for no cached code (3xx to 6xx).
+inline int best_refusal_status(const std::vector<int> &codes) {
+  int best = 0;
+  const auto rank = [](int code) {
+    if (code >= 600) return 0; // 6xx first
+    const bool preferred = code == 401 || code == 407 || code == 415 || code == 420 || code == 484;
+    return (code / 100) * 2 - (preferred ? 1 : 0);
+  };
+  for (const int code : codes) {
+    if (code < 300 || code > 699) continue;
+    if (!best || rank(code) < rank(best) || (rank(code) == rank(best) && code < best)) best = code;
+  }
+  return best == 503 ? 500 : best;
+}
 
 } // namespace mcx

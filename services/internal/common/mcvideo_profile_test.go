@@ -33,7 +33,8 @@ func mcvideoConfig(cfg Config) Config {
 			"incoming_from": []any{"sip:bob.mcvideo@mcx.test"}, "emergency": true, "emergency_any": true, "ambient_remote": true},
 		"adhoc_call": map[string]any{"allow": true, "modify": true}, "regroup": true, "allow_revoke_transmit": true,
 		"allow_video_push_to_server": true, "remote_group_selection": []any{"sip:bob.mcvideo@mcx.test"}, "max_affiliations": 2,
-		"location": map[string]any{"request": true}, "functional_alias_query": true}
+		"location": map[string]any{"request": true}, "functional_alias_query": true,
+		"implicit_affiliations": []any{"sip:team@mcx.test"}}
 	cfg.Users[1].MCVideo = map[string]any{"private_call": PrivateCallPolicy{Allow: true, Callable: &no}}
 	cfg.Groups[0].MCVideo = &GroupMCVideo{Members: []string{"sip:alice.mcvideo@mcx.test", "sip:bob.mcvideo@mcx.test"}}
 	return cfg
@@ -67,6 +68,8 @@ func TestMCVideoProfileDocument(test *testing.T) {
 		"<PrivateCallOnNetwork><PrivateCallURI><uri-entry>sip:bob.mcvideo@mcx.test</uri-entry></PrivateCallURI><PrivateCallKMSURI><PrivateCallKMSURI><uri-entry>https://kms.mcx.test</uri-entry></PrivateCallKMSURI></PrivateCallKMSURI></PrivateCallOnNetwork>",
 		"<MCVideoGroupInfo><MCVideo-Group-ID><uri-entry>sip:team@mcx.test</uri-entry></MCVideo-Group-ID></MCVideoGroupInfo>",
 		"<MaxAffiliationsN2>2</MaxAffiliationsN2>",
+		// TS 24.281 clause 8.2.2.2.15.
+		"<ImplicitAffiliations><entry index=\"0\"><uri-entry>sip:team@mcx.test</uri-entry></entry></ImplicitAffiliations>",
 		`<allow-private-call xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0">true</allow-private-call>`,
 		`<allow-request-remote-initiated-ambient-viewing xmlns="urn:3gpp:ns:mcvideo:user-profile:1.0">true</allow-request-remote-initiated-ambient-viewing>`,
 		`<allow-video-push-to-server xmlns="urn:openmcx:ns:userProfile:1.0">true</allow-video-push-to-server>`,

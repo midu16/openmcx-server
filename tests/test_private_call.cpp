@@ -335,6 +335,31 @@ int main() {
           "Priv-Answer-Mode parameters not ignored");
     check(private_call_commencement_headers({alice, bob, "", ""}, false).empty(), "commencement mode invented");
 
+    // TS 24.379 and TS 24.281 clause 6.3.3.2.3.2 step 7: the Warning header fields received in the responses to the
+    // controlling function's INVITE go into the 200 (OK) to the originator: every one, once, whatever the case of the
+    // header field name.
+    std::vector<std::string> kept;
+    append_received_warnings(kept, {{"Warning", "399 probe-b \"probe warning\""}, {"Contact", "<sip:b@x>"}});
+    append_received_warnings(kept, {{"warning", "399 probe-b \"probe warning\""}, {"WARNING", "399 c \"other\""}});
+    append_received_warnings(kept, {{"Warning", ""}});
+    check(kept == std::vector<std::string>{"399 probe-b \"probe warning\"", "399 c \"other\""},
+          "received Warning header fields not kept once each");
+
+    // TS 24.281 clause 9.2.1.5.1 p3 2) and p5 2) (TS 24.379 clause 10.1.1.5.1): the Warnings are kept per invitee
+    // (the cache of its provisional responses); a refusing client's are removed, a value another invitee sent stays.
+    ReceivedWarnings per_invitee;
+    per_invitee.add("probe-b", {{"Warning", "399 probe-b \"refused\""}, {"Warning", "399 x \"shared\""}});
+    per_invitee.add("probe-n", {{"warning", "399 probe-n \"kept\""}, {"Warning", "399 x \"shared\""}});
+    per_invitee.add("probe-n", {{"Warning", "399 probe-n \"kept\""}});
+    check(per_invitee.values() ==
+              std::vector<std::string>{"399 probe-b \"refused\"", "399 x \"shared\"", "399 probe-n \"kept\""},
+          "received Warnings not kept per invitee in order, once each");
+    per_invitee.drop("probe-b");
+    check(per_invitee.values() == std::vector<std::string>{"399 probe-n \"kept\"", "399 x \"shared\""},
+          "a refusing client's Warnings not removed, or another invitee's lost");
+    per_invitee.drop("probe-n");
+    check(per_invitee.values().empty(), "Warnings left after every invitee refused");
+
     // TS 24.379 clause 6.3.3.1.2 step 11: the transfer and forwarding indications go on to the called user; the
     // private call service requests do not.
     const std::map<std::string, std::string> forwarded{{"call-forwarding-ind", "true"},
@@ -426,6 +451,11 @@ int main() {
       check(relay_callee_failure(false, status), "a private callee's decline or busy outcome not relayed");
     check(!relay_callee_failure(false, 403) && !relay_callee_failure(false, 500),
           "a private callee's other failure not mapped to 480");
+    // TS 24.379 clause 11.1.1.3.2 steps 7 to 9: a peer's terminating participating function refusing the called user.
+    // req 24.379:11.1.1.3.2/p3/7)
+    for (const int status : {403, 404})
+      check(relay_callee_failure(false, status, true), "a peer's terminating participating function refusal not relayed");
+    check(!relay_callee_failure(false, 500, true), "a peer's server error relayed");
   }
   // The callee's failure response MIME bodies relayed to the caller (relayed_failure_parts).
   {

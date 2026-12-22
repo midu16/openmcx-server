@@ -120,9 +120,25 @@ void policy_duration(Json &group, const char *policy, const char *key, const std
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 and TS 24.281 clause 6.3.3.5.1: without the maximum duration element in the group document (and without
+// the duration in the policy) the controlling function does not start TNG3; the part of a prearranged group says so
+// with "no_maximum_duration" (McServer::group_call_policy), so that the server's default does not stand for it.
+void maximum_duration_absent(Json &part, std::initializer_list<std::string> elements) {
+  for (const auto &element : elements)
+    if (!element.empty()) return;
+  if (const auto policy = part.find("call_policy");
+      policy != part.end() && policy->is_object() && policy->contains("maximum_duration_ms"))
+    return;
+  part["no_maximum_duration"] = true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.481 clause 7.2.8: the hang timer and the time limits of the in-progress emergency and imminent peril states.
 void timers(Json &group, xmlNode *list_service) {
   policy_duration(group, "call_policy", "inactivity_timeout_ms", value(list_service, "on-network-hang-timer"));
+  // TS 24.581 table 11.1.3-1: T5 (Reception Inactivity) of an MCVideo group call.
+  policy_duration(group, "call_policy", "reception_inactivity_timeout_ms",
+                  value(list_service, "on-network-reception-hang-timer"));
   policy_duration(group, "priority_policy", "emergency_timeout_ms",
                   value(list_service, "on-network-in-progress-emergency-state-cancellation-timeout"));
   policy_duration(group, "priority_policy", "imminent_timeout_ms",
@@ -211,6 +227,7 @@ void service_parts(Json &group, xmlNode *list_service, const std::vector<xmlNode
   const auto supports = [&](const char *service) { return enablers.contains(std::string(icsi_root) + service); };
 
   Json video{{"members", Json::array()}}, data{{"members", Json::array()}};
+  std::vector<std::string> video_receive_only;
   for (auto entry : entries) {
     if (auto id = child(entry, "mcdata-mcdata-id"); id && !attr(id, "uri").empty())
       add_to(data["members"], attr(id, "uri"));
@@ -219,6 +236,9 @@ void service_parts(Json &group, xmlNode *list_service, const std::vector<xmlNode
     auto &listed = video["members"];
     if (id.empty() || std::find(listed.begin(), listed.end(), id) != listed.end()) continue;
     listed.push_back(id);
+    // TS 24.581 clauses 6.3.4.3.3 step 1b and 6.3.4.4.7A step 1b: <on-network-recvonly> makes the member's MCVideo ID
+    // receive only (its Transmission Requests rejected with cause #5).
+    if (child(entry, "on-network-recvonly")) video_receive_only.push_back(id);
     if (const auto priority = count(entry, "user-priority")) video["user_priorities"][id] = priority;
     if (const auto priority = count(entry, "user-reception-priority"))
       video["user_reception_priorities"][id] = priority;
@@ -238,6 +258,9 @@ void service_parts(Json &group, xmlNode *list_service, const std::vector<xmlNode
     if (flag(list_service, "preconfigured-group-use-only").value_or(false)) video["preconfigured_use_only"] = true;
     group["mcvideo"] = std::move(video);
   }
+  if (group.contains("mcvideo"))
+    for (const auto &id : video_receive_only)
+      add_to_policy(group["mcvideo"], "priority_policy", "receive_only_users", id);
   const auto sds = flag(list_service, "mcdata-allow-short-data-service");
   const auto fd = flag(list_service, "mcdata-allow-file-distribution");
   if (group.contains("mcdata") || !(supports("mcdata") || supports("mcdata.sds") || supports("mcdata.fd") ||
@@ -475,6 +498,16 @@ Json parse_group_document(std::string_view xml) {
   policy_duration(group, "call_policy", "maximum_duration_ms", value(list_service, "on-network-maximum-duration"),
                   default_maximum_duration_ms);
   timers(group, list_service);
+  // TS 24.379 and TS 24.281 clause 6.3.3.5.1: a prearranged group's document without the maximum duration (TS 24.481
+  // clause 7.2.7 requires it, but another GMS may leave it out); a chat group without it has no TNG3 anyway. For the
+  // MCVideo part <mcvideo-on-network-maximum-duration> (TS 24.481 clause 7.2.8), or <on-network-maximum-duration>,
+  // which TS 24.281 clause 6.3.3.5.1 names.
+  if (group.value("type", std::string{}) != "chat") {
+    maximum_duration_absent(group, {value(list_service, "on-network-maximum-duration")});
+    if (group.contains("mcvideo"))
+      maximum_duration_absent(group["mcvideo"], {value(list_service, "mcvideo-on-network-maximum-duration"),
+                                                 value(list_service, "on-network-maximum-duration")});
+  }
   acknowledgement(group, list_service, entries);
   return group;
 }

@@ -63,8 +63,12 @@ GroupDynamicData McServer::group_dynamic_data(const std::string &group) const {
   if (const auto found = priorities_.find(group); found != priorities_.end()) {
     const auto &state = found->second;
     if (state.emergency || state.imminent) data.status = state.emergency ? 0 : 1;
+    // TS 24.281 clause 8.2.2.3.2 item 2: the user that last changed the status.
     const auto &setters = state.emergency ? state.emergency_users : state.imminent_users;
-    if (data.status && !setters.empty()) data.status_changer = *setters.begin();
+    if (data.status && setters.contains(state.status_by))
+      data.status_changer = state.status_by;
+    else if (data.status && !setters.empty())
+      data.status_changer = *setters.begin();
   }
   return data;
 }

@@ -22,6 +22,7 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 	no := false
 	user := User{MCPTTID: "sip:a@mcx.test", MCID: "sip:a.mc@mcx.test", SIPURI: "sip:a@mcx.test", ClientID: "urn:uuid:1",
 		Groups: []string{"sip:ops@mcx.test", "sip:fire@mcx.test"}, MaxAffiliations: 3,
+		ImplicitAffiliations:    []string{"sip:ops@mcx.test"},
 		FunctionalAliasTakeover: true, FunctionalAliasQuery: true, LocationWhenTalking: true, TriggerRemoteFloorRequest: true, MCDataID: "sip:a.data@mcx.test",
 		RemoteGroupSelection: []string{"sip:b@mcx.test", "sip:c@mcx.test"},
 		PrivateCall: &PrivateCallPolicy{Allow: true, AutomaticCommencement: true, Targets: []string{"sip:b@mcx.test"},
@@ -43,6 +44,11 @@ func TestApplyProfileRoundTrip(test *testing.T) {
 		ClientID: user.ClientID, MCDataID: user.MCDataID}, doc)))
 	if string(again) != string(rendered) {
 		test.Fatalf("read back differs\n got %s\nwant %s", again, rendered)
+	}
+	// TS 24.379 clause 9.2.2.2.15: <ImplicitAffiliations> in <OnNetwork>, rendered and read back.
+	if back := applyProfile(User{}, doc); !strings.Contains(string(rendered), "<ImplicitAffiliations>") ||
+		!slices.Equal(back.ImplicitAffiliations, []string{"sip:ops@mcx.test"}) {
+		test.Fatalf("implicit affiliations not rendered or read back: %v", back.ImplicitAffiliations)
 	}
 	// TS 24.484 clause 8.3.2.7: <MaxSimultaneousCallsN6>, the rights to override transmission, to recommend an affiliation
 	// and to create aliases, and a denied protection, which only "false" denies.

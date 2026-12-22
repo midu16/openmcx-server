@@ -17,6 +17,10 @@
 namespace mcx {
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.5.6.4: media in 'U: pending Floor Revoke' is still forwarded; clause 6.3.5.7.2: media of a
+// participant without permission ('U: not permitted but sends media') is not forwarded, the Floor Revoke repeated
+// on T8. TS 24.380 clause 13.3.4 step 1: protected media (SRTP under a key this server does not hold) is forwarded
+// as received, without decrypting the payload.
 // TS 24.380 clauses 6.3.4.4.5 and 6.3.5.5.6: RTP media from the floor participant in 'U: permitted' is
 // forwarded to the other participants; media from any other participant is dropped and revoked (clauses 6.3.5.3.8
 // and 6.3.5.4.6).
@@ -36,7 +40,11 @@ void McServer::audio_packet(Leg &leg, const Datagram &datagram) {
   if (leg.latch.enabled &&
       media_keepalive(leg, LatchStream::media, datagram, leg.remote->payload_type, open ? leg.remote->audio_ssrc : 0))
     return;
-  if (!open && session->arbitrator->owner() != leg.user) {
+  // TS 24.380 clause 6.3.6.3.5: RTP media of the overriding participant of the 'dual floor control operation' is
+  // forwarded as well (clause 6.3.5.5.7 step 2); clause 6.3.6.3.8 step 1: not once it started to disconnect.
+  const bool overriding = !open && session->dual && session->dual->participant == leg.user && leg.dual_overriding &&
+                          !releasing_here(leg);
+  if (!open && !session->arbitrator->is_talker(leg.user) && !overriding) {
     status_["media_dropped"] = status_.value("media_dropped", 0u) + 1;
     if (datagram.bytes.size() > 12 && source == LatchVerdict::peer) unpermitted_media(leg); // RTP media with payload
     return;
@@ -55,7 +63,10 @@ void McServer::audio_packet(Leg &leg, const Datagram &datagram) {
   }
   latch_source(leg, LatchStream::media, datagram);
   session->last_media = monotonic_ms();
-  if (!open) session->arbitrator->media_received(leg.user, session->last_media);
+  if (overriding)
+    dual_media(leg);
+  else if (!open)
+    session->arbitrator->media_received(leg.user, session->last_media);
   if (leg.floor_retries) leg.floor_retries->cancel(FloorType::Granted);
   // TS 24.380 clause 10.2.3.5: the participants listening to the conversation's MBMS subchannel share one copy sent
   // over it; the others get theirs by unicast (its NOTE).
@@ -64,7 +75,7 @@ void McServer::audio_packet(Leg &leg, const Datagram &datagram) {
   if (leg.local.protected_media) {
     if (datagram.bytes.size() < 40) throw std::runtime_error("truncated protected media");
     for (auto &[id, dst] : legs_) {
-      if (dst.get() == &leg || dst->session != session || !eligible(*dst, true)) continue;
+      if (dst.get() == &leg || dst->session != session || !eligible(*dst, true) || !media_reaches(leg, *dst)) continue;
       if (!dst->local.protected_media || dst->remote->payload_type != leg.remote->payload_type ||
           dst->remote->octet_aligned != leg.remote->octet_aligned)
         throw std::runtime_error("protected media profile mismatch");
@@ -82,7 +93,7 @@ void McServer::audio_packet(Leg &leg, const Datagram &datagram) {
   const auto payload = packet.payload;
   (void)unpack_amr_wb(payload, leg.remote->octet_aligned); // malformed speech is refused even with no receiver
   for (auto &[id, dst] : legs_) {
-    if (dst.get() == &leg || dst->session != session || !eligible(*dst, true)) continue;
+    if (dst.get() == &leg || dst->session != session || !eligible(*dst, true) || !media_reaches(leg, *dst)) continue;
     if (subchannel && multicast_leg(*dst)) {
       if (std::exchange(multicast_sent, true)) continue;
       packet.payload_type = mbms_->payload_type;
@@ -239,7 +250,9 @@ void McServer::unpermitted_media(Leg &leg) {
     leg.unpermitted_media_ms = now;
     return;
   }
-  if (!leg.session->arbitrator->owner() && !leg.released_floor) return;
+  // TS 24.380 clause 6.3.5.3.8 (in 'U: not permitted and Floor Idle', the floor idle) and clause 6.3.5.4.x (another
+  // participant has the floor): a Floor Revoke with cause #3 either way. Not while the floor is being initialised.
+  if (leg.session->arbitrator->state() == FloorState::Initialising) return;
   leg.sends_without_permission = true;
   leg.unpermitted_revoke_ms = leg.unpermitted_media_ms = now;
   send_notice(leg, {FloorNoticeKind::Revoke, leg.user, leg.user, 3});

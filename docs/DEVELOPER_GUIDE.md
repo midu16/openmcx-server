@@ -482,7 +482,8 @@ its service hooks (`src/mcvideo/mcvideo_server.hpp`):
   SSRCs, a taken floor becomes a Media Transmission Notification (`transmission_notification`) whose Reception
   Mode is automatic in broadcast, emergency and imminent peril calls and without `reception_control`, manual
   otherwise (TS 24.581 clause 6.3.6.3.3); with manual reception the leg receives video only once it accepts, and
-  so on.
+  so on. The reception control machines (`ReceptionControl`, `src/mcvideo/reception_control.cpp`) decide which legs
+  `video_packet` sends the video to (`forwards_video`: 'U: permitted to receive' and the SSRC in the Active SSRC List).
 - `service_media_packets` reads the leg's video and `video_packet` (`src/mcvideo/video_media.cpp`) relays the
   transmitting participant's video to the receiving legs.
 - `service_invite` handles video push to and pull from the server (`server_video_invite`,
@@ -506,7 +507,7 @@ TS 24.380 clause 7; TS 24.581 clause 7) are outside this build.
 | Floor participant: 'U: has no permission', 'U: pending Request', 'U: has permission', 'U: pending Release', 'U: queued' | TS 24.380 clause 6.2.4 | `FloorParticipantTimers`, `FloorParticipantState` in `include/mcx/floor.hpp` | The client side, in the shared library; not used by the server programs; tested in `tests/test_floor.cpp` |
 | Transmission control server, general: 'G: Transmit Idle', 'G: Transmit Taken', 'G: pending Transmission Revoke' | TS 24.581 clause 6.3.4 | the same `FloorArbitrator` (`McServer::make_media_control`, `src/server/service_info.cpp`) | TS 24.581 clause 6.3.4 follows TS 24.380 clause 6.3.4, so one arbitrator serves both; `FloorState::Idle` is 'G: Transmit Idle' and so on. Timers from the `mcvideo` configuration block (`floor_options`) |
 | Transmission control server towards the participant: 'U: not permitted and Transmit Idle', 'U: not permitted and transmit taken', 'U: permitted', 'U: pending Transmit Revoke' | TS 24.581 clause 6.3.5 | `McvideoServer::transmission_packet`, `send_transmission_notice` (`src/mcvideo/transmission_control.cpp`) | As for MCPTT. Transmission control messages are sent without the acknowledgement bit |
-| Reception control: 'Gr: Reception Idle', 'Gr: Reception accepted'; 'U: not permitted to receive', 'U: permitted to receive' | TS 24.581 clauses 6.3.6 and 6.3.7 | `Leg::receiving`, `McvideoServer::reception_control()`, Receive Media Request and Reception End Request in `transmission_packet` | Enabled by `reception_control` in the `mcvideo` block; a boolean per leg, no general reception state |
+| Reception control: 'Start-stop', 'Gr: Reception Idle', 'Gr: Reception accepted', 'Releasing'; 'U: not permitted to receive', 'U: permitted to receive' | TS 24.581 clauses 6.3.6 and 6.3.7 | `ReceptionControl` (`src/mcvideo/reception_control.cpp`), one per call in `McvideoServer::reception_` (`src/mcvideo/reception.cpp`); fed by `transmission_packet`, `transmission_notification` and `end_notify` | Manual reception when `reception_control` is on in the `mcvideo` block. T5 (Reception Inactivity) from the group's `<on-network-reception-hang-timer>`, the service configuration's `<reception-hang-time>` (private calls) or `reception_inactivity_ms` (30 s), the call released on expiry unless `reception_inactivity_release` is false; C9's upper limit from `<MaxSimultaneousVideoStreams>` (`max_video_streams`, 4). Each state change is the event `reception_state`. T6, C6, C7, T11 and C11 are not kept |
 | Transmission participant and reception participant | TS 24.581 clauses 6.2.4 and 6.2.5 | none in this repository's servers | Client side |
 | Controlling function: in-progress emergency and imminent peril state of a group, emergency alerts | TS 24.379 clauses 4.6 and 6.3.3.1 (TS 24.281 likewise) | `McServer::PriorityState` (`src/server/server.hpp`): `emergency`, `imminent`, `emergency_users`, `imminent_users`, `alerts`, `alert_locations`, `emergency_deadline` (TNG2); per group in `priorities_`, per private or ad hoc call in `Session::priority` | Procedures with state flags, not a formal machine. `apply_priority` changes it, `expire_emergency_states` ends the emergency state at TNG2 (clause 6.3.3.1.16), `priority_fanout` tells the members, `priority_name` gives `emergency`, `imminent` or `normal` |
 | Client priority states: MEGC, MEG, MIGC, MIG, MEA, MEPC, MEPP, MPEA (MCPTT); MVEGC, MVEG, ... (MCVideo); MDEGC, MDEG, MDIG, MDEA, ... (MCData) | TS 24.379 clause 6.2.8, TS 24.281 and TS 24.282 likewise | none in the servers | Client side. The MCData server keeps `GroupPriority` (`src/mcdata/data_server.hpp`), the group state that the clients' MDEG and MDIG mirror |
@@ -704,7 +705,9 @@ then reads:
 - The service block, named after the service (`mcptt`, `mcvideo`): `service_uri` (the PSI), `role`, `servers` (the
   peers with their SPKs), `controller`, `group_controllers`, `participating_servers` (a server that controls calls:
   {MC service ID: peer} for users served by peers, TS 24.379 clause 10.1.1.4.1.1 NOTE 4),
-  `functional_alias_controller`, `max_talk_ms`,
+  `functional_alias_controller`, `regroup_controllers` (peers tried in turn when the controlling function of a
+  regroup's preconfigured group answers a creation 480, TS 24.379 / TS 24.281 clauses 16.2.2.2 / 21.2.2.2 p2),
+  `max_talk_ms`,
   `call_policy`, `private_call`, `adhoc_call`, `floor_ack`, `document_poll_ms`, `configuration_poll_ms`, and for
   MCVideo the `floor_*` timer settings and `reception_control`. A participating server without `controller`, or a
   controller that is not a configured peer, refuses to start.
@@ -731,6 +734,14 @@ then reads:
   session (`McpttServer::grant_implicit_in_answer`, `implicit_grant_in_answer` in `src/server/implicit_floor.hpp`):
   the request is processed as the 200 (OK) is sent, the other participants get Floor Taken, and no Floor Granted is
   sent (`Leg::granted_by_answer`). `false` grants by Floor Granted once the leg is active.
+- `<service>.overload` (default: no limits): the optional rejection of step 1 of the procedures of a new request
+  (TS 24.379 clauses 10.1.1.3.2, 13.2.2A, 16.2.3.1, 17.3.2.1.2 and the others: "may reject ... with a SIP 500 (Server
+  Internal Error) response" and "may include a Retry-After"). `max_sessions`: with that many calls (and relayed calls)
+  up, a new INVITE or a REFER starting a call is refused (lack of resources); `max_requests_per_s`: with that many new
+  requests (INVITE outside a dialog, REFER, MESSAGE outside a dialog) accepted in the last second, the next is refused
+  (risk of congestion); `retry_after_s`: the Retry-After of these refusals and of the media port exhaustion (else
+  `media.capacity_retry_after_s`). In-dialog requests, a REFER "BYE", REGISTER, PUBLISH and SUBSCRIBE are never refused
+  (`McServer::overload_check`, `mcx::overloaded` in `src/server/request_values.hpp`).
 - `mcptt.adhoc_call.auto_commencement` (default `false`): the local policy of TS 24.379 clause 17.3.2.1.2 step 7 ii;
   `true` sends `Answer-Mode: Auto` (or the Connect of automatic commencement over a pre-established session) to
   every invitee of an MCPTT ad hoc group call served here, whatever its Answer-Mode Indication

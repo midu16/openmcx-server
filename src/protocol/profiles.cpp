@@ -619,6 +619,7 @@ ServiceAdhoc parse_service_adhoc(std::string_view xml) {
     const auto allow = scalar(unique_child(adhoc, allow_name, ns));
     if (allow != "true" && allow != "false" && allow != "1" && allow != "0")
       invalid(invalid_value);
+    out.present = true;
     out.supported = allow == "true" || allow == "1";
     if (auto max = unique_child(adhoc, "max-no-participants", ns, false))
       out.max_participants = number(scalar(max), 65535);
@@ -740,6 +741,14 @@ ServiceCallSettings parse_service_call_settings(std::string_view xml) {
   auto doc = document(xml);
   const auto [on, ns] = service_on_network(doc.get());
   ServiceCallSettings out;
+  // TS 24.581 clause 14.3.3 step 2.a.iii: the <num-levels-priority-hierarchy> of the MCVideo service configuration
+  // document, which TS 24.484 clause 9.4.2.3 has only in <off-network>; absent, the server's own value stands.
+  if (ns == service_config_namespaces[1]) {
+    const auto params = unique_child(xmlDocGetRootElement(doc.get()), "service-configuration-params", ns);
+    if (const auto off = unique_child(params, "off-network", ns, false))
+      if (const auto levels = unique_child(off, "num-levels-priority-hierarchy", ns, false))
+        out.priority_levels = number(scalar(levels), 256);
+  }
   if (!on) return out;
   const auto duration = [ns](xmlNode *parent, const char *name) -> std::optional<std::uint64_t> {
     auto element = parent ? unique_child(parent, name, ns, false) : nullptr;
@@ -766,7 +775,8 @@ ServiceCallSettings parse_service_call_settings(std::string_view xml) {
                                                                   {"T104-receive-media-release", "t104"}};
   static const std::pair<const char *, const char *> durations[] = {{"T2-transmission-idle", "t2"},
                                                                     {"T3-transmission-revoke", "t3"},
-                                                                    {"T4-transmission-granted", "t4"}};
+                                                                    {"T4-transmission-granted", "t4"},
+                                                                    {"reception-hang-time", "t5"}};
   static const std::pair<const char *, const char *> counters[] = {{"C2-transmission-idle", "c2"},
                                                                    {"C4-transmission-granted", "c4"}};
   static const std::pair<const char *, const char *> mbms_durations[] = {

@@ -134,6 +134,11 @@ type mcvideoOnNetwork struct {
 	Index             string             `xml:"index,attr"`
 	GroupInfo         []mcvideoGroupInfo `xml:"MCVideoGroupInfo"`
 	MaxAffiliationsN2 int                `xml:"MaxAffiliationsN2,omitempty"`
+	// <ImplicitAffiliations> (TS 24.281 clause 8.2.2.2.15).
+	ImplicitAffiliations *profileEntryList `xml:"ImplicitAffiliations,omitempty"`
+	// Item 9 e: <MaxSimultaneousVideoStreams>, the upper limit of the server's counter C9 (Reception Active, TS 24.581
+	// table 11.2.3-1).
+	MaxVideoStreams int `xml:"MaxSimultaneousVideoStreams,omitempty"`
 	// Item 9 f: <PrivateEmergencyAlert> with its <entry> (TS 24.281 clause 6.2.8.3.1.3 2)).
 	PrivateAlert    *profileAlert           `xml:"PrivateEmergencyAlert,omitempty"`
 	RemoteSelection *profileEntryList       `xml:"RemoteGroupSelectionURIList,omitempty"`
@@ -190,6 +195,10 @@ type mcvideoRights struct {
 	AllowVideoPushToServer   bool               `json:"allow_video_push_to_server,omitempty"`
 	AllowVideoPullFromServer bool               `json:"allow_video_pull_from_server,omitempty"`
 	MaxAffiliations          int                `json:"max_affiliations,omitempty"`
+	MaxVideoStreams          int                `json:"max_video_streams,omitempty"`
+	// <ImplicitAffiliations> in <OnNetwork> (TS 24.484 clause 9.3.2.1, TS 24.281 clause 8.2.2.2.15): the groups the user
+	// is affiliated to after service authorisation (TS 24.281 clauses 7.3.3 and 7.3.4 step 13).
+	ImplicitAffiliations []string `json:"implicit_affiliations,omitempty"`
 	// <allow-request-affiliated-groups> and <allow-request-to-affiliate-other-users> (TS 24.484 clause 9.3.2.7).
 	RequestAffiliatedGroups bool `json:"request_affiliated_groups,omitempty"`
 	AffiliateOthers         bool `json:"affiliate_others,omitempty"`
@@ -320,7 +329,7 @@ func (svc *service) mcvideoProfileXML(user User) (mcvideoProfileXML, error) {
 	}
 	doc.Common.AnyExt = &locationURIExt{LocationURI: svc.locationDocumentURI(user.MCVideoID, user.profileIndex())}
 	ext := &mcvideoProfileExtension{}
-	on := &mcvideoOnNetwork{Index: "0", MaxAffiliationsN2: rights.MaxAffiliations}
+	on := &mcvideoOnNetwork{Index: "0", MaxAffiliationsN2: rights.MaxAffiliations, MaxVideoStreams: rights.MaxVideoStreams}
 	if svc.cfg.AdminAccounts != nil {
 		// Admin mode: MCX Admin, which writes the GMS's groups, names them (slice D4).
 		for _, id := range user.MCVideoGroups {
@@ -377,8 +386,9 @@ func (svc *service) mcvideoProfileXML(user User) (mcvideoProfileXML, error) {
 		}
 		on.AnyExt.FunctionalAliasList = aliases
 	}
-	if len(on.GroupInfo) > 0 || on.MaxAffiliationsN2 > 0 || on.RemoteSelection != nil || on.AnyExt != nil ||
-		on.PrivateAlert != nil {
+	on.ImplicitAffiliations = newProfileEntryList(rights.ImplicitAffiliations)
+	if len(on.GroupInfo) > 0 || on.MaxAffiliationsN2 > 0 || on.MaxVideoStreams > 0 || on.RemoteSelection != nil || on.AnyExt != nil ||
+		on.PrivateAlert != nil || on.ImplicitAffiliations != nil {
 		doc.OnNetwork = on
 	}
 	if ext.EmergencyRecipients != nil || ext.NotCallable {
@@ -504,6 +514,11 @@ func (doc mcvideoProfileXML) rights() mcvideoRights {
 	}
 	if on := doc.OnNetwork; on != nil {
 		rights.MaxAffiliations = profileLimit(on.MaxAffiliationsN2)
+		rights.MaxVideoStreams = on.MaxVideoStreams
+		rights.ImplicitAffiliations = nil
+		if on.ImplicitAffiliations != nil {
+			rights.ImplicitAffiliations = on.ImplicitAffiliations.uris()
+		}
 		if on.RemoteSelection != nil {
 			for _, entry := range on.RemoteSelection.Entries {
 				rights.RemoteGroupSelection = append(rights.RemoteGroupSelection, entry.URI)

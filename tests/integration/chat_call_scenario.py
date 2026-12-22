@@ -379,13 +379,14 @@ def main():
 
         # CH-15 implicit affiliation (TS 24.379 clauses 9.2.2.3.6 to 9.2.2.3.8): an
         # unaffiliated member joining a chat group is affiliated by the server;
-        # a normal call is still refused with 120, and a rejected join undoes it.
+        # a normal call is refused, by the group document's type check (clause 6.3.5.2 step 5,
+        # 404/118) before the affiliation check, and a rejected join undoes it.
         command('client-d', 'deaffiliate')
         wait('CH-15 client d deaffiliated', lambda: not status('client-d').get('affiliated'))
         command('client-d', 'call force')
         wait(
-            'CH-15 unaffiliated normal call rejected with 403 warning 120',
-            rejected('client-d', 403, '120 user is not affiliated to this group'),
+            'CH-15 unaffiliated normal call rejected with 404 warning 118',
+            rejected('client-d', 404, '118 the group identity indicated in the request is a chat group'),
         )
         command('client-d', 'chat')
         wait('CH-15 unaffiliated chat join is accepted', lambda: chat_active(['client-d']))

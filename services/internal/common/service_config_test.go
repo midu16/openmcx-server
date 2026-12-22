@@ -218,6 +218,18 @@ func TestServiceConfigurationValidation(test *testing.T) {
 	if err := (ServiceConfiguration{MCPTT: &MCPTTServiceConfiguration{MaxImmediateForwardings: -1}}).Validate(); err == nil {
 		test.Fatal("a negative <max-immediate-forwardings> was accepted")
 	}
+	// TS 24.484 clauses 8.4.2.3 and 9.4.2.3 priorityhierarchyType: 4 to 256.
+	for _, levels := range []int{3, 257, -1} {
+		if err := (ServiceConfiguration{MCVideo: &MCVideoServiceConfiguration{NumLevelsPriorityHierarchy: levels}}).Validate(); err == nil {
+			test.Fatalf("<num-levels-priority-hierarchy> %d accepted", levels)
+		}
+		if err := (ServiceConfiguration{MCPTT: &MCPTTServiceConfiguration{NumLevelsPriorityHierarchy: levels}}).Validate(); err == nil {
+			test.Fatalf("MCPTT <num-levels-priority-hierarchy> %d accepted", levels)
+		}
+	}
+	if err := (ServiceConfiguration{MCVideo: &MCVideoServiceConfiguration{NumLevelsPriorityHierarchy: 256}}).Validate(); err != nil {
+		test.Fatal(err)
+	}
 	// TS 24.484 clause 8.4.2.1 item 13 c): <max-immediate-forwardings> is a positiveInteger, 1 when not set.
 	if got := (ServiceConfiguration{}).mcptt().MaxImmediateForwardings; got != 1 {
 		test.Fatalf("default <max-immediate-forwardings> %d", got)
@@ -255,6 +267,16 @@ func TestServiceConfigurationProtection(test *testing.T) {
 			[]string{"<on-network><signalling-protection><confidentiality-protection>false</confidentiality-protection></signalling-protection>" +
 				"<protection-between-mcvideo-servers><allow-transmission-control-protection>false</allow-transmission-control-protection></protection-between-mcvideo-servers>"},
 			[]string{"<integrity-protection>", "<allow-signalling-protection>"}},
+		// TS 24.581 clause 14.3.3 step 2.a.iii and TS 24.380 clause 14.3.3: <num-levels-priority-hierarchy>, in
+		// <off-network> for MCVideo (TS 24.484 clause 9.4.2.3, its only place) and first in <on-network> for MCPTT.
+		{"mcvideo levels", ServiceConfiguration{MCVideo: &MCVideoServiceConfiguration{NumLevelsPriorityHierarchy: 6}},
+			"org.3gpp.mcvideo.service-config", mcvideoServiceConfigSchema,
+			[]string{"</on-network><off-network><num-levels-priority-hierarchy>6</num-levels-priority-hierarchy></off-network>"}, nil},
+		{"mcvideo no levels", ServiceConfiguration{}, "org.3gpp.mcvideo.service-config", mcvideoServiceConfigSchema, nil,
+			[]string{"off-network", "num-levels-priority-hierarchy"}},
+		{"mcptt levels", ServiceConfiguration{MCPTT: &MCPTTServiceConfiguration{NumLevelsPriorityHierarchy: 8}},
+			"org.3gpp.mcptt.service-config", mcpttServiceConfigSchema,
+			[]string{"<on-network><num-levels-priority-hierarchy>8</num-levels-priority-hierarchy><transmit-time>"}, nil},
 		{"mcdata", ServiceConfiguration{MCData: &MCDataServiceConfiguration{
 			SignallingProtection:     &SignallingProtection{Integrity: &on},
 			ProtectionBetweenServers: &MCDataServerProtection{AllowSignalling: &off}}},

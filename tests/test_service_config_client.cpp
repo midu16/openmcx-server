@@ -146,6 +146,35 @@ void CallSettings() {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.581 14.3.3 p1 2.a.iii.: the <num-levels-priority-hierarchy> of the MCVideo document, which the clause 9.4.2.3
+// schema has only in <off-network>, bounds the "mc_priority" of the answer (call_settings priority_levels).
+// TS 24.281 22.4.2.2 p2 5): whether ad hoc group calls are supported is the document's <allow-adhoc-group-call-support>
+// (with <max-no-participants>) when it has <adhoc-group-call>; without it the server's own setting stands (no
+// "adhoc_call").
+void VideoLevelsAndAdhocSupport() {
+  const auto xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><service-configuration-info xmlns=\"urn:3gpp:ns:"
+                   "mcvideoServiceConfig:1.0\"><service-configuration-params domain=\"example.org\"><on-network>" +
+                   priorities() +
+                   "<anyExt><adhoc-group-call><allow-adhoc-group-call-support>false</allow-adhoc-group-call-support>"
+                   "<max-no-participants>4</max-no-participants></adhoc-group-call></anyExt></on-network><off-network>"
+                   "<num-levels-priority-hierarchy>6</num-levels-priority-hierarchy></off-network>"
+                   "</service-configuration-params></service-configuration-info>";
+  const auto values = service_config_values(xml, mcvideo_service);
+  assert(values.at("call_settings").at("priority_levels") == 6);
+  assert((values.at("adhoc_call") == Json{{"enabled", false}, {"max_participants", 4}}));
+  const auto bare = service_config_values(document("mcvideo", priorities()), mcvideo_service);
+  assert(!bare.contains("adhoc_call") && !bare.at("call_settings").contains("priority_levels"));
+  // The MCPTT document: the element of <on-network> only (an <off-network> one is the off-network value).
+  const auto supported = service_config_values(
+      document("mcptt", "<fc-timers-counters/>" + priorities() +
+                            "<anyExt><adhoc-group-call><allow-adhoc-group-call-support>true"
+                            "</allow-adhoc-group-call-support><max-no-participants>9</max-no-participants>"
+                            "</adhoc-group-call></anyExt>"),
+      mcptt_service);
+  assert((supported.at("adhoc_call") == Json{{"enabled", true}, {"max_participants", 9}}));
+}
+
+//------------------------------------------------------------------------------
 // TS 24.484 clause 8.4.2.7 p6 13), 21), 27) and 29) and clause 9.4.2.7 p6 18)i): the floor control server applies the
 // <fc-timers-counters> of the MCPTT document and the T4 and C4 of the MCVideo document (TS 24.380 clauses 6.3.4.5.5,
 // 6.3.4.4.9 and 6.3.4.3.4, TS 24.581 clause 11.1.3): document, values, arbitration options, then the arbitrator's timing.
@@ -428,6 +457,7 @@ int main() {
   McpttDocumentValues();
   VideoAndDataDocumentValues();
   CallSettings();
+  VideoLevelsAndAdhocSupport();
   FloorTimersApplied();
   MbmsTimersApplied();
   UeConfigurationDocument();

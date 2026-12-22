@@ -9,6 +9,8 @@
 // the 5G UE subnet test, the app session state machine, and the HTTP client and
 // notification receiver against an in-process PCF, all over HTTP/2 with prior
 // knowledge as on the SBI (TS 29.500 5.2.2.1); HTTP/1.1 is refused.
+// The N5 interface of the participating MCPTT function towards the PCF: TS 24.379 V19.7.0 clause 4.13
+// (req 24.379:4.13/p1/-2).
 #include "mcx/af.hpp"
 #include "mcx/h2.hpp"
 #include <curl/curl.h>

@@ -122,9 +122,9 @@ void Clause_10_1_1_4_1_1_ConfiguredPeerUsers() {
 //------------------------------------------------------------------------------
 // TS 24.379 clauses 10.1.1.4.1.1 step 2, 6.3.3.1.7 step 2 and 6.3.3.1.11 step 4: an INVITE (with a focus Contact,
 // clause 6.3.3.1.2 step 1) or MESSAGE of a peer's controlling function to this function's PSI is for the user in
-// <mcptt-request-uri>; a participating-only peer's request, another Request-URI, an INVITE without the focus Contact,
-// another method, and, at a server that controls calls too, a MESSAGE of a user the peer serves (clause 6.3.2.1.3) are
-// not.
+// <mcptt-request-uri>; a participating-only peer's request, another Request-URI, an INVITE without the focus Contact at
+// a server that controls calls (but for a group call), another method, and, at a server that controls calls too, a
+// MESSAGE of a user the peer serves (clause 6.3.2.1.3) are not.
 void Clause_10_1_1_4_1_1_PsiRequestUser() {
   ServicePeer controlling, participating;
   controlling.controlling = true;
@@ -141,9 +141,19 @@ void Clause_10_1_1_4_1_1_PsiRequestUser() {
   auto other = invite;
   other.request_uri = "sip:b@one.example";
   assert(psi_request_user(other, info, psi, controlling, false, false).empty());
+  // TS 24.281 clauses 9.2.1.3.2 p2 2), 9.2.2.3.1.3 p2 2): an INVITE without the focus Contact is the terminating
+  // participating function's (refused 403/104 there) at a server that does not control calls, or for a group call; at
+  // a server that controls calls, a private call without it is a request for that controlling function.
   other = invite;
   other.headers = {{"Contact", "<sip:mcptt@one.example>"}};
-  assert(psi_request_user(other, info, psi, controlling, false, false).empty());
+  assert(psi_request_user(other, info, psi, controlling, false, false) == "sip:b@one.example");
+  info.session_type = "private";
+  assert(psi_request_user(other, info, psi, controlling, true, false).empty());
+  info.session_type = "prearranged";
+  assert(psi_request_user(other, info, psi, controlling, true, false) == "sip:b@one.example");
+  info.session_type = "chat";
+  assert(psi_request_user(other, info, psi, controlling, true, true) == "sip:b@one.example");
+  info.session_type.clear();
   auto message = invite;
   message.method = "MESSAGE";
   message.headers.clear();
@@ -311,7 +321,7 @@ struct Fixture {
     host.peers["part"].service_uri = "sip:part@c.example";
     host.peers["part"].route = "sip:10.0.0.3:5061;transport=tls";
     host.controllers = {{"group-b", "ctl"}, {"group-c", "ctl"}};
-    alice = {"sip:alice@mcx.example", "client-a", "", std::time(nullptr) + 600, {"group-b", "group-here"}, true};
+    alice = {"sip:alice@mcx.example", "client-a", "", std::time(nullptr) + 600, {"group-b", "group-here"}};
   }
 
   [[nodiscard]] std::string event(const std::string &suffix) const { return profile.event_prefix + suffix; }
@@ -358,9 +368,9 @@ void Clause_9_2_2_2_6_Publish() {
   forbidden.status_code = 403;
   fixture.host.published.back().handler(forbidden);
   assert(fixture.host.calls.back() == "removed sip:alice@mcx.example group-c");
-  // A user whose affiliations are not current is de-affiliated: Expires 0 without client.
+  // A group de-affiliated: Expires 0 without client.
   fixture.alice.groups.erase("group-c");
-  fixture.alice.affiliations_current = false;
+  fixture.alice.groups.erase("group-b");
   fixture.service.publish(fixture.alice);
   assert(fixture.host.published.size() == 3U);
   const auto removal = fixture.host.published.back();
@@ -368,7 +378,7 @@ void Clause_9_2_2_2_6_Publish() {
   // Step 10 a0 at the controlling server: the refused de-affiliation keeps the user affiliated.
   removal.handler(forbidden);
   assert(fixture.host.calls.back() == "kept sip:alice@mcx.example group-b");
-  fixture.alice.affiliations_current = true;
+  fixture.alice.groups.insert("group-b");
   fixture.service.publish(fixture.alice);
   assert(fixture.host.published.size() == 3U);
   // Withdrawn: every group de-affiliated.
@@ -447,7 +457,7 @@ void Clause_9_2_2_3_3_Receive() {
   fixture.host.calls.clear();
   assert(fixture.service.receive(other, "part").status_code == 200 && fixture.host.calls.empty());
   // A user served here is refused.
-  fixture.host.users["sip:carol@mcx.example"] = {"sip:carol@mcx.example", "c", "", std::time(nullptr) + 600, {}, true};
+  fixture.host.users["sip:carol@mcx.example"] = {"sip:carol@mcx.example", "c", "", std::time(nullptr) + 600, {}};
   assert(fixture.service.receive(peer_publish("group-1", "sip:carol@mcx.example", "4294967295", {"c"}), "part")
              .status_code == 403);
   // Step 10 a0, then step 10 a).
@@ -513,6 +523,22 @@ void Clause_8_3_2_6_McdataPublish() {
 } // namespace
 
 //------------------------------------------------------------------------------
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.3.2.2.5.2 step 1 (TS 24.379 likewise): automatic commencement at the terminating participating
+// function.
+void Clause_6_3_2_2_5_2_AutomaticCommencement() {
+  assert(automatic_commencement("", "Auto", ""));              // a)
+  assert(automatic_commencement("", "Auto;require", "Manual")); // a), whatever the client's indication
+  assert(automatic_commencement("", "", "Auto"));              // b)
+  assert(!automatic_commencement("", "", "Manual"));
+  assert(!automatic_commencement("", "", "")); // no indication known
+  assert(automatic_commencement("Auto", "", "Auto"));  // c)
+  assert(!automatic_commencement("Auto", "", "Manual")); // c) needs both
+  assert(!automatic_commencement("Auto", "", ""));
+  assert(!automatic_commencement("Manual", "", "Auto")); // manual commencement (clause 6.3.2.2.6.2)
+  assert(!automatic_commencement("", "Manual", "Auto"));
+}
+
 int main() {
   Clause_7_5_2_4_ConfiguredPeer();
   Clause_9_4_6_CryptoSessionOfTheService();
@@ -524,5 +550,6 @@ int main() {
   RegistrationRefresh();
   Clause_9_2_2_3_3_Receive();
   Clause_8_3_2_6_McdataPublish();
+  Clause_6_3_2_2_5_2_AutomaticCommencement();
   std::cout << "peers: all checks passed\n";
 }

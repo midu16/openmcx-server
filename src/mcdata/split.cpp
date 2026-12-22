@@ -114,7 +114,7 @@ DataServer::User &DataServer::peer_served(const std::string &id, const std::stri
 //------------------------------------------------------------------------------
 // Helper: a user as peer registration sees it.
 PeerUser DataServer::peer_user(const User &user) const {
-  return PeerUser{user.id, user.client, user.peer, user.expires, user.groups, true};
+  return PeerUser{user.id, user.client, user.peer, user.expires, user.groups};
 }
 
 //------------------------------------------------------------------------------

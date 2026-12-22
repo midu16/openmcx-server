@@ -5,5 +5,6 @@
     "sip:bob@mcx.test"
   ],
   "protect_media": false,
-  "protect_floor": false
+  "protect_floor": false,
+  "no_maximum_duration": true
 }

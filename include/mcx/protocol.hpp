@@ -20,6 +20,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -129,6 +130,12 @@ struct McpttInfo {
   std::string preconfigured_group_id, partner_mcvideo_id, primary_mcvideo_id;
   // <anyExt><call-participants-criterias>: comma-separated ad hoc participant criteria.
   std::string participant_criteria;
+  // <anyExt><adhoc-additional-information> (TS 24.379 clauses 12.1A.1.5 and 12.1A.3.2 step 4) d) iv)): the user's
+  // additional information of an ad hoc group emergency alert request.
+  std::string adhoc_additional_information;
+  // <anyExt><connected-functional-alias-URI>: the functional alias a called party answers with (TS 24.379 clause
+  // 6.3.3.4 step 2) b) iv) B) II)).
+  std::string connected_functional_alias;
   // TS 24.379 annex F.1.2 and F.1.3 (TS 24.281 annex F.1.2, <anyExt>, xs:nonNegativeInteger):
   // <user-requested-priority>, the application priority the MCPTT user requested (e.g. clauses 10.1.1.2.1.1 14) f),
   // 10.1.2.2.2.1 3) c) ii) E), 17.2.2.2.1 12) c) ii)), and <used-priority>, the one the controlling function uses
@@ -411,6 +418,8 @@ ServiceProtection parse_service_protection(std::string_view xml);
 // it does not, clause 9.4.2.6) and <max-no-participants>; for MCData clause 10.4.2.1, <adhoc-group-data-comn> with
 // <allow-adhoc-group-data-comn-support> (TS 24.282 clause 24.2.2.1.1).
 struct ServiceAdhoc {
+  // Whether the document has the element at all (the server then follows it, service_config_values).
+  bool present = false;
   bool supported = false;
   unsigned max_participants = 0;
 };
@@ -460,7 +469,8 @@ struct ServiceCallSettings {
   std::optional<std::uint64_t> private_emergency_ms, group_emergency_ms;
   // <adhoc-group-call>/<hang-time> and <max-duration-of-call> of the <anyExt>.
   std::optional<std::uint64_t> adhoc_hang_ms, adhoc_max_ms;
-  // MCPTT <num-levels-priority-hierarchy>, 4 to 256 (TS 24.380 clause 14.3.3).
+  // <num-levels-priority-hierarchy>, 4 to 256: MCPTT of <on-network> (TS 24.380 clause 14.3.3), MCVideo of
+  // <off-network>, the only one its schema has (TS 24.581 clause 14.3.3, TS 24.484 clause 9.4.2.3).
   std::optional<unsigned> priority_levels;
   // MCVideo <tc-timers-counters-R14> of the <anyExt>, by the TS 24.581 names ("t2", "t3", "t4", "t100", ..., "c4"),
   // and the MBMS timers of <tc-timers-counters-R15> ("t300", "t301", "t303").
@@ -920,6 +930,10 @@ std::string mcptt_info_xml(const McpttInfo &info);
 // other elements as they are.
 std::string service_info_with_calling_user(std::string_view xml, const std::string &id, const ServiceProfile &service);
 //------------------------------------------------------------------------------
+// TS 24.281 clauses 6.3.2.3.1 and 6.3.2.3.2: the contents of the <GKTP> elements of the <MKFC-GKTPs> of a service
+// information document (hex I_MESSAGEs carrying MKFCs, TS 24.481 clause 7.7.2); none when it has no <MKFC-GKTPs>.
+std::vector<std::string> service_info_mkfc_gktps(std::string_view xml, const ServiceProfile &service);
+//------------------------------------------------------------------------------
 // TS 24.379 annex F.1.2: reads an <mcpttinfo> document.
 McpttInfo parse_mcptt_info(std::string_view xml);
 //------------------------------------------------------------------------------
@@ -1054,6 +1068,16 @@ std::string make_sdp(const MediaDescription &media, std::uint64_t session_id, st
 // TS 24.379 clause 6.2.1 and clause 6.2.2 with TS 24.380 clause 14.2 and clause 14.3 (MCPTT), TS 24.281 clause
 // 6.2.1 with TS 24.581 clause 12.1.2 (MCVideo): reads an SDP offer or answer.
 MediaDescription parse_sdp(std::string_view sdp);
+//------------------------------------------------------------------------------
+// RFC 3261 section 21.4.26 with TS 24.281 clauses 9.2.1.3.1.1 p2 4), 9.2.1.4.2 p2 2), 9.2.2.3.1.1 p2 4), 9.2.2.4.1.1
+// p2 9), 10.2.2.3.1.1 p1 12), 10.2.2.4.2 p3 4), 15.3.1.1 p1 9), 22.3.2.1.1 p2 5) and 22.4.4.1.1 p1 3): a well-formed
+// SDP offer whose media are not acceptable (no video media stream for MCVideo transmission control, no MCVideo
+// codec). parse_sdp throws it instead of a plain parse error; the SIP engine answers such an initial request with 488
+// (Not Acceptable Here) rather than 400 (Bad Request).
+class SdpNotAcceptable : public std::invalid_argument {
+public:
+  using std::invalid_argument::invalid_argument;
+};
 
 //------------------------------------------------------------------------------
 // TS 26.179 clause 4.1.3 with RFC 4867 section 8.1: the AMR-WB mode to send with when the client would use `wanted`:

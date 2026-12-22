@@ -112,6 +112,9 @@ MediaDescription McServer::priority_answer_media(const std::shared_ptr<Leg> &leg
 //------------------------------------------------------------------------------
 // TS 24.380 clause 14.3.8: the leg's media for an SDP answer to the user's offer (leg.remote): without
 // "mc_floor_ssrc" when the offer had none (the user does not support multiplexing, clause 14.2.7).
+// TS 24.379 6.3.3.2.1 p1 1)a), 2)a), 2)b), 2)c); TS 24.379 6.3.2.1.2.1 p1 1), 2), 3); TS 24.379 6.3.2.2.2.1 p1:
+// the answer of the combined participating and controlling function: the leg's own address and ports for the
+// speech and the media plane control channel, this server's "mc_floor_ssrc" and the TS 24.380 clause 14 fmtp.
 MediaDescription McServer::answer_media(const Leg &leg) const {
   return leg.remote ? floor_answer_media(leg.local, *leg.remote) : leg.local;
 }
@@ -120,6 +123,8 @@ MediaDescription McServer::answer_media(const Leg &leg) const {
 // TS 24.380 clause 14.2.7: the leg's media for an SDP offer of this server: with "mc_floor_ssrc" when multiplexing is
 // offered (floor_ssrc_advertised: in the dialog's first offer when offers_floor_ssrc; a later offer keeps the
 // dialog's media plane control channel as negotiated, RFC 3264 section 8).
+// TS 24.379 6.3.2.1.1.1 p2 1), 2), p3 1), 2), 3): one speech and one media plane control section, this server's
+// address, ports and "mc_floor_ssrc" (the participating and controlling functions are one here).
 MediaDescription McServer::offer_media(const Leg &leg) const {
   return floor_offer_media(leg.local, floor_ssrc_advertised(leg));
 }
@@ -159,8 +164,7 @@ void McServer::set_leg_remote(Leg &leg, const MediaDescription &media) {
   leg.remote = media;
   if (media.control != MediaControl::floor || media.floor_ssrc || leg.send_floor_ssrc || !floor_ssrc_advertised(leg))
     return;
-  const auto *user = floor_protected(leg) ? by_id(leg.user) : nullptr;
-  auto *keys = user ? floor_keys(*user) : nullptr;
+  auto *keys = floor_protected(leg) ? leg_floor_keys(leg) : nullptr;
   if (keys) {
     auto reserved = floor_ssrcs_in_use(keys);
     reserved.insert(leg.local.floor_ssrc);
@@ -276,6 +280,9 @@ void McServer::add_leg(const std::shared_ptr<Leg> &leg) {
 //------------------------------------------------------------------------------
 // TS 24.379 clauses 6.3.5.5 and 10.1.1.4.1.1: the controlling function invites one affiliated member (in a
 // broadcast hierarchy, one affiliated to a subordinate group or its own group) to the group session.
+// TS 24.379 6.3.4.1.2 p2, p3 1), 2), 3), 4), 5), 7), 8), 10), 11), 13): as the non-controlling function of a
+// constituent group this server invites its members the same way: its own session identity, Accept-Contact,
+// P-Asserted-Service, Session-Expires without refresher, Supported timer, <mcptt-request-uri>, its PSI, Answer-Mode.
 void McServer::invite_member(const std::shared_ptr<Session> &session, const std::string &id) {
   if (!current_session(session)) return;
   auto *user = by_id(id);
@@ -314,8 +321,10 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   }
   // The leg of the controlling function of a temporary group session at its non-controlling function is no member.
   if (session->dialogs.size() - (session->non_controlling ? 1 : 0) >=
-      session->policy.value("max_participants", session->members.size()))
+      session->policy.value("max_participants", session->members.size())) {
+    session->members_left_out = true;
     return;
+  }
   if (!user->peer.empty() && !floor_keys(*user) && !session->private_call && !session->adhoc) {
     const auto group = group_profile(session->group);
     if (group.value("protect_media", false) || group.value("protect_floor", false)) {
@@ -331,6 +340,11 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   if (session->floor_initialising) leg->constituent = associated.empty() ? session->group : associated;
   McpttInfo info;
   info.session_type = session->chat ? "chat" : "prearranged";
+  // A chat group call's INVITE to a member served here (only the emergency or imminent peril fan-out of TS 24.379
+  // clauses 10.1.2.4.1.1 to 10.1.2.4.1.3 invites a member) is also the terminating participating function's of the
+  // combined server: TS 24.379 10.1.2.3.1.3 p2 5), 6), 7), 8), 9), 10), 11) (built as clause 6.3.2.2.3, the member's
+  // public user identity as Request-URI, this function's PSI as P-Asserted-Identity, the call's SDP offer and
+  // Resource-Priority, the MCPTT-Info of clause 6.3.2.2.9, sent to the client).
   info.request_uri = id;
   info.functional_alias = session->initiator_alias;
   if (session->broadcast) info.broadcast = true;
@@ -345,10 +359,15 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   }
   const auto profile = group_profile(session->group);
   negotiate_priority(*leg, profile, std::uint8_t{99});
+  // TS 24.379 clause 6.3.4.1.1 (TS 24.281 clause 6.3.4.1.1): the non-controlling function's offer from the received.
+  if (session->non_controlling) offer_from_received(*leg, *session);
   // At the non-controlling function of a constituent group: the state of the temporary group session, copied from
   // the controlling function's INVITE (clause 6.3.4.1.2 step 6); otherwise the group's own.
   const auto state = call_priority(*session);
   populate_priority(info, state);
+  // TS 24.281 clause 9.2.1.4.1.1 step 6) c) (TS 24.379 clause 10.1.1.4.1.1 step 6 c)): the call's emergency state
+  // ended the group's imminent peril state.
+  if (state.emergency && session->imminent_ended_by_emergency) info.imminent_peril = false;
   auto headers = priority_headers(profile.value("priority_policy", Json::object()), state);
   // TS 24.379 clause 10.1.1.3.2 steps 7 and 8: the member's own Answer-Mode Indication (group_answer_mode).
   if (const auto mode = group_answer_mode(*user, std::time(nullptr), session->policy.value("answer_mode", "Auto"));
@@ -359,8 +378,22 @@ void McServer::invite_member(const std::shared_ptr<Session> &session, const std:
   // session is invited over it (Connect, or re-INVITE then Connect); otherwise on demand (clause 4.1.2.2 NOTE).
   if (pre_session_invite_member(session, leg, *user, info)) return;
   if (!leg->replaces.empty()) headers.push_back({"Replaces", leg->replaces});
-  leg->dialog =
-      sip_.invite(user_request_uri(*user), offer_media(*leg), priority_parts(info), {}, user_route(*user, headers));
+  if (!leg->resource_share.empty()) headers.push_back({"Resource-Share", leg->resource_share});
+  leg->dialog = sip_.invite(user_request_uri(*user), offer_media(*leg), priority_parts(info),
+                            [this, id, weak = std::weak_ptr<Session>(session)](const SipResponse &response) {
+        const auto held = weak.lock();
+        if (!held) return;
+        // TS 24.379 and TS 24.281 clause 6.3.3.2.3.2 step 7 (complete_setup).
+        if (response.status_code < 300) held->received_warnings.add(id, response.headers);
+        // TS 24.281 clause 9.2.1.5.1 p5 2) (TS 24.379 clause 10.1.1.5.1): on a client's SIP 3xx, 4xx, 5xx or 6xx
+        // response the non-controlling function removes the client's cached provisional responses, so their Warning
+        // header fields do not reach the 200 (OK) to the controlling function (complete_setup).
+        else if (response.status_code >= 300 && held->non_controlling)
+          held->received_warnings.drop(id);
+        // TS 24.281 clause 9.2.1.5.2.2 p3 and p6 (TS 24.379 clause 10.1.1.5.2.2): at the non-controlling function.
+        if (held->non_controlling) nc_member_response(held, id, response);
+      },
+                            user_route(*user, headers));
   add_leg(leg);
   event("call_fanout", {{"user_id", id}, {"session_uri", session->uri}});
 }
@@ -564,7 +597,9 @@ void McServer::complete_setup(const std::shared_ptr<Session> &session) {
     setup.minimum = minimum > 0 ? minimum - 1 : 0;
     setup.others_pending = pending;
     for (const auto &id : session->required) {
-      if (accepted_ids.contains(id)) continue;
+      // TS 24.281 clause 9.2.1.5.2.2 p6 (TS 24.379 clause 10.1.1.5.2.2): at the non-controlling function a required
+      // member's refusal with warning 195 (MCPTT 196) is awaited as its 200 (OK) is (nc_member_response).
+      if (accepted_ids.contains(id) || session->nc_elsewhere.contains(id)) continue;
       missing.push_back(id);
       // A required member without a leg sent a final response, or no invitation could be sent to it.
       ++(pending_ids.contains(id) ? setup.required_outstanding : setup.required_refused);
@@ -611,6 +646,18 @@ void McServer::complete_setup(const std::shared_ptr<Session> &session) {
       // temporary group session.
       session->proceeded_without = !session->non_controlling;
     }
+    // TS 24.281 clause 9.2.1.4.2 p6 3) and p8 2): not all members were invited (<on-network-max-participant-count>):
+    // "122 too many participants".
+    if (session->members_left_out && !session->non_controlling)
+      origin->answer.headers.push_back({"Warning", warning_value(warn(Warning::too_many_participants))});
+    // TS 24.379 and TS 24.281 clause 6.3.3.2.3.2 step 7: "shall include Warning header field(s) received in incoming
+    // responses to the SIP INVITE request" (the invitees' provisional and successful responses, ReceivedWarnings).
+    // At the non-controlling function a refusing client's are gone (TS 24.281 clause 9.2.1.5.1 p5 2)).
+    for (const auto &warning : session->received_warnings.values()) {
+      const bool present = std::any_of(origin->answer.headers.begin(), origin->answer.headers.end(),
+                                       [&](const SipHeader &header) { return header.name == "Warning" && header.value == warning; });
+      if (!present) origin->answer.headers.push_back({"Warning", warning});
+    }
     grant_implicit_in_answer(origin, session, origin->answer);
     answer_leg(origin, origin->answer);
     event("call_admitted", {{"session_uri", session->uri}, {"accepted", accepted}});
@@ -624,11 +671,27 @@ void McServer::complete_setup(const std::shared_ptr<Session> &session) {
     // 480 warn(Warning::declined), or an ambient listening call's busy client), and for an ambient listening call its
     // MIME bodies (relayed_failure_parts).
     if (session->private_call && !session->first_to_answer && !pending &&
-        relay_callee_failure(!session->ambient.empty(), session->failure_status)) {
+        relay_callee_failure(!session->ambient.empty(), session->failure_status, session->failure_from_peer)) {
       failure.status_code = session->failure_status;
       failure.reason.clear();
       if (!session->failure_warning.empty()) failure.headers = {{"Warning", session->failure_warning}};
       failure.parts = session->failure_parts;
+    }
+    // TS 24.281 clause 22.3.2.1.2 p2 3): an ad hoc group call whose invitees were all refused for want of their service
+    // settings fails with the warning 146 of that refusal (invite_adhoc_member).
+    if (session->adhoc && !pending && failure.headers.empty() && !session->failure_warning.empty())
+      failure.headers = {{"Warning", session->failure_warning}};
+    // TS 24.281 clause 9.2.1.5.2.2 p7 (TS 24.379 clause 10.1.1.5.2.2): at the non-controlling function, once every
+    // invited client has refused, "the highest prioritized cached reject response code as specified in IETF RFC 3261"
+    // (9.2.1.5.1 p5 3), the cache: refused) goes to the controlling function.
+    if (session->non_controlling && !session->nc_merged && !session->nc_originated && !pending && !abandoned &&
+        missing.empty() && accepted == 1) {
+      std::vector<int> codes;
+      for (const auto &[user, status] : session->refused) codes.push_back(status);
+      if (const auto best = best_refusal_status(codes)) {
+        failure.status_code = best;
+        failure.reason.clear();
+      }
     }
     // No media ports for a callee: lack of resources (TS 24.379 clause 11.1.1.3.1.1 step 1), retried later.
     if (session->capacity_reached && !pending) {
@@ -703,6 +766,8 @@ void McServer::send_non_acknowledged(std::string_view dialog) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 10.1.3.4.2 p2 1), 2) (controlling function) and TS 24.379 10.1.3.5.2 p2 1), 2) (non-controlling
+// function, clause 6.3.4.3: its own participants and those the controlling function notified):
 // TS 24.379 clause 10.1.3.4 (content of clause 6.3.3.4): the controlling function's NOTIFY of the conference
 // event package to each subscriber (or, with `only`, to the subscription of that dialog); the subscription terminates
 // when the session ends, it expires (also when ended in its dialog with Expires 0) or the subscriber leaves.
@@ -715,19 +780,29 @@ void McServer::notify_conference(const std::shared_ptr<Session> &session, bool e
     auto &sub = it->second;
     const bool expired = sub.expires <= std::time(nullptr);
     const auto *user = by_id(sub.user);
-    const bool departing = !has_leg(*session, sub.user) || !user || user->expires <= std::time(nullptr);
+    // A constituent group's non-controlling function (TS 24.379 clause 10.1.3.5.3) is subscribed while its leg lasts.
+    const bool departing = !has_leg(*session, sub.user) ||
+                           (!sub.function && (!user || user->expires <= std::time(nullptr)));
     const bool terminated = ending || expired || departing;
     ConferenceInfo conference;
     conference.session_uri = session->uri;
     conference.group_id = session->group;
-    conference.version = ++sub.version;
     conference.deleted = ending;
     conference.mcvideo = svc_.service == Service::mcvideo;
-    if (!ending)
-      for (const auto &leg : session_legs(*session))
-        if (leg->active)
-          if (const auto *member = by_id(leg->user))
-            conference.users.push_back({leg->user, member->sip, "connected", conference_alias(*session, leg->user)});
+    if (!ending) conference.users = conference_users_for(*session, sub);
+    if (sub.function && !terminated) {
+      // The other function passes this NOTIFY on and answers with its own: one that tells it nothing new is not sent
+      // (its first, and one in answer to its SUBSCRIBE in the dialog, always are).
+      std::string users;
+      for (const auto &user : conference.users)
+        users += user.user_id + '\n' + user.endpoint_uri + '\n' + user.status + '\n' + user.functional_alias + '\n';
+      if (only.empty() && sub.version != 0 && users == sub.sent_users) {
+        ++it;
+        continue;
+      }
+      sub.sent_users = std::move(users);
+    }
+    conference.version = ++sub.version;
     McpttInfo info;
     info.request_uri = sub.user;
     info.calling_group = session->group;
@@ -756,6 +831,43 @@ void McServer::notify_conference(const std::shared_ptr<Session> &session, bool e
     else
       ++it;
   }
+  // TS 24.281 clause 9.2.3.4.4 (TS 24.379 clause 10.1.3.4.4): no subscription left in the temporary group session.
+  // TS 24.379 clause 10.1.3.5.4: at the non-controlling function, its last client subscription (the controlling
+  // function's own subscription to this function, `function`, is not a client's).
+  const bool none_left = std::none_of(session->subscriptions.begin(), session->subscriptions.end(), [&](const auto &entry) {
+    return !session->non_controlling || !entry.second.function;
+  });
+  if (!ending && none_left) ctl_conference_unsubscribe(*session);
+}
+
+//------------------------------------------------------------------------------
+std::vector<ConferenceUser> McServer::conference_users_for(const Session &session, const ConferenceSubscription &sub) {
+  std::vector<ConferenceUser> users;
+  const auto add = [&users](const ConferenceUser &user) {
+    if (std::none_of(users.begin(), users.end(),
+                     [&user](const ConferenceUser &listed) { return listed.user_id == user.user_id; }))
+      users.push_back(user);
+  };
+  // TS 24.281 clause 6.3.4.3 exception 1) (TS 24.379 clause 6.3.4.3): a function's leg (the controlling function at a
+  // non-controlling function, a constituent group at the controlling function) is no <user>: no user of this server.
+  for (const auto &leg : session_legs(session))
+    if (leg->active)
+      if (const auto *member = by_id(leg->user))
+        add({leg->user, member->sip, "connected", conference_alias(session, leg->user)});
+  // TS 24.281 clause 6.3.4.3 exception 2) (TS 24.379 clause 6.3.4.3): at the non-controlling function, the conference
+  // status stored from the controlling function's NOTIFYs (clause 9.2.3.5.3) besides its own participants; not to the
+  // controlling function, which gave them.
+  const bool to_controlling = sub.function && session.non_controlling && sub.user == session.nc_temporary;
+  if (!to_controlling)
+    for (const auto &stored : session.nc_conference_users) add(stored);
+  // TS 24.281 clause 9.2.3.4.3, the NOTIFY of a non-controlling function "forward[ed] [...] to all other
+  // participants" (TS 24.379 clause 10.1.3.4.3): at the controlling function, those of each non-controlling
+  // function, apart from the one subscribed itself.
+  if (!session.non_controlling)
+    for (const auto &leg : session_legs(session))
+      if (leg->function_link && !(sub.function && leg->user == sub.user))
+        for (const auto &stored : leg->link_conference_users) add(stored);
+  return users;
 }
 
 //------------------------------------------------------------------------------
@@ -840,10 +952,25 @@ void McServer::notify_key(const std::string &dialog) {
 //------------------------------------------------------------------------------
 // TS 33.180 clause 9.4.2: the floor keys of a user's leg: its CSK when this server serves the user,
 // the SPK of the peer that serves it otherwise (clause 9.4.5).
+// TS 24.380 clauses 13.3.2, 13.3.4 and 13.3.5: floor control and media control messages to and from a served client
+// under its CSK, to and from the participating, controlling or non-controlling function of a peer under the SPK.
 ProtectedCall *McServer::floor_keys(const User &user) const {
   if (user.peer.empty()) return user.protection.get();
   const auto peer = peers_.find(user.peer);
   return peer == peers_.end() ? nullptr : peer->second.spk.get();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 13.3.4 and 13.3.5 (TS 33.180 clause 9.4.5): the floor keys of a leg: a link between the
+// controlling and a non-controlling function (Leg::function_link) is under the SPK of the other function's server
+// (link_peer); a user's leg under the user's (floor_keys).
+ProtectedCall *McServer::leg_floor_keys(const Leg &leg) {
+  if (leg.function_link) {
+    const auto peer = peers_.find(leg.link_peer);
+    return peer == peers_.end() ? nullptr : peer->second.spk.get();
+  }
+  const auto *user = by_id(leg.user);
+  return user ? floor_keys(*user) : nullptr;
 }
 
 //------------------------------------------------------------------------------
@@ -858,8 +985,7 @@ std::set<std::uint32_t> McServer::floor_ssrcs_in_use(const ProtectedCall *keys, 
   if (!keys) return ssrcs;
   for (const auto &[dialog, leg] : legs_) {
     if (leg.get() == except || !floor_protected(*leg)) continue;
-    const auto *user = by_id(leg->user);
-    if (!user || floor_keys(*user) != keys) continue;
+    if (leg_floor_keys(*leg) != keys) continue;
     ssrcs.insert(leg->local.floor_ssrc);
     if (leg->remote) ssrcs.insert(leg->remote->floor_ssrc);
     // TS 24.380 clause 14.2.7: without multiplexing, the user's own SSRC (RFC 3711 section 3.4: it goes on across a
@@ -904,8 +1030,7 @@ bool McServer::peer_floor_ssrc_refused(const Leg &leg, std::uint32_t ssrc) {
   // A call over a pre-established session goes on with the session's floor control streams (same SSRCs, same SRTCP
   // contexts, their indexes still rising: RFC 7714 section 9.4's IVs stay unique); not a new stream to refuse.
   if (pre_session_call_setup_) return false;
-  const auto *user = floor_protected(leg) ? by_id(leg.user) : nullptr;
-  const auto *keys = user ? floor_keys(*user) : nullptr;
+  const auto *keys = floor_protected(leg) ? leg_floor_keys(leg) : nullptr;
   const auto current = leg.remote ? std::optional(leg.remote->floor_ssrc) : std::nullopt;
   return floor_ssrc_refused(ssrc, leg.local.floor_ssrc, current, keys, floor_ssrcs_in_use(keys, &leg));
 }
@@ -923,8 +1048,7 @@ bool McServer::peer_floor_ssrc_refused(const Leg &leg, std::uint32_t ssrc) {
 // sends with).
 bool McServer::learned_floor_ssrc_refused(const Leg &leg, std::uint32_t ssrc) {
   if (leg.send_floor_ssrc && ssrc == leg.local.floor_ssrc) return false;
-  const auto *user = floor_protected(leg) ? by_id(leg.user) : nullptr;
-  const auto *keys = user ? floor_keys(*user) : nullptr;
+  const auto *keys = floor_protected(leg) ? leg_floor_keys(leg) : nullptr;
   const auto own = floor_send_ssrc(leg.local.floor_ssrc, 0, leg.send_floor_ssrc);
   const bool refused = floor_ssrc_refused(ssrc, own, std::nullopt, keys, floor_ssrcs_in_use(keys, &leg));
   if (refused) event("floor_ssrc_refused", {{"user_id", leg.user}, {"ssrc", ssrc}, {"multiplexing", false}});
@@ -976,8 +1100,7 @@ bool McServer::relay_floor_ssrc_refused(const Relay &relay, bool toward_client, 
 // TS 33.180 clause 9.4.2: whether a leg with protected floor control has its floor key.
 bool McServer::floor_key_ready(const Leg &leg) {
   if (!floor_protected(leg)) return true;
-  auto *user = by_id(leg.user);
-  auto *keys = user ? floor_keys(*user) : nullptr;
+  auto *keys = leg_floor_keys(leg);
   return keys && keys->floor_ready();
 }
 
@@ -997,8 +1120,7 @@ void McServer::transmit_floor(Leg &leg, const FloorPacket &packet) {
   if (!leg.active || leg.held || !leg.remote || !leg.floor) return;
   auto bytes = encode_floor(packet);
   if (floor_protected(leg)) {
-    auto *user = by_id(leg.user);
-    auto *keys = user ? floor_keys(*user) : nullptr;
+    auto *keys = leg_floor_keys(leg);
     if (!keys || !keys->floor_ready()) {
       stop_unkeyed_leg(leg, "floor security unavailable or expired");
       return;

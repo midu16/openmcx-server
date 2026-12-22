@@ -255,7 +255,9 @@ public:
 
   const Configuration &configuration() const { return configuration_; }
 
-  void set_emergency(bool emergency) { emergency_ = emergency; }
+  // TS 24.379 annex F.3.3 (TS 24.282 annex F.3.3): the emergency or the non-emergency triggers apply; on a switch,
+  // the newly active area and travelled-distance triggers are checked against the current position.
+  void set_emergency(bool emergency);
 
   bool emergency() const { return emergency_; }
 

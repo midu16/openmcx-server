@@ -404,10 +404,38 @@ std::optional<xmlsec::Key> McServer::key_by_id(const SipTransmission &transmissi
 }
 
 //------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.1A (TS 24.281 clause 7.3.1A) items 3) a) of its second and third lists: an info body whose
+// <*-access-token> and <*-client-id>, or <*-request-uri> and <*-client-id>, are both present and only one of the two
+// encrypted. A body that cannot be read is left to the decryption.
+bool McServer::partly_protected_pair(std::string_view info_xml, std::string_view prefix) {
+  const std::string token = std::string(prefix) + "-access-token", client = std::string(prefix) + "-client-id",
+                    target = std::string(prefix) + "-request-uri";
+  std::map<std::string, bool> found;
+  try {
+    found = xmlsec::element_protection(info_xml, {token, client, target});
+  } catch (const std::exception &) {
+    return false;
+  }
+  const auto partial = [&found](const std::string &first, const std::string &second) {
+    return found.contains(first) && found.contains(second) && found.at(first) != found.at(second);
+  };
+  return partial(token, client) || partial(target, client);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.6.1.4: verify the integrity of the XML bodies of a received SIP request or response, then
 // decrypt their confidentiality protected content, before any other procedure.
 std::vector<BodyPart> McServer::protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
   if (auto opened = open_hidden_subscription(transmission, parts)) return std::move(*opened);
+  // TS 24.379 clause 7.3.1A (TS 24.281 clause 7.3.1A), the service authorisation and service settings PUBLISH: "if
+  // confidentiality protection has been applied to only one of" the access token and the client ID, or of the
+  // request URI and the client ID, "shall determine that confidentiality protection has not been successful" (403
+  // with warning 140, refuse_unprotectable).
+  if (transmission.method == "PUBLISH")
+    for (const auto &part : parts)
+      if (part.content_type == svc_.info_mime && xmlsec::is_protected(part.body) &&
+          partly_protected_pair(part.body, svc_.info_prefix))
+        throw std::runtime_error("140 only one element of the protected pair is encrypted");
   const bool uploads = std::any_of(parts.begin(), parts.end(),
                                    [](const BodyPart &part) { return part.content_type == "application/mikey"; });
   // TS 24.379 clause 6.6.1.4 step 1: integrity first. The service authorisation's own CSK is checked

@@ -317,6 +317,7 @@ def main():
         (408, None),
         (486, None),
         (480, None),
+        (404, None),
     ]:
         label = f'caller receives {code}' + (f' with warning {warning.strip()}' if warning else '')
         check(

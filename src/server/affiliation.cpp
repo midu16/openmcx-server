@@ -4,9 +4,11 @@
 
 // Affiliation: the N2 limit, implicit affiliation, affiliation status and its notification (members of McServer).
 //
-// Specifications: TS 24.379 V19.7.0 (Rel-19).
+// Specifications: TS 24.379 V19.7.0 (Rel-19), TS 24.281 V19.6.0 (Rel-19).
 
 #include "server.hpp"
+
+#include <ctime>
 
 namespace mcx {
 
@@ -58,16 +60,22 @@ SipResponse &McServer::too_many_affiliations(SipResponse &response, const User &
 std::string McServer::begin_implicit_affiliation(User &user, const McpttInfo &info, bool alert) {
   const auto &group = info.request_uri;
   const bool group_call = info.session_type == "chat" || info.session_type == "prearranged";
+  // TS 24.379 clause 10.1.1.3.1.1 step 6 with clause 10.1.5: a call placed on a remotely initiated group call request
+  // (<remotely-initiated-call-request-ind> "true") affiliates too.
   const bool triggers =
       alert ? info.alert == true
-            : group_call && (info.session_type == "chat" || info.emergency == true || info.imminent_peril == true);
+            : group_call && (info.session_type == "chat" || info.emergency == true || info.imminent_peril == true ||
+                             info.remotely_initiated_call_request == true);
   if (!triggers || group.empty() || user.groups.contains(group)) return {};
   try {
     if (!member(group_profile(group), user.id)) return {};
   } catch (const std::exception &) {
     return {};
   }
-  user.groups.insert(group);
+  // TS 24.379 clause 9.2.2.2.12 step 7 (TS 24.281 clause 8.2.2.2.12): a new entry "affiliating" (step 7 b ii).
+  auto groups = user.groups;
+  groups.insert(group);
+  set_affiliation_entries(user, groups, std::time(nullptr));
   return group;
 }
 
@@ -79,13 +87,99 @@ void McServer::end_implicit_affiliation(const std::string &id, const std::string
   if (!user || group.empty()) return;
   if (!accepted) {
     user->groups.erase(group);
+    user->entries.erase(group); // clause 9.2.2.2.14: the entry is removed
     event("implicit_affiliation_cancelled", {{"user_id", id}, {"group_id", group}});
     return;
   }
   if (!user->groups.contains(group)) return;
+  // Clause 9.2.2.2.13: the controlling function accepted the request, the entry is "affiliated".
+  affiliation_outcome(*user, group, true, std::time(nullptr));
   notify(*user);
   register_with_controllers(*user);
   event("implicitly_affiliated", {{"user_id", id}, {"group_id", group}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 9.2.2.2.14 and 9.2.2.3.11: the implicit affiliation of a call placed on a remotely initiated group
+// call request is cancelled when the call ends (clauses 10.1.1.3.3.1 p2, 10.1.1.3.4.1 p2, 10.1.1.4.3 p2, 10.1.1.4.4.2
+// p2, 10.1.1.4.4.3 p3): the entry removed and the user's affiliation status notified.
+void McServer::cancel_remote_implicit_affiliation(const std::string &id, const std::string &group) {
+  auto *user = by_id(id);
+  if (!user || group.empty() || !user->groups.contains(group)) return;
+  user->groups.erase(group);
+  user->entries.erase(group);
+  notify(*user);
+  register_with_controllers(*user);
+  event("implicit_affiliation_cancelled", {{"user_id", id}, {"group_id", group}, {"reason", "remote call ended"}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.7 (TS 24.281 clause 8.2.2.2.7): the group is owned here unless a controlling peer owns it
+// (group_controller names it); a group whose controller is no controlling peer is not published anywhere
+// (PeerRegistration::publish), so this server decides it as well.
+bool McServer::affiliation_owned_here(const std::string &group) const {
+  const auto name = group_controller(group);
+  if (name.empty()) return true;
+  const auto peer = peers_.find(name);
+  return peer == peers_.end() || !peer->second.controlling;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 9.2.2.2.7 and 9.2.2.3.3 in one server: the server owning the group accepts the participating
+// function's change at once (the checks of clause 9.2.2.3.3 steps 4, 5 and 10 a0 were made by change_affiliation).
+void McServer::confirm_owned_affiliations(User &user) {
+  const auto now = std::time(nullptr);
+  std::vector<std::pair<std::string, bool>> due;
+  for (const auto &[group, entry] : user.entries)
+    if ((entry.status == AffiliationState::affiliating || entry.status == AffiliationState::deaffiliating) &&
+        affiliation_owned_here(group))
+      due.emplace_back(group, entry.status == AffiliationState::affiliating);
+  for (const auto &[group, affiliated] : due) affiliation_outcome(user, group, affiliated, now);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.15 (TS 24.281 clause 8.2.2.2.15): after the service authorisation of the user bound to the
+// public user identity `sip` (steps 1 and 2: its MC service ID and client ID), the user profile (step 3) is read for
+// <ImplicitAffiliations> ("implicit_affiliations"); without groups there, nothing (step 4). The candidate list
+// (steps 5 to 8) keeps the client's entries and adds each configured group without a live entry; none added: nothing
+// (step 8 c). Over N2 (step 9: the client's groups, one client per binding), the groups the user already has are kept
+// first, then the configured ones in their order (NOTE 1, OpenMCS's policy). As at the owning server (clause 9.2.2.3.3
+// step 5), a group of which the user is no member is not affiliated. Steps 10 and 11: the entries replace the client's
+// and each new group goes to the server owning it (apply_affiliation: clause 9.2.2.2.6, or this server). The user's
+// subscribers learn the outcome (NOTE 2, clause 9.2.2.2.5).
+void McServer::configured_affiliation(const std::string &sip) {
+  const auto found = users_.find(sip);
+  if (found == users_.end() || !found->second.peer.empty()) return;
+  auto &user = found->second;
+  Json profile;
+  try {
+    profile = user_profile(user.id); // step 3
+  } catch (const std::exception &error) {
+    event("implicit_affiliation_skipped", {{"user_id", user.id}, {"reason", error.what()}});
+    return;
+  }
+  std::vector<std::string> configured;
+  for (const auto &entry : profile.value("implicit_affiliations", Json::array()))
+    if (entry.is_string()) configured.push_back(entry.get<std::string>());
+  if (configured.empty()) return; // step 4
+  // Steps 8 and 9.
+  const auto added = configured_affiliations(
+      user, configured, std::time(nullptr), profile.value("max_affiliations", 0u), [&](const std::string &group) {
+        bool admitted = false;
+        try {
+          admitted = member(group_profile(group), user.id);
+        } catch (const std::exception &) { // an unknown group
+        }
+        if (!admitted)
+          event("implicit_affiliation_refused",
+                {{"user_id", user.id}, {"group_id", group}, {"reason", "not a member"}});
+        return admitted;
+      });
+  if (added.empty()) return; // step 8 c
+  auto groups = user.groups;
+  groups.insert(added.begin(), added.end());
+  event("implicitly_affiliated", {{"user_id", user.id}, {"groups", added}, {"reason", "configured"}});
+  apply_affiliation(user, std::move(groups)); // steps 10 and 11
 }
 
 //------------------------------------------------------------------------------
@@ -119,24 +213,36 @@ bool McServer::sufficient_affiliation(const std::string &group, const std::vecto
 //------------------------------------------------------------------------------
 // Helper: whether the Accept-Contact header fields (the compact form "a" included) carry the service's media
 // feature tag and ICSI, as the controlling function requires (TS 24.379 clause 10.1.1.4.2 step 3 for a group call,
-// clause 17.4.2.2 step 3 for an ad hoc group call; a request without them is refused 403).
-bool McServer::accepts_mcptt(const SipMessage &message) const {
+// clause 17.4.2.2 step 3 for an ad hoc group call; a request without them is refused 403); without
+// `feature_tag_needed`, the ICSI only (clause 9A.4.2.3.2 step 2).
+bool McServer::accepts_mcptt(const SipMessage &message, bool feature_tag_needed) const {
   std::vector<std::string> values;
   for (const auto &header : message.headers) {
     std::string name = header.name;
     for (auto &character : name) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
     if (name == "accept-contact" || name == "a") values.push_back(header.value);
   }
-  return has_service_accept_contact(values, svc_);
+  return has_service_accept_contact(values, svc_, feature_tag_needed);
 }
 
 //------------------------------------------------------------------------------
 // TS 24.379 clauses 9.2.2.3.6 and 9.2.2.3.7: the server owning the group affiliates an eligible member
 // implicitly; the guard cancels it (clause 9.2.2.3.11) unless the response accepts the request.
+// TS 24.379 9.2.2.3.8 p2: the affiliation eligibility check of a request for a group the user is not affiliated to.
+// TS 24.379 9.2.2.3.8 p2 1), 2), 3), 6): the served group is the request's <mcptt-request-uri> (`group`), the handled
+// MCPTT ID the user's (`user`; for a user served by a peer the <mcptt-calling-user-id> of the request, peer_served);
+// a group the group management server has no document of is not eligible (group_profile throws, and the caller
+// group_call_affiliated then refuses the request as not affiliated); otherwise eligible.
 bool McServer::implicitly_affiliate(User &user, const std::string &group, const Json &profile,
                                     const SipResponse &response, ImplicitAffiliation &guard) {
-  if (!member(profile, user.id)) return false;
-  user.groups.insert(group);
+  // TS 24.281 clause 8.2.2.3.8 p2 4) and 5) (TS 24.379 clause 9.2.2.3.8 steps 4 and 5): eligible only as a member, and
+  // only for a group this server has a group information entry of: one it controls itself (no other function
+  // configured as the group's controller).
+  if (!member(profile, user.id) || !group_controller(group).empty()) return false;
+  auto groups = user.groups;
+  groups.insert(group);
+  set_affiliation_entries(user, groups, std::time(nullptr));
+  confirm_owned_affiliations(user);
   guard.server = this;
   guard.user = user.id;
   guard.group = group;
@@ -194,7 +300,8 @@ std::set<std::string> McServer::deaffiliation_forbidden(const User &user, const 
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9.2.2.2.3: new group affiliations of a user: late entry to ongoing calls, current
-// priority state, and release from calls of groups no longer affiliated.
+// priority state, and release from calls of groups no longer affiliated. TS 24.379 10.1.1.4.6 p1 and TS 24.379
+// 10.1.1.5.3.2 p1: the newly affiliated member is marked for late entry (invite_late_entries).
 void McServer::apply_affiliation(User &user, std::set<std::string> groups) {
   // TS 24.379 clause 16.2.4.3: a new affiliation to a regrouped constituent group.
   for (const auto &group : groups)
@@ -203,7 +310,11 @@ void McServer::apply_affiliation(User &user, std::set<std::string> groups) {
   for (const auto &[group, session] : sessions_)
     if (session->established && !session->chat && groups.contains(group) && !user.groups.contains(group))
       session->late_entry_pending.insert(user.id);
-  user.groups = std::move(groups);
+  // TS 24.379 clause 9.2.2.2.3 steps 13 to 16 (TS 24.281 clause 8.2.2.2.3): the group information entries; the
+  // outcome of the groups owned here is known at once (clause 9.2.2.2.7), the others wait for the owning server's
+  // answer to the PUBLISH of clause 9.2.2.2.6 (registration_confirmed, registration_refused).
+  set_affiliation_entries(user, groups, std::time(nullptr), user.handled_pid);
+  confirm_owned_affiliations(user);
   schedule([this, id = user.id] {
     if (auto *target = by_id(id)) {
       notify(*target);

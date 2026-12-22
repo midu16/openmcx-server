@@ -47,7 +47,23 @@ void McServer::PartsGlue::registration_refused(const std::string &id, const std:
     groups.erase(group);
   event(deaffiliation ? "deaffiliation_refused" : "affiliation_refused",
         {{"user_id", id}, {"group_id", group}, {"reason", "refused by the controlling server"}});
+  // Clause 9.2.2.2.6, last paragraph: the entry of a refused affiliation is removed; a user kept affiliated by a
+  // refused de-affiliation stays "affiliated" (its affiliation is still the one published).
+  if (!deaffiliation) affiliation_outcome(*user, group, false, std::time(nullptr), true);
   server_.apply_affiliation(*user, std::move(groups));
+  if (deaffiliation) affiliation_outcome(*user, group, true, std::time(nullptr));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.7 (TS 24.281 clause 8.2.2.2.7): the server owning the group accepted the served user's
+// (de-)affiliation: an entry "affiliating" becomes "affiliated" (step 1 a), one "deaffiliating" goes (step 2); the
+// user's subscribers learn the new status (clause 9.2.2.2.5).
+void McServer::PartsGlue::registration_confirmed(const std::string &id, const std::string &group, bool affiliate) {
+  auto *user = server_.by_id(id);
+  if (!user || !user->peer.empty()) return;
+  if (!affiliation_outcome(*user, group, affiliate, std::time(nullptr))) return;
+  event(affiliate ? "affiliation_confirmed" : "deaffiliation_confirmed", {{"user_id", id}, {"group_id", group}});
+  server_.notify(*user);
 }
 
 //------------------------------------------------------------------------------
@@ -197,7 +213,13 @@ unsigned McServer::media_offset() const {
 
 //------------------------------------------------------------------------------
 // Helper: the Retry-After (seconds) of the 500 answered when no media ports are free.
-unsigned McServer::capacity_retry_after() const { return cfg_.at("media").value("capacity_retry_after_s", 5u); }
+unsigned McServer::capacity_retry_after() const {
+  // <service>.overload.retry_after_s (overload_check) when set, else media.capacity_retry_after_s.
+  if (const auto overload = cfg_.at(svc_.name).value("overload", Json::object());
+      overload.is_object() && overload.contains("retry_after_s"))
+    return overload.at("retry_after_s").get<unsigned>();
+  return cfg_.at("media").value("capacity_retry_after_s", 5u);
+}
 
 //------------------------------------------------------------------------------
 // Helper: a relay for a user's call through a peer, with its own audio, floor (and video) ports.
@@ -262,11 +284,15 @@ std::vector<BodyPart> McServer::application_parts(const std::vector<BodyPart> &p
 
 //------------------------------------------------------------------------------
 // Helper: the headers a relay passes on. The SIP engine adds its own Contact, route and
-// session timer headers.
+// session timer headers. TS 24.379 and TS 24.281 clause 6.3.2.1.3 step 1 (and 6.3.2.1.8 step 3): all Accept-Contact and
+// all Reject-Contact header fields of the client's INVITE go on to the controlling (non-controlling) function.
 std::vector<SipHeader> McServer::relayed_headers(const std::vector<SipHeader> &headers) {
   static const std::set<std::string> names{
-      "accept-contact", "answer-mode", "priv-answer-mode",   "resource-priority", "alert-info",
-      "feature-caps",   "warning",     "p-asserted-service", "info-package",      "content-disposition"};
+      "accept-contact", "reject-contact", "answer-mode", "priv-answer-mode", "resource-priority", "alert-info",
+      "feature-caps",   "warning",     "p-asserted-service", "info-package",      "content-disposition",
+      // TS 24.379 and TS 24.281 clause 6.3.2.2.6.2 ("shall include the P-Answer-State header field if received in
+      // the incoming SIP 183 (Session Progress)") and clause 6.3.2.1.4.1 toward the client.
+      "p-answer-state"};
   std::vector<SipHeader> result;
   for (const auto &header : headers) {
     auto name = header.name;

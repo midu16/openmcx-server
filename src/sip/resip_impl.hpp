@@ -2,8 +2,7 @@
 // OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The private implementation of mcx::SipEngine (include/mcx/sip.hpp) on reSIProcate 1.14 (prototype/resiprocate/
-// PLAN.md): the stack in one epoll poll group driven from SipEngine::poll, its transports, and a transaction user that
+// The private implementation of mcx::SipEngine (include/mcx/sip.hpp) on reSIProcate 1.14: the stack in one epoll poll group driven from SipEngine::poll, its transports, and a transaction user that
 // turns received requests and responses into the engine's SipMessage and SipResponse. Requests are written as text
 // and parsed into reSIProcate messages; the body filters run before a
 // message is handed to the stack, on the next hop's address.
@@ -128,7 +127,9 @@ struct SipEngine::Impl {
     // in the 2xx and the ACK carries this answer. The body of the last ACK, sent again for a retransmitted 2xx.
     std::uint32_t offerless_cseq = 0;
     std::string offerless_answer, ack_body;
-    bool provisional_reported = false;
+    // UAC, RFC 3262 section 4: the RSeq of the last reliable provisional response to the initial INVITE acknowledged
+    // with PRACK; a retransmission of it (or an older one) is discarded.
+    std::uint32_t received_rseq = 0;
     // UAS: the initial INVITE until its final answer; the application headers of the last provisional answer, which
     // the final one keeps unless it sets them itself.
     std::unique_ptr<resip::SipMessage> invite_request;
@@ -138,6 +139,20 @@ struct SipEngine::Impl {
     // RFC 3262: the INVITE requires reliable provisional responses; the last RSeq sent.
     bool reliable = false;
     std::uint32_t rseq = 0;
+    // RFC 3262 section 3 (UAS): the reliable provisional response (SipResponse::reliable, or any provisional answer to an
+    // INVITE that requires 100rel) awaiting its PRACK: its RSeq
+    // (0: none), its text (retransmitted over UDP), the interval, the CSeq of the request it answers and the
+    // application's callback. RFC 3311 section 5.1: the request's offer was answered in it, so an UPDATE may go before
+    // the final answer, which then carries no SDP.
+    std::uint32_t prack_rseq = 0, prack_cseq = 0;
+    std::string prack_text;
+    std::chrono::milliseconds prack_interval{0};
+    std::function<void(bool)> on_prack;
+    // RFC 3262 section 3, TS 24.379 and TS 24.281 clause 6.3.2.2.5.2 p3 2)b): the application's answers to the initial
+    // INVITE (a further provisional one, a 2xx) given while a reliable provisional response awaits its PRACK; sent in
+    // order once the PRACK has come and been answered (a failure answer goes at once and drops them).
+    std::vector<SipResponse> held_answers;
+    bool early_answer_sent = false;
     // RFC 3261 section 13.3.1.4: the 2xx sent, retransmitted over UDP until its ACK.
     std::string answer_text;
     std::chrono::milliseconds answer_interval{0};
@@ -146,8 +161,16 @@ struct SipEngine::Impl {
     // offer waiting for its answer (SipEngine::respond); its method.
     SipResponseHandler offer_handler;
     std::uint32_t offer_cseq = 0;
+    // UAC, RFC 3262 section 4: the RSeq of the last reliable provisional response to this side's re-INVITE
+    // acknowledged with PRACK (0 for each new re-INVITE); a retransmission of it (or an older one) is discarded.
+    std::uint32_t offer_received_rseq = 0;
+    // RFC 3311 section 5.1 (UAC): this side's re-INVITE offer was answered with SDP in a reliable provisional response,
+    // PRACKed: the peer may send an UPDATE with a new offer before the final response (TS 24.379 clause 6.3.3.1.8).
+    bool offer_answered_early = false;
     std::unique_ptr<resip::SipMessage> incoming_offer;
     bool terminating = false;
+    // SipEngine::answer_bye_later: a BYE received in the dialog is answered by the application.
+    bool application_answers_bye = false;
     std::vector<BodyPart> bye_parts;
     sip_detail::SdpOrigin sdp_origin;
     // The last SDP this side sent (a session refresh by re-INVITE repeats it).
@@ -186,6 +209,9 @@ struct SipEngine::Impl {
     // (RFC 3261 section 13.3.1.4), the session refresh and the session's expiry (RFC 4028 section 10).
     answer_retransmit,
     answer_timeout,
+    // RFC 3262 section 3: the reliable provisional response's retransmission and the end of the wait for its PRACK.
+    prack_retransmit,
+    prack_timeout,
     session_refresh,
     session_expiry,
   };
@@ -294,6 +320,7 @@ struct SipEngine::Impl {
   void accept_subscription(const resip::SipMessage &message, const SipResponse &response);
   void invite_response(const resip::SipMessage &message, Pending &entry);
   void offer_response(const resip::SipMessage &message, Pending &entry);
+  void offer_provisional(const resip::SipMessage &message, Pending &entry);
   void bye_response(const resip::SipMessage &message, Pending &entry);
   void send_ack(Dialog &dialog, std::uint32_t cseq, const std::string &answer = {});
   void receive_in_dialog(const resip::SipMessage &message);
@@ -304,17 +331,28 @@ struct SipEngine::Impl {
   void receive_offer(Dialog &dialog, const resip::SipMessage &message);
   void answer_offer(Dialog &dialog, const resip::SipMessage &offer, SipResponse response);
   void answer_invite(Dialog &dialog, const SipResponse &response);
-  void send_dialog_response(Dialog &dialog, const resip::SipMessage &request, const SipResponse &response,
+  // RFC 3262 (UAS): a reliable provisional answer (SipResponse::reliable) to the request: Require and RSeq among
+  // extra, the SDP answer (with the parts) as its body; the PRACK awaited once the answer is sent (arm_prack).
+  void reliable_provisional(Dialog &dialog, const resip::SipMessage &request, const SipResponse &response,
+                            SipResponse &answer, std::vector<SipHeader> &extra);
+  void arm_prack(Dialog &dialog, const resip::SipMessage &request, std::string text);
+  // RFC 3262 section 3: the PRACK did not come in 64*T1.
+  void prack_timed_out(const std::string &dialog_id);
+  // RFC 3262 section 3: the PRACK came: the answers held for it (Dialog::held_answers) go on, in order.
+  void send_held_answers(const std::string &dialog_id);
+  std::string send_dialog_response(Dialog &dialog, const resip::SipMessage &request, const SipResponse &response,
                             const std::vector<SipHeader> &extra);
   void send_offer(std::string_view dialog_id, std::string_view method, std::string sdp,
                   const std::vector<BodyPart> &parts, SipResponseHandler handler, const std::vector<SipHeader> &headers,
                   std::string offerless_answer = {});
   void end_dialog(std::string_view dialog_id, SipResponseHandler handler, const std::vector<SipHeader> &headers,
                   const std::vector<BodyPart> &parts);
+  bool bye_early(std::string_view dialog_id);
   // The identifier is a copy: callers pass the dialog's own, which goes with it.
   void terminate(std::string dialog_id, int cause);
   void report_media(const Dialog &dialog, const std::string &content_type, const std::string &body);
-  void session_timer_from(Dialog &dialog, const resip::SipMessage &message, bool as_uas);
+  void session_timer_from(Dialog &dialog, const resip::SipMessage &message, bool as_uas,
+                          std::optional<bool> uas_refresher = std::nullopt);
   void refresh_session(const std::string &dialog_id);
   void update_target(Dialog &dialog, const resip::SipMessage &message, bool from_response);
   [[nodiscard]] std::vector<SipHeader> session_headers(const Dialog &dialog, bool request) const;

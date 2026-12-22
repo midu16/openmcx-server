@@ -87,9 +87,11 @@ std::optional<SipResponse> McServer::ambient_callee_refusal(const SipMessage &me
   const auto reject = [&](int status, const std::string &warning = {}) {
     return ambient_rejected(response, user, status, warning);
   };
-  // Terminating participating function (TS 24.379 clause 11.1.6.3.2.1 steps 4 and 5).
+  // Terminating participating function (TS 24.379 clause 11.1.6.3.2.1 steps 4 and 5). Step 4 (TS 24.281 clause
+  // 15.3.2.1 p1 4)): no binding between the ID and a public user identity (not registered, or its service
+  // authorisation expired): 404.
   const auto *callee = by_id(request.target);
-  if (!callee || callee->expires <= std::time(nullptr)) return reject(480);
+  if (!callee || callee->expires <= std::time(nullptr)) return reject(404);
   Json callee_policy;
   try {
     callee_policy = callee_private_policy(request.target);
@@ -193,6 +195,7 @@ SipResponse McServer::ambient_invite(const SipMessage &message, const User &user
   // terminating client, no implicit floor request of the offerer, so no "mc_ssrc" (TS 24.380 clause 14.3.6).
   accept_implicit_floor_request(*leg, *message.remote_media, true);
   if (type == "remote-init") leg->implicit_audio_ssrc = 0;
+  session->ambient_no_grant = type == "remote-init" && !message.remote_media->implicit_request;
   response.status_code = 200;
   response.local_media = initial_answer_media(*leg);
   response.contact_uri = session->uri;
@@ -246,6 +249,9 @@ void McServer::ambient_floor(const std::shared_ptr<Session> &session, Leg &joine
   std::size_t connected = 0;
   for (const auto &leg : session_legs(*session)) connected += leg->active && leg->remote;
   if (connected < 2 || session->ambient_released) return;
+  // TS 24.379 clause 6.4 (its last paragraphs): without "mc_implicit_request" in the originator's offer a remotely
+  // initiated call is received without an implicit request to grant the floor to the terminating client.
+  if (session->ambient_no_grant) return;
   notices(*session, session->arbitrator->request(session->listened_to, monotonic_ms()));
   event("ambient_floor_granted", {{"user_id", session->listened_to}, {"session_uri", session->uri}});
 }
@@ -290,16 +296,22 @@ std::shared_ptr<McServer::Session> McServer::releasing_ambient(const std::vector
 // TS 24.379 clause 11.1.6.4.3, on the SIP 200 (OK) to the BYE of the listened-to user, steps 2 to 4: the BYE
 // to the listening user with the <release-reason>. A listening user whose call goes over its pre-established session
 // gets it from the terminating participating function as clause 11.1.6.3.2.3 says (pre_session_release_info).
-void McServer::release_ambient_listening(const Session &session) {
+// handler: the response to the BYE; returns whether a BYE whose response reaches it was sent.
+bool McServer::release_ambient_listening(const Session &session, SipResponseHandler handler) {
   McpttInfo release;
   release.release_reason = session.ambient_release_reason;
+  bool sent = false;
   for (const auto &leg : session_legs(session))
     if (leg->user == session.listening && !leg->awaiting_answer) {
       if (!leg->pre_session.empty())
         pre_session_release_info(leg, service_parts(release));
-      else
+      else if (handler && !sent && sip_.dialog_active(leg->dialog)) {
+        bye(leg->dialog, handler, {}, service_parts(release));
+        sent = true;
+      } else
         bye(leg->dialog, {}, {}, service_parts(release));
     }
+  return sent;
 }
 
 //------------------------------------------------------------------------------

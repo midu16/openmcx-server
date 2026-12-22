@@ -427,10 +427,13 @@ public:
   // peer's own SSRC, which this endpoint learns from the peer's first packet (floor_receive_ok); 0 matches no Ack.
   void set_peer_ssrc(std::uint32_t peer_ssrc) { peer_ssrc_ = peer_ssrc; }
 
-  // Caller transmits the initial packet; this method schedules repeats.
-  void send(const FloorPacket &packet, std::uint64_t now_ms);
+  // Caller transmits the initial packet; this method schedules repeats. The tag names what the message is about (the
+  // talker of a Floor Taken), for cancel(type, tag).
+  void send(const FloorPacket &packet, std::uint64_t now_ms, std::string tag = {});
   bool receive(const FloorPacket &ack);
   void cancel(FloorType type);
+  // Stops retransmitting the message of this type only when it was sent with this tag.
+  void cancel(FloorType type, std::string_view tag);
   std::vector<FloorPacket> tick(std::uint64_t now_ms);
 
   std::size_t pending() const { return pending_.size(); }
@@ -442,6 +445,7 @@ private:
     FloorPacket packet;
     std::uint64_t sent_at;
     unsigned count;
+    std::string tag;
   };
 
   std::uint32_t local_ssrc_, peer_ssrc_;
@@ -571,6 +575,14 @@ struct FloorArbitratorOptions {
   unsigned max_grant_transmissions{3};
   std::uint64_t idle_retry_ms{0}; // T7: deployment supplies radio-dependent interval
   unsigned max_idle_transmissions{10};
+  // TS 24.380 clause 6.3.6 (MCPTT): T11 (End of RTP dual) and T12 (Stop talking dual) of the 'dual floor control
+  // operation', 0: as T1 and T2.
+  std::uint64_t dual_media_idle_ms{0};
+  std::uint64_t dual_max_talk_ms{0};
+  // TS 24.380 clause 6.3.2.2 (MCPTT): a group configured for audio cut-in floor control (<mcptt-on-network-audio-
+  // cut-in>, TS 24.481): each new Floor Request revokes the floor from the current talker and is granted, whatever
+  // the priorities; no queueing; T3 counts as zero (clause 6.3.4.5.1).
+  bool audio_cut_in{false};
 };
 
 //------------------------------------------------------------------------------
@@ -591,6 +603,7 @@ public:
   // Call after initial Idle is sent. Release/T1/T3 arm this automatically.
   void start_idle(std::uint64_t now_ms) override;
   [[nodiscard]] FloorNotice queue_position(std::string_view participant) const override;
+  FloorNotice queue_status(std::string_view participant) override;
   [[nodiscard]] FloorState state() const override;
 
   [[nodiscard]] std::uint16_t revoke_cause() const override { return revoke_cause_; }
@@ -603,6 +616,8 @@ public:
   QueuedRequestsCancellation cancel_queued(const std::optional<std::vector<std::string>> &users) override;
   [[nodiscard]] std::vector<QueuedFloorRequest> queued_requests() const override;
   std::vector<FloorNotice> revoke(std::string_view participant, std::uint64_t now_ms, std::uint16_t cause) override;
+  // T20 (TS 24.581: T4) stopped: the grant of a queued request is no longer repeated.
+  void stop_grant_timer() override { queued_grant_ = false; }
   void initialise() override;
   void cache_constituent_request(const ConstituentFloorRequest &request) override;
   std::vector<FloorNotice> initialised(const std::optional<InitiatorFloorRequest> &initiator,
@@ -614,15 +629,27 @@ public:
 
   [[nodiscard]] std::optional<std::string> owner() const override;
   [[nodiscard]] bool is_authorized(std::string_view participant) const override;
+  [[nodiscard]] std::uint8_t owner_preemptive() const override { return owner_ ? owner_preemptive_ : 0; }
+  void set_successor(std::optional<FloorSuccessor> successor) override { successor_ = std::move(successor); }
+  [[nodiscard]] DualTimers dual_timers() const override {
+    return {options_.dual_media_idle_ms ? options_.dual_media_idle_ms : options_.media_idle_ms,
+            options_.dual_max_talk_ms ? options_.dual_max_talk_ms : max_talk_ms_};
+  }
 
 private:
   std::vector<FloorNotice> idle_notices() const;
   std::vector<FloorNotice> finish_owner(std::uint64_t now_ms);
+  FloorNotice report_position(std::string_view participant);
+  std::vector<FloorNotice> moved_positions(std::string_view requester);
 
   struct Queued {
     std::string participant;
     std::uint8_t priority;
     std::uint8_t preemptive{0};
+    // TS 24.380 clause 6.3.5.2.2 p1 3.b.iv., TS 24.581 clause 6.3.5.2.2 p1 3.c.iv.: the participant requested its queue status (a Queue
+    // Position Request), and the position the last Queue Position Info sent to it reported (0: none).
+    bool status_requested{false};
+    std::uint8_t reported_position{0};
   };
 
   std::vector<Queued> queue_;
@@ -644,6 +671,16 @@ private:
   // TS 24.380 clause 6.3.4.8: 'G: Initialising', and the floor requests of the constituent MCPTT groups cached in it.
   bool initialising_{false};
   std::vector<ConstituentFloorRequest> constituent_requests_;
+
+  // TS 24.380 clauses 6.3.4.3.2 and 6.3.6.3.9: the overriding participant of the 'dual floor control operation'.
+  std::optional<FloorSuccessor> successor_;
+  // T1 and T2 of the current burst when the overriding participant took the floor over (its T11 and T12), 0: the
+  // configured ones.
+  std::uint64_t burst_media_idle_ms_{0}, burst_max_talk_ms_{0};
+  [[nodiscard]] std::uint64_t media_idle_ms() const {
+    return burst_media_idle_ms_ ? burst_media_idle_ms_ : options_.media_idle_ms;
+  }
+  [[nodiscard]] std::uint64_t talk_ms() const { return burst_max_talk_ms_ ? burst_max_talk_ms_ : max_talk_ms_; }
 
   std::vector<std::string> authorized_;
   std::optional<std::string> owner_;

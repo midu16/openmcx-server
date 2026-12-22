@@ -4,6 +4,8 @@
 
 // Call setup control over a pre-established session (include/mcx/pre_established.hpp): the "MCPC" messages of
 // TS 24.380 clause 8.3 on the RTCP APP framing of clause 8.1, and the state machines of clauses 9.2.2 and 9.3.2.
+// TS 24.380 clauses 9.1 and 9.3.2.1: one 'pre-established session' state machine per session at the participating
+// function, which informs the client by Connect and Disconnect; a message with no procedure in a state is discarded.
 //
 // Specifications: TS 24.380 V19.2.0 (Rel-19), TS 24.379 V19.7.0 (Rel-19), RFC 3550.
 

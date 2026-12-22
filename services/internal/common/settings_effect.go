@@ -27,11 +27,11 @@ var settingsWithoutEffectNames = map[string][]string{
 	mcdataProfileNS:  append([]string{"allow-create-delete-user-alias"}, rightsWithoutEffect...),
 	"urn:3gpp:ns:mcpttServiceConfig:1.0": {"time-warning", "hang-time-warning", "max-user-request-time", "num-levels-group-hierarchy",
 		"num-levels-user-hierarchy", "T11-end-of-RTP-dual", "T12-stop-talking-dual"},
-	"urn:3gpp:ns:mcvideoServiceConfig:1.0": {"num-levels-group-hierarchy", "num-levels-user-hierarchy", "reception-hang-time",
+	"urn:3gpp:ns:mcvideoServiceConfig:1.0": {"num-levels-group-hierarchy", "num-levels-user-hierarchy",
 		"T6-reception-granted", "T11-stream-reception-idle", "C6-reception-granted", "C7-reception-accpeted",
 		"C11-media-receivers"},
 	mcpttgiNS: {"on-network-group-priority", "mcvideo-on-network-group-priority", "mcdata-on-network-group-priority",
-		"on-network-reception-hang-timer", "preferred-voice-encodings", "level-within-group-hierarchy",
+		"preferred-voice-encodings", "level-within-group-hierarchy",
 		"level-within-user-hierarchy", "mcvideo-maximum-simultaneous-mcvideo-transmitting-group-members"},
 }
 

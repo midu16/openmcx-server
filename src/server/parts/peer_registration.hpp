@@ -30,13 +30,13 @@
 namespace mcx {
 //------------------------------------------------------------------------------
 // A user as peer registration sees it: its MC service ID, client ID, serving peer (empty for a user served here), the
-// end of its service authorization, its affiliated groups and whether those affiliations are current (while the
-// user's affiliation subscription lasts).
+// end of its service authorization and its affiliated groups. TS 24.379 clause 9.2.2.2.6 (TS 24.281 clause 8.2.2.2.6,
+// TS 24.282 clause 8.3.2.6) makes the PUBLISH depend on the (de-)affiliation alone, not on any affiliation status
+// subscription of the user.
 struct PeerUser {
   std::string id, client, peer;
   std::int64_t expires = 0;
   std::set<std::string> groups;
-  bool affiliations_current = true;
 };
 
 //------------------------------------------------------------------------------
@@ -54,6 +54,10 @@ public:
   // TS 24.379 clause 9.2.2.2.6, last paragraph: the server owning the group refused the (de-)affiliation of a user
   // served here (a final response above 299).
   virtual void registration_refused(const std::string &id, const std::string &group, bool deaffiliation) = 0;
+  // TS 24.379 clause 9.2.2.2.7 (TS 24.281 clause 8.2.2.2.7): the server owning the group accepted (2xx) a served user's
+  // affiliation (affiliate) or de-affiliation to it: the user's group information entry takes the outcome. The MCData
+  // server keeps no such entries.
+  virtual void registration_confirmed(const std::string & /*id*/, const std::string & /*group*/, bool /*affiliate*/) {}
   // Whether this server takes affiliations from its peers (it controls groups).
   [[nodiscard]] virtual bool registration_accepted() const = 0;
   // The user with the MC service ID (as the server finds it).

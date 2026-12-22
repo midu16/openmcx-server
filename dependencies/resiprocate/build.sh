@@ -2,7 +2,7 @@
 #
 # OpenMCS Licence Information : AGPL-3.0-or-later
 #
-# reSIProcate for the SIP engine (prototype/resiprocate, dependencies/resiprocate/README.md): downloads the pinned tag
+# reSIProcate for the SIP engine (dependencies/resiprocate/README.md): downloads the pinned tag
 # of OpenMCS's fork (github.com/openMCS/resiprocate: the 1.14.0 release with OpenMCS's patches as commits), checks its
 # SHA-256, and builds the static rutil, resip and dum libraries with OpenSSL only (no repro, media, TURN, tests, popt,
 # GeoIP, DTLS).

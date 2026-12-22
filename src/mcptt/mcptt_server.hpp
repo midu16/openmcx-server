@@ -58,6 +58,32 @@ class McpttServer final : public McServer {
   // Helper: the SSRC the server sends with on the leg's floor control channel, its Floor Ack retransmission set up.
   std::uint32_t floor_channel(Leg &leg);
 
+  // ---- Dual floor control (dual_floor.cpp): TS 24.380 clause 6.3.6 ----
+  // TS 24.380 clause 6.3.4.4.7 step 1 b (local policy, the server's setting dual_floor): a pre-emptive Floor
+  // Request in 'G: Floor Taken' lets both talk instead of revoking the current speaker. Returns true when the request
+  // started the 'dual floor control operation' (clause 6.3.6.2.2).
+  bool start_dual_floor(Leg &leg, const std::shared_ptr<Session> &session, std::uint8_t priority,
+                        std::uint8_t preemptive);
+  // TS 24.380 clause 6.3.6.3.7: a Floor Request of the overriding participant.
+  void dual_floor_request(Leg &leg, const Session &session);
+  // TS 24.380 clause 6.3.5.5.3 step 2 with clause 6.3.6.3.6 (a Floor Release of the overriding participant) and
+  // clause 6.3.5.6.5 step 2 (of the overriding participant after the Floor Revoke of clause 6.3.6.3.4). Returns true
+  // when the release was one of them.
+  bool dual_floor_release(Leg &leg, const std::shared_ptr<Session> &session);
+  // How the 'dual floor control operation' ends: T11 expiry (clause 6.3.6.3.3), T12 expiry (clause 6.3.6.3.4), a
+  // Floor Release (clause 6.3.6.3.6), the overriding participant leaving (clause 6.3.6.3.8).
+  enum class DualEnd { t11, t12, release, left };
+  void end_dual_floor(const std::shared_ptr<Session> &session, DualEnd how);
+  // TS 24.380 clause 6.3.6.3.2 NOTE 2 (local policy): what a participant listens to during the dual floor.
+  enum class DualListening { both, overriding_only, overridden_only };
+  [[nodiscard]] DualListening dual_listening(const Session &session, const Leg &leg) const;
+  // Helper: the arbitrator's successor (FloorSuccessor) from the dual floor's state.
+  static FloorSuccessor dual_successor(const Session::DualFloor &dual);
+
+  void floor_takeover(const Session &session, const FloorNotice &notice) override;
+  void dual_media(Leg &leg) override;
+  [[nodiscard]] bool media_reaches(const Leg &from, const Leg &to) const override;
+
   // ---- Service hooks of McServer (here and mcptt_server.cpp) ----
   //------------------------------------------------------------------------------
   // TS 24.380 clause 6.3.5: a media plane control packet is a floor control message.
@@ -104,8 +130,9 @@ class McpttServer final : public McServer {
                                                                const std::shared_ptr<Session> &session) override;
 
   //------------------------------------------------------------------------------
-  // TS 24.379 clause 6.3.8: the core supervises an MCPTT call alone.
-  void service_session_tick(const std::shared_ptr<Session> & /*session*/, std::uint64_t /*now*/) override {}
+  // TS 24.379 clause 6.3.8: the core supervises an MCPTT call; TS 24.380 clause 6.3.6 (dual_floor.cpp): T11 and T12 of the 'dual floor control operation', and the overriding
+  // participant leaving (clause 6.3.6.3.8).
+  void service_session_tick(const std::shared_ptr<Session> &session, std::uint64_t now) override;
 
   //------------------------------------------------------------------------------
   // TS 24.379 clause 11.1.1: the MCPTT private calls are "private" and "first-to-answer" only.

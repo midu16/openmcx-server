@@ -11,6 +11,7 @@
 #pragma once
 #include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -81,6 +82,11 @@ std::string reencrypt(std::string_view xml, const Key &from, const Key &to);
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.6.2.4.1: true when the document holds <EncryptedData> or an encrypted URI.
 bool is_protected(std::string_view xml);
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.6.2.4.1 for the named elements (local names) of a document: for each one present, whether its
+// content is confidentiality protected. Throws when the document is not well-formed.
+std::map<std::string, bool> element_protection(std::string_view xml, const std::set<std::string> &names);
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.6.2.4.1: the XPK-ID (KeyName, or the key-id of an encrypted URI) of protected content, which

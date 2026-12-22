@@ -15,6 +15,7 @@
 #include "mcx/transmission.hpp"
 
 #include <cstdio>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -165,7 +166,7 @@ void test_relay() {
   check(out.upstream.size() == 1 && out.upstream[0].type == FloorType::Ack &&
             read_source(*field(out.upstream[0], FloorFieldId::Source)) == 3 &&
             read_message_type(*field(out.upstream[0], FloorFieldId::MessageType)) == FloorType::Idle,
-        "Floor Ack with Source 3 for the Floor Idle");
+        "req 24.380:6.5.4.8/p1/2.*2#2 Floor Ack with Source 3 for the Floor Idle");
   check(!floor.talker(), "nobody permitted after Floor Idle");
 
   // TS 24.380 clause 6.5.5.2.2: a client joining later is told the last floor state, with its own sequence.
@@ -174,6 +175,46 @@ void test_relay() {
   check(out.downstream.size() == 1 && out.downstream[0].second.type == FloorType::Idle &&
             read_message_sequence(*field(out.downstream[0].second, FloorFieldId::MessageSequence)) == 1,
         "late client told Floor Idle");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.5.4.9, 6.5.4.17, 6.5.5.3.12 and 6.5.5.4.9 (multi-talker): a Floor Taken with the I-bit leaves a
+// client with permission in 'P: has permission'; a Floor Release Multi Talker with a Track Info reaches the client its
+// last <Participant Reference> names, without the Track Info; one without reaches every client but the user named; the
+// states are kept, no acknowledgement is asked.
+// req 24.380:6.5.4.17/p1/1.
+// req 24.380:6.5.4.17/p1/2.
+// req 24.380:6.5.4.17/p1/3.
+// req 24.380:6.5.5.3.12/p1/1.
+// req 24.380:6.5.5.3.12/p1/2.
+// req 24.380:6.5.5.4.6/p1/3.
+// req 24.380:6.5.5.4.9/p1/1.
+// req 24.380:6.5.5.4.9/p1/2.
+void test_multi_talker() {
+  NonControllingFloor floor(next_reference);
+  floor.add(carol, true);
+  floor.add(dave, true);
+  floor.from_client(carol, {FloorType::Request, false, 9, {priority_field(5)}});
+  floor.from_controlling({FloorType::Granted, true, 3,
+                          {duration_field(30), priority_field(5), audio_ssrc_field(0xabc), floor_indicator_field(0x8080),
+                           track_info_field({1, "unknown", {*floor.reference(carol)}})}});
+  check(floor.permitted(carol), "carol granted");
+  auto out = floor.from_controlling({FloorType::Taken, true, 3,
+                                     {message_sequence_field(5), granted_party_identity_field("sip:x@mcx.test"),
+                                      floor_indicator_field(0x8080)}});
+  check(out.downstream.size() == 2 && floor.permitted(carol), "req 24.380:6.5.5.4.6/p1/3. multi-talker Floor Taken keeps the permission");
+  out = floor.from_controlling({FloorType::ReleaseMultiTalker, false, 3,
+                                {user_id_field("sip:x@mcx.test"), audio_ssrc_field(0xdef), floor_indicator_field(0x8080),
+                                 track_info_field({1, "unknown", {*floor.reference(dave)}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == dave &&
+            !field(out.downstream[0].second, FloorFieldId::TrackInfo),
+        "req 24.380:6.5.4.17/p1/2. and 3. Floor Release Multi Talker to the client named, without the Track Info");
+  out = floor.from_controlling({FloorType::ReleaseMultiTalker, true, 3,
+                                {user_id_field(carol), audio_ssrc_field(0xabc), floor_indicator_field(0x8080)}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == dave && !out.downstream[0].second.ack_required &&
+            out.upstream.empty(),
+        "req 24.380:6.5.5.3.12/p1/1. and 6.5.5.4.9/p1/1. Floor Release Multi Talker to every client but the one released");
+  check(floor.permitted(carol) && !floor.permitted(dave), "req 24.380:6.5.5.4.9/p1/2. and 6.5.5.3.12/p1/2. states kept");
 }
 
 //------------------------------------------------------------------------------
@@ -212,6 +253,95 @@ void test_refusals_and_release() {
                                 {message_sequence_field(1), granted_party_identity_field("x"), audio_ssrc_field(1)}});
   check(out.downstream.size() == 1 && out.downstream[0].first == dave, "removed client not reached");
   check(floor.from_client(carol, {FloorType::Request, false, 9, {}}).upstream.empty(), "removed client ignored");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.5.4.7 to 6.5.4.9, 6.5.5.3.6, 6.5.5.4.4, 6.5.5.4.6 and 6.5.5.5.2: the messages the controlling
+// function sends on the link that the lab's controlling function never sends (a Track Info on a Floor Idle or Floor
+// Taken for one client, the acknowledgement bit on a Floor Taken, a Floor Ack downstream), and Floor Deny / Floor
+// Taken reaching a client, with the state the participant interface is left in.
+void test_link_messages() {
+  NonControllingFloor floor(next_reference);
+  const std::string erin = "sip:erin@mcx.test";
+  floor.add(carol, true);
+  floor.add(dave, true);
+  floor.add(erin, false);
+  const auto c = *floor.reference(carol), d = *floor.reference(dave), e = *floor.reference(erin);
+
+  floor.from_client(dave, {FloorType::Request, false, 9, {priority_field(5)}});
+  check(floor.passive_queue() == std::vector<std::string>{dave}, "dave's request in the passive queue");
+  auto out = floor.from_controlling(
+      {FloorType::Deny, false, 3, {reject_cause_field(1), track_info_field({1, "unknown", {d}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == dave,
+        "req 24.380:6.5.4.7/p1/1. the last Participant Reference names the client");
+  check(!out.downstream.empty() && !field(out.downstream[0].second, FloorFieldId::TrackInfo),
+        "req 24.380:6.5.4.7/p1/2. the only reference: the Track Info field removed");
+  check(!out.downstream.empty() && out.downstream[0].second.type == FloorType::Deny,
+        "req 24.380:6.5.4.7/p1/3. req 24.380:6.5.5.3.6/p1/1. the Floor Deny forwarded to the floor participant");
+  check(floor.passive_queue().empty(), "req 24.380:6.5.4.7/p1/4. the request removed from the passive queue");
+  check(floor.state(dave) == NonControllingFloor::State::NoPermission,
+        "req 24.380:6.5.5.3.6/p1/3. 'P: has no permission' kept");
+
+  out = floor.from_controlling(
+      {FloorType::Idle, false, 3, {message_sequence_field(5), track_info_field({0, "unknown", {7, e}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == erin &&
+            read_track_info(*field(out.downstream[0].second, FloorFieldId::TrackInfo)).references ==
+                std::vector<std::uint32_t>{7},
+        "req 24.380:6.5.4.8/p1/1. a Floor Idle with a Track Info to the client named, its reference removed");
+  out = floor.from_controlling({FloorType::Taken, false, 3,
+                                {message_sequence_field(6), granted_party_identity_field(carol), audio_ssrc_field(1),
+                                 track_info_field({0, "unknown", {e}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == erin &&
+            out.downstream[0].second.type == FloorType::Taken &&
+            !field(out.downstream[0].second, FloorFieldId::TrackInfo),
+        "req 24.380:6.5.4.9/p1/1. a Floor Taken with a Track Info to the client named, the field removed");
+  out = floor.from_controlling(
+      {FloorType::Taken, true, 3, {message_sequence_field(7), granted_party_identity_field(carol), audio_ssrc_field(1)}});
+  check(out.upstream.size() == 1 && out.upstream[0].type == FloorType::Ack &&
+            read_source(*field(out.upstream[0], FloorFieldId::Source)) == 3 &&
+            read_message_type(*field(out.upstream[0], FloorFieldId::MessageType)) == FloorType::Taken,
+        "req 24.380:6.5.4.9/p1/2.*2#2 Floor Ack with Source 3 and Message Type Floor Taken");
+
+  floor.from_client(carol, {FloorType::Request, false, 9, {priority_field(5)}});
+  floor.from_controlling({FloorType::Granted, false, 3,
+                          {duration_field(30), priority_field(5), audio_ssrc_field(0xabc),
+                           track_info_field({1, "unknown", {c}})}});
+  check(floor.state(carol) == NonControllingFloor::State::HasPermission, "carol granted");
+  out = floor.from_controlling({FloorType::Ack, false, 3,
+                                {source_field(2), message_type_field(FloorType::Granted),
+                                 track_info_field({0, "unknown", {c}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == carol &&
+            out.downstream[0].second.type == FloorType::Ack,
+        "req 24.380:6.5.5.4.4/p1/1. a Floor Ack of the floor control server interface to the permitted client");
+  check(floor.state(carol) == NonControllingFloor::State::HasPermission,
+        "req 24.380:6.5.5.4.4/p1/2. 'P: has permission' kept");
+  out = floor.from_controlling({FloorType::Taken, false, 3,
+                                {message_sequence_field(8), granted_party_identity_field(dave), audio_ssrc_field(2),
+                                 track_info_field({0, "unknown", {c}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == carol &&
+            out.downstream[0].second.type == FloorType::Taken,
+        "req 24.380:6.5.5.4.6/p1/1. a Floor Taken to the client holding the permission");
+  check(floor.state(carol) == NonControllingFloor::State::NoPermission,
+        "req 24.380:6.5.5.4.6/p1/3. no multi-talker I-bit: 'P: has no permission'");
+
+  floor.from_client(carol, {FloorType::Request, false, 9, {priority_field(5)}});
+  floor.from_controlling({FloorType::Granted, false, 3,
+                          {duration_field(30), priority_field(5), audio_ssrc_field(0xabc),
+                           track_info_field({1, "unknown", {c}})}});
+  floor.from_client(carol, {FloorType::Release, false, 9, {}});
+  const auto releasing = floor.state(carol);
+  out = floor.from_controlling({FloorType::Ack, false, 3,
+                                {source_field(2), message_type_field(FloorType::Release),
+                                 track_info_field({0, "unknown", {c}})}});
+  check(out.downstream.size() == 1 && out.downstream[0].first == carol &&
+            out.downstream[0].second.type == FloorType::Ack,
+        "req 24.380:6.5.5.5.2/p2/1. in any state: a Floor Ack of the floor control server interface to the client");
+  check(floor.state(carol) == releasing, "req 24.380:6.5.5.5.2/p2/2. the current state kept");
+
+  floor.from_client(dave, {FloorType::Request, false, 9, {priority_field(5)}});
+  check(!floor.passive_queue().empty(), "dave queued again");
+  floor.from_controlling({FloorType::Idle, false, 3, {message_sequence_field(9)}});
+  check(floor.passive_queue().empty(), "req 24.380:6.5.4.8/p1/3. Floor Idle empties the passive floor request queue");
 }
 
 //------------------------------------------------------------------------------
@@ -531,15 +661,159 @@ void test_transmission_relay() {
 
 } // namespace
 
+//------------------------------------------------------------------------------
+// TS 24.581 clause 6.5.2.3.3 steps 2 and 3: the active transmission request queue of an MCVideo call joined to a
+// temporary group session goes up as Transmission Requests in its order: the client's own fields (2.a.i.), its
+// temporary identifier at the end of a Track Info it sent (2.a.ii.) or in a Track Info of its own with the negotiated
+// queueing and the participant type (2.a.iii.), then the passive queue (step 3); the client with the permission and an
+// unknown one are skipped.
+void test_transmission_move_queue() {
+  using namespace mcx::transmission;
+  NonControllingTransmission relay(video_reference);
+  relay.add(carol, true, "unknown", false, true);
+  relay.add(dave, true);
+  relay.add("sip:erin@mcx.test", false, "dispatcher");
+  const auto dave_ref = *relay.reference(dave), erin_ref = *relay.reference("sip:erin@mcx.test");
+  const FloorField crafted = track_info_field(TrackInfo{0, "PROB", {42}});
+  auto out = relay.move_queue({{dave, {Type::Request, true, 5, {priority_field(1)}}},
+                               {"sip:erin@mcx.test", {Type::Request, false, 0, {priority_field(1), crafted}}},
+                               {carol, {Type::Request, false, 0, {priority_field(1)}}},
+                               {"sip:frank@mcx.test", {Type::Request, false, 0, {}}}});
+  check(out.upstream.size() == 2 && out.downstream.empty(), "one Transmission Request per queued client");
+  check(out.upstream[0].type == Type::Request && !out.upstream[0].ack_required && field(out.upstream[0], Field::Priority),
+        "the client's fields, no acknowledgement asked");
+  check(read_track_info(*field(out.upstream[0], Field::TrackInfo)) == TrackInfo{1, "unknown", {dave_ref}},
+        "a Track Info of its own: queueing, participant type, the temporary identifier first");
+  check(read_track_info(*field(out.upstream[1], Field::TrackInfo)) == TrackInfo{0, "PROB", {42, erin_ref}},
+        "the temporary identifier at the end of the client's Track Info");
+  check(read_user_id(*field(out.upstream[0], Field::UserId)) == dave, "the User ID of the requester");
+  check(relay.passive_queue() == std::vector<std::string>{dave, "sip:erin@mcx.test"}, "passive queue in order");
+  check(relay.move_queue({}).upstream.empty(), "no active queue, nothing sent");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.5.4.2 and 6.5.5.2 to 6.5.5.4: the floor participant interface of each client, state by state:
+// the passive queue of a queueing client's Floor Request, the indication that a Floor Ack is expected for each
+// message asking for one (only an expected Floor Ack goes on to the controlling function), the permission a Floor
+// Granted gives and a Floor Idle takes, and the Floor Release expected after a Floor Revoke for unpermitted media.
+void test_participant_interface_states() {
+  NonControllingFloor relay(next_reference);
+  const std::string erin = "sip:erin@mcx.test", frank = "sip:frank@mcx.test";
+  relay.add(erin, true);
+  relay.add(frank, false);
+  // TS 24.380 6.5.5.2.2 p1 1.
+  check(relay.state(erin) == NonControllingRelay::State::NoPermission &&
+            relay.state(frank) == NonControllingRelay::State::NoPermission,
+        "a client that accepted the invitation: 'P: has no permission'");
+  (void)relay.from_client(erin, {FloorType::Request, false, 0, {}});
+  (void)relay.from_client(frank, {FloorType::Request, false, 0, {}});
+  // TS 24.380 6.5.4.2 p1 2.
+  check(relay.passive_queue() == std::vector<std::string>{erin},
+        "the Floor Request of the queueing client stored in the passive floor request queue, not the other's");
+
+  const auto to = [&](FloorType type, const std::string &client, bool ack) {
+    return relay.from_controlling(
+        {type, ack, 0, {reject_cause_field(1), track_info_field({0, "unknown", {*relay.reference(client)}})}});
+  };
+  // The client's Floor Ack for the message type: how many go on to the controlling function.
+  const auto ack_from = [&](const std::string &client, FloorType acknowledged) {
+    return relay.from_client(client, {FloorType::Ack, false, 0, {source_field(0), message_type_field(acknowledged)}})
+        .upstream.size();
+  };
+  const auto ack_expected = [&](FloorType type, const std::string &client) {
+    if (ack_from(client, type) != 0) return false; // none expected before the message
+    (void)to(type, client, false);
+    if (ack_from(client, type) != 0) return false; // none for a message without the acknowledgement bit
+    (void)to(type, client, true);
+    return ack_from(client, type) == 1 && ack_from(client, type) == 0; // the one expected, once
+  };
+  // 'P: has no permission'.
+  // TS 24.380 6.5.5.3.2 p1 2.
+  check(ack_expected(FloorType::Idle, frank), "Floor Idle: the Floor Ack expected");
+  // TS 24.380 6.5.5.3.3 p1 2.
+  check(ack_expected(FloorType::Taken, frank), "Floor Taken: the Floor Ack expected");
+  // TS 24.380 6.5.5.3.6 p1 2.
+  check(ack_expected(FloorType::Deny, frank), "Floor Deny: the Floor Ack expected");
+  // TS 24.380 6.5.5.3.7 p1 2.
+  check(ack_expected(FloorType::QueuePositionInfo, erin), "Floor Queue Position Info: the Floor Ack expected");
+  check(ack_from(erin, FloorType::Granted) == 0, "no Floor Ack expected for a Floor Granted not sent");
+  (void)to(FloorType::Granted, erin, true);
+  // TS 24.380 6.5.5.3.5 p1 2.
+  check(ack_from(erin, FloorType::Granted) == 1, "Floor Granted: the Floor Ack expected");
+  // TS 24.380 6.5.5.3.5 p1 3.
+  check(relay.state(erin) == NonControllingRelay::State::HasPermission, "Floor Granted: 'P: has permission'");
+
+  // 'P: has permission'.
+  // TS 24.380 6.5.5.4.7 p1 2.
+  check(ack_expected(FloorType::Revoke, erin) && relay.state(erin) == NonControllingRelay::State::HasPermission,
+        "Floor Revoke: the Floor Ack expected, 'P: has permission' kept");
+  (void)to(FloorType::Idle, erin, true);
+  // TS 24.380 6.5.5.4.5 p1 2. TS 24.380 6.5.5.4.5 p1 3.
+  check(ack_from(erin, FloorType::Idle) == 1 && relay.state(erin) == NonControllingRelay::State::NoPermission,
+        "Floor Idle: the Floor Ack expected, 'P: has no permission'");
+  (void)to(FloorType::Granted, erin, false);
+  check(ack_from(erin, FloorType::Taken) == 0, "no Floor Ack expected before the Floor Taken");
+  (void)to(FloorType::Taken, erin, true);
+  // TS 24.380 6.5.5.4.6 p1 2.
+  check(ack_from(erin, FloorType::Taken) == 1, "Floor Taken in 'P: has permission': the Floor Ack expected");
+
+  // RTP media from a client without the permission.
+  const auto revoke = relay.unpermitted_media(frank);
+  check(revoke && revoke->type == FloorType::Revoke, "Floor Revoke #3");
+  // TS 24.380 6.5.5.3.9 p2 2.
+  check(!relay.unpermitted_media(frank) &&
+            relay.from_client(frank, {FloorType::Release, false, 0, {}}).upstream.empty() &&
+            relay.from_client(frank, {FloorType::Release, false, 0, {}}).upstream.size() == 1,
+        "a Floor Release expected: the next one ends here, a later one goes on");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clauses 6.5.4.8 and 6.5.4.9 with clause 6.3.6: the dual floor at the non-controlling function. A Floor
+// Taken with the G-bit stores the overriding participant's SSRC and keeps the client sending media permitted; the
+// Floor Idle with the G-bit discards it and the client stays permitted; a Floor Taken without it (the general floor
+// handed to the overriding participant, clause 6.3.4.3.2) ends that client's permission.
+void test_dual_floor() {
+  // req 24.380:6.5.4.9/p1/2.*1
+  NonControllingFloor floor(next_reference);
+  floor.add(carol, true);
+  floor.add(dave, false);
+  (void)floor.from_client(carol, {FloorType::Request, false, 9, {priority_field(5)}});
+  (void)floor.from_controlling({FloorType::Granted, true, 3,
+                                {duration_field(30), priority_field(5), audio_ssrc_field(0xabc),
+                                 floor_indicator_field(0x8000), track_info_field({1, "unknown", {*floor.reference(carol)}})}});
+  check(floor.permitted(carol), "carol talks");
+  auto out = floor.from_controlling({FloorType::Taken, false, 3,
+                                     {granted_party_identity_field("sip:alice@mcx.test"), message_sequence_field(5),
+                                      audio_ssrc_field(0xdef), floor_indicator_field(0x8200)}});
+  check(out.downstream.size() == 2 && floor.dual_ssrc() == std::optional<std::uint32_t>{0xdef},
+        "req 24.380:6.5.4.9/p1/2.-5 Floor Taken with the G-bit to every client, the dual floor SSRC stored");
+  check(floor.permitted(carol) && !floor.permitted(dave), "the overridden client keeps its permission");
+  out = floor.from_controlling({FloorType::Idle, false, 3, {message_sequence_field(6), floor_indicator_field(0x8200)}});
+  check(out.downstream.size() == 2 && !floor.dual_ssrc() && floor.permitted(carol),
+        "req 24.380:6.5.4.8/p1/2.*1 Floor Idle with the G-bit to every client, the SSRC discarded, carol still permitted");
+  (void)floor.from_controlling({FloorType::Taken, false, 3,
+                                {granted_party_identity_field("sip:alice@mcx.test"), message_sequence_field(7),
+                                 audio_ssrc_field(0xdef), floor_indicator_field(0x8200)}});
+  (void)floor.from_controlling({FloorType::Taken, false, 3,
+                                {granted_party_identity_field("sip:alice@mcx.test"), message_sequence_field(8),
+                                 audio_ssrc_field(0xdef), floor_indicator_field(0x8000)}});
+  check(!floor.permitted(carol), "a Floor Taken without the G-bit ends the overridden client's permission");
+}
+
 int main() {
   test_track_info();
   test_floor_request_body();
   test_relay();
+  test_multi_talker();
   test_refusals_and_release();
+  test_link_messages();
   test_move_queue();
   test_transmission_request_body();
   test_transmission_ack();
   test_transmission_relay();
+  test_transmission_move_queue();
+  test_participant_interface_states();
+  test_dual_floor();
   if (failures) return 1;
   std::puts("non-controlling function tests passed");
   return 0;

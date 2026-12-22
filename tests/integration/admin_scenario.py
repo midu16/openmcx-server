@@ -666,9 +666,10 @@ def main():
         listed = helper('api', token, 'GET', '/v1/groups')
         group = next(candidate for candidate in listed['body']['groups'] if candidate['id'] == ops)
         group['members'] = [element for element in group['members'] if element != erin_id]
+        # Read before the PUT: the GMS's new key can reach alice before the PUT's answer.
+        key_with_erin = status('client-a').get('group_key_id')
         saved = helper('api', token, 'PUT', '/v1/groups/' + quote(ops, safe=''), listed['etag'], json.dumps(group))
         check('ADM-10 alice removes erin from operations', saved['status'] == 200, saved)
-        key_with_erin = status('client-a').get('group_key_id')
         wait(
             'ADM-10 the GMS no longer lists erin',
             lambda: gms_group(ops) and erin_id not in gms_group(ops).get('members', []),

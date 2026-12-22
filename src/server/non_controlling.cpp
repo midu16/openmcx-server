@@ -67,6 +67,10 @@ void McServer::invite_non_controlling(const std::shared_ptr<Session> &session) {
       info.calling_group = session->group;
       info.calling_user = session->initiator;
       info.functional_alias = session->initiator_alias;
+      // The call type, as in the invitation of a member (invite_member): the non-controlling function copies the body
+      // to its own invitations (TS 24.281 clause 6.3.4.1.2) and refuses its clients' conference subscriptions in a
+      // broadcast group call (clause 9.2.3.5.1).
+      if (session->broadcast) info.broadcast = true;
       // Clause 6.3.3.1.2 step 11 with clauses 6.3.3.1.6 and 6.3.3.1.19: over a temporary group session in the
       // in-progress emergency or imminent peril state, the <emergency-ind> (with <alert-ind>) or <imminentperil-ind>
       // element and the Resource-Priority header field of that state, as in the invitation of a member
@@ -137,6 +141,53 @@ void McServer::link_progress(const std::shared_ptr<Leg> &leg, const SipResponse 
   if (awaited) session->required.insert(leg->user);
   event("non_controlling_required",
         {{"group_id", leg->user}, {"status", answer.status_code}, {"awaited", awaited}, {"session_uri", session->uri}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.1.5.2.2 (TS 24.379 clause 10.1.1.5.2.2): a response of a client the non-controlling function
+// invited for a call it started for the temporary group session (not a call joined to it, nor one placed on the
+// temporary group by a client of the group).
+// - p3: "Upon receiving the first 18x response [...] not containing a P-Answer-State header field, and if a SIP 183
+//   (Session Progress) response has not already been sent", 1) a SIP 183 (Session Progress) of clause 6.3.4.2.2.1
+//   (the function's PSI, the Contact with the service's media feature tags, Supported "tdialog") 2) is forwarded to
+//   the controlling function. The engine reports each provisional response of a client but 100 (each is cached for
+//   step 7 of clause 6.3.3.2.3.2, clause 9.2.1.5.1 p3 2)); the 183 goes once (nc_progress_sent). An 18x
+//   with P-Answer-State "Unconfirmed" (a terminating participating function's in automatic commencement mode) brings
+//   the early 200 (OK) of p4 only "if [the function] supports media buffering", which this one does not: it is taken
+//   as any 18x here (local policy; the clause has no step for that case).
+// - p6: a required member's SIP 3xx, 4xx, 5xx or 6xx response "with a warning text set to "195 user participates under
+//   another constituent group"" (MCPTT 196) counts as its answer: the 200 (OK) to the controlling function does not
+//   wait for it, and it is no refusal (complete_setup).
+void McServer::nc_member_response(const std::shared_ptr<Session> &session, const std::string &id,
+                                  const SipResponse &response) {
+  if (!current_session(session) || session->nc_merged || session->nc_originated) return;
+  const auto found = legs_.find(session->nc_link);
+  if (found == legs_.end() || !found->second->awaiting_answer) return;
+  const auto link = found->second;
+  if (response.status_code > 100 && response.status_code < 200) {
+    if (session->nc_progress_sent) return;
+    session->nc_progress_sent = true;
+    SipResponse progress;
+    progress.status_code = 183;
+    progress.reason = "Session Progress";
+    progress.contact_uri = session->uri;
+    progress.focus = true;
+    progress.peer_route = link->answer.peer_route;
+    progress.headers.push_back({"Supported", "tdialog"});
+    answer_leg(link, progress);
+    event("non_controlling_progress",
+          {{"group_id", session->group}, {"user_id", id}, {"status", response.status_code}, {"session_uri", session->uri}});
+    return;
+  }
+  if (response.status_code < 300 || !session->required.contains(id)) return;
+  const auto elsewhere = warn(Warning::participates_elsewhere);
+  for (const auto &header : response.headers)
+    if (header.name == "Warning" && header.value.find(elsewhere) != std::string::npos) {
+      session->nc_elsewhere.insert(id);
+      event("non_controlling_required_elsewhere",
+            {{"group_id", session->group}, {"user_id", id}, {"status", response.status_code}});
+      return;
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -223,6 +274,10 @@ bool McServer::non_controlling_request(const SipMessage &message, const std::str
 // and 12, invite_member) and the controlling function is answered once one has accepted (complete_setup, the
 // controlling function's leg as the originator). The 200 (OK) carries <mcptt-called-party-id> the constituent group
 // (clause 6.3.4.2.2.2 step 8) and the function's PSI (step 4, the engine's P-Asserted-Identity).
+// TS 24.379 6.3.4.2.1 p1 1)a), 2)a), 2)b), 2)c); TS 24.379 6.3.4.2.2.2 p1 1), 2), 2)#2, 3), 4), 5)a), 5)b), 6), 7):
+// the non-controlling function's answer to the controlling function (its addresses, "mc_floor_ssrc" and fmtp;
+// Session-Expires refresher uac, Require timer, its PSI, Contact tags, Warnings, tdialog).
+// TS 24.379 10.1.1.5.2.1 p2: no call of the group ongoing: clause 10.1.1.5.2.2.
 SipResponse McServer::non_controlling_invite(const SipMessage &message, const std::string &peer,
                                              const McpttInfo &info) {
   SipResponse response;
@@ -261,10 +316,14 @@ SipResponse McServer::non_controlling_invite(const SipMessage &message, const st
     session->group = group;
     session->uri = session_service_ + ";mcptt-session=" + random_id();
     session->initiator = info.calling_user;
-    session->policy = profile.value("call_policy", cfg_.at(svc_.name).value("call_policy", Json::object()));
+    session->policy = group_call_policy(profile);
     session->policy["protect_floor"] = profile.value("protect_floor", false);
     session->created = session->last_media = session->normal_since = monotonic_ms();
     session->members = profile.at("members").get<std::vector<std::string>>();
+    // TS 24.281 clause 9.2.3.5.1 (TS 24.379 clause 10.1.3.5.1): "a group call initiated as a broadcast group call"
+    // (the <broadcast-ind> of the controlling function's INVITE): a client's conference subscription is refused 480
+    // with warning 105 (conference_subscribe). A joined call keeps its own call type.
+    session->broadcast = info.broadcast.value_or(false);
   }
   try {
     Leg probe;
@@ -287,20 +346,29 @@ SipResponse McServer::non_controlling_invite(const SipMessage &message, const st
   negotiate_priority(*link, profile, message.remote_media->floor_priority);
   // The service's part of the answer (MCVideo: the video takes the offer's payload type, TS 24.281 clause 6.3.4.2.1).
   answer_service_media(*link, *message.remote_media, false);
+  // TS 24.380 clauses 6.3.4.6.3 and 6.3.5.8.3 (the merge instruction at the controlling function of the group) and
+  // clause 6.5.5.3.11 (the split instruction): the instances move between the floor control server and the floor
+  // participant interface.
   // TS 24.380 clause 6.5.2.3.2 step 2: the general floor control of the call is released, and step 3 (clause
   // 6.5.2.2 step 2 for a new call): a floor participant interface for each client of the group in the call, the
   // client permitted to send media keeping its permission.
   const auto owner = merged ? session->arbitrator->owner() : std::nullopt;
   // TS 24.380 clause 6.5.2.3.3 step 2 (NOTE: "The active floor request queue was built up when the non-controlling
-  // MCPTT function was acting as a floor control server"): kept for the finalisation of the switch (move_floor_queue).
-  session->nc_queue = merged && svc_.service == Service::mcptt ? session->arbitrator->queued_requests()
-                                                               : std::vector<QueuedFloorRequest>{};
-  session->nc_acked = session->nc_floor_heard = false;
+  // MCPTT function was acting as a floor control server"; TS 24.581 clause 6.5.2.3.3 step 2 for MCVideo, the active
+  // transmission request queue): kept for the finalisation of the switch (move_floor_queue).
+  session->nc_queue = merged ? session->arbitrator->queued_requests() : std::vector<QueuedFloorRequest>{};
+  session->nc_acked = session->nc_floor_heard = session->nc_progress_sent = false;
+  session->nc_elsewhere.clear();
   session->arbitrator = make_media_control(session->members, floor_options());
   session->non_controlling = make_non_controlling();
   session->nc_temporary = info.calling_group;
   session->nc_link = link->dialog;
   session->nc_merged = merged;
+  // TS 24.379 clause 10.1.3.5.3 step 2 NOTE 1 (TS 24.281 clause 9.2.3.5.3): "The SIP URI received in the Contact header
+  // field of the SIP INVITE request for non-controlling [...] function [...] is the temporary [...] session identity".
+  session->nc_session_uri = header_uri(get_header(message.headers, "Contact"));
+  session->nc_conference.clear();
+  session->nc_conference_users.clear();
   // Clause 6.3.4.1.2 step 6 ("shall copy the application/vnd.3gpp.mcptt-info+xml MIME body in the received SIP INVITE
   // request to the outgoing SIP INVITE request"): the emergency, imminent peril and alert indications of the
   // temporary group session are those of this function's invitations (invite_member, with the Resource-Priority
@@ -329,7 +397,7 @@ SipResponse McServer::non_controlling_invite(const SipMessage &message, const st
     for (const auto &leg : session_legs(*session)) {
       if (!leg->active || leg->function_link || !leg->remote) continue;
       session->non_controlling->add(leg->user, leg->local.queueing && leg->remote->queueing, "unknown", false,
-                                    owner == leg->user, leg->floor_sequence);
+                                    owner == leg->user, leg->floor_sequence, leg->local.floor_priority);
       // TS 24.380 clause 6.5.2.3.2 step 1 with TS 24.379 clause 6.3.4.1.3 step 3: the current speaker.
       if (owner == leg->user) {
         FloorRequestBody speaker;
@@ -391,6 +459,7 @@ SipResponse McServer::non_controlling_invite(const SipMessage &message, const st
     ok.parts = priority_parts(progress);
     ok.provisional_parts = true;
     ok.headers.push_back({"Supported", "tdialog"});
+    session->nc_progress_sent = true;
     event("non_controlling_required_indicated",
           {{"group_id", group}, {"temporary_group_id", info.calling_group}, {"required", session->required}});
   }
@@ -423,11 +492,11 @@ bool McServer::link_offer_refused(const SipMessage &message, SipResponse &respon
 // 10.1.1.5.5). Returns the server of that function when it is another one than the temporary group's controlling
 // function; empty otherwise (one function controls both and is asked directly, relay_outgoing). A temporary group is
 // known by its record here, which names the temporary group as its own preconfigured group (temporary_tick, and the
-// regroup notice a participating function passes on). MCPTT only (TS 24.281 clause 9.2.1.5.5 is not done), and not
-// for a request with an emergency, imminent peril or alert indication: clause 6.3.4.1.4 step 4 gives the
+// regroup notice a participating function passes on). MCVideo alike (TS 24.281 clauses 9.2.1.3.1.1 and 9.2.1.5.5).
+// Not for a request with an emergency, imminent peril or alert indication: clause 6.3.4.1.4 step 4 gives the
 // non-controlling function's INVITE none of them, so such a call is sent to the controlling function as before.
 std::string McServer::constituent_function(const McpttInfo &info) const {
-  if (svc_.service != Service::mcptt || info.session_type != "prearranged" || info.associated_group.empty()) return {};
+  if (info.session_type != "prearranged" || info.associated_group.empty()) return {};
   if (info.emergency || info.imminent_peril || info.alert) return {};
   const auto held = regroups_.find(info.request_uri);
   if (held == regroups_.end() || !(held->second.temporary || held->second.preconfigured == info.request_uri)) return {};
@@ -436,6 +505,25 @@ std::string McServer::constituent_function(const McpttInfo &info) const {
   const auto function = group_controller(info.associated_group);
   if (function.empty() || function == group_controller(info.request_uri) || !peers_.contains(function)) return {};
   return function;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 6.3.2.1.8 p3 1) (TS 24.379 clause 6.3.2.1.8 step 1), reached from clause 9.2.1.3.1.1 (TS 24.379
+// clause 10.1.1.3.1.1) for a call on a temporary group (or group regroup) known here with an <associated-group-id>:
+// "If the participating MCVideo function is unable to identify the non-controlling MCVideo function", the INVITE is
+// rejected "with a SIP 404 (Not Found) response with the warning text "142 unable to determine the controlling
+// function"". Unable: no function is configured for the group and the group management server has no document for it
+// (404). The requests constituent_function leaves to the controlling function (an emergency, imminent peril or alert
+// indication) are not concerned.
+bool McServer::associated_function_unknown(const McpttInfo &info) {
+  if (info.session_type != "prearranged" || info.associated_group.empty()) return false;
+  if (info.emergency || info.imminent_peril || info.alert) return false;
+  const auto held = regroups_.find(info.request_uri);
+  if (held == regroups_.end() || !(held->second.temporary || held->second.preconfigured == info.request_uri)) return false;
+  if (regroups_.contains(info.associated_group) || !group_controller(info.associated_group).empty()) return false;
+  if (group_document_status(info.associated_group) != 404) return false;
+  event("associated_group_unknown", {{"group_id", info.request_uri}, {"associated_group_id", info.associated_group}});
+  return true;
 }
 
 //------------------------------------------------------------------------------
@@ -452,8 +540,8 @@ std::string McServer::constituent_function(const McpttInfo &info) const {
 // link_gone when it refuses). Returns true when `response` is the answer.
 bool McServer::temporary_origin_request(const SipMessage &message, User &user, const McpttInfo &info,
                                         SipResponse &response) {
-  if (svc_.service != Service::mcptt || info.session_type != "prearranged" || info.associated_group.empty())
-    return false;
+  // MCVideo: TS 24.281 clause 9.2.1.5.5, the same steps.
+  if (info.session_type != "prearranged" || info.associated_group.empty()) return false;
   const auto &group = info.associated_group;
   const auto mapped = regrouped_.find(group);
   if (mapped == regrouped_.end() || mapped->second != info.request_uri || !group_controller(group).empty()) return false;
@@ -472,12 +560,8 @@ bool McServer::temporary_origin_request(const SipMessage &message, User &user, c
   // Clause 6.3.4.1.4 step 4 has no emergency, imminent peril or alert indication for the controlling function.
   if (info.emergency || info.imminent_peril || info.alert)
     return refuse(403, Warning::function_not_allowed, "a priority indication through the non-controlling function");
-  // The clause covers the case "when a prearranged group session is not ongoing".
-  if (const auto found = sessions_.find(group);
-      found != sessions_.end() && !group_session_releasing(found->second->dialogs, ended_here_))
-    return refuse(486, std::nullopt, "a call of the group is ongoing");
-  if (!message.remote_media || message.remote_media->control == MediaControl::none)
-    return refuse(488, std::nullopt, "media");
+  // TS 24.281 clause 6.3.5.4 (TS 24.379 clause 6.3.5.4) step 2: a caller who is not a member of the constituent group
+  // is not authorised, whether or not a call of the group is ongoing.
   Json profile;
   try {
     profile = group_profile(group);
@@ -486,8 +570,14 @@ bool McServer::temporary_origin_request(const SipMessage &message, User &user, c
   }
   if (profile.value("disabled", false)) return refuse(403, Warning::group_disabled, "group disabled");
   if (!member(profile, user.id)) return refuse(403, Warning::not_group_member, "not a member");
+  // The clause covers the case "when a prearranged group session is not ongoing".
+  if (const auto found = sessions_.find(group);
+      found != sessions_.end() && !group_session_releasing(found->second->dialogs, ended_here_))
+    return refuse(486, std::nullopt, "a call of the group is ongoing");
+  if (!message.remote_media || message.remote_media->control == MediaControl::none)
+    return refuse(488, std::nullopt, "media");
   if (!group_media_acceptable(message, user, profile, response)) return true;
-  auto policy = profile.value("call_policy", cfg_.at(svc_.name).value("call_policy", Json::object()));
+  auto policy = group_call_policy(profile);
   policy["protect_floor"] = profile.value("protect_floor", false);
   auto own = info; // the request as one on the group itself
   own.request_uri = group;
@@ -529,7 +619,12 @@ bool McServer::temporary_origin_request(const SipMessage &message, User &user, c
   out.request_uri = info.request_uri;
   out.calling_group = group;
   out.calling_user = user.id;
-  if (!info.functional_alias.empty() && functional_alias_active(info.functional_alias, user.id))
+  // TS 24.281 clause 6.3.4.1.4 p3 4)e) (TS 24.379 clause 6.3.4.1.4 step 4 e)): "the functional alias of the calling
+  // user received in the <functional-alias-URI> element of the received SIP INVITE", as the participating function
+  // sent it (it checked the alias, clause 9.2.1.3.1.1). A client served here directly has this server as its
+  // participating function: its alias is passed on when active for it.
+  if (!info.functional_alias.empty() &&
+      (!user.peer.empty() || functional_alias_active(info.functional_alias, user.id)))
     out.functional_alias = info.functional_alias;
   if (!policy.value("required_members", std::vector<std::string>{}).empty()) out.required = true;
   auto headers = function_headers(peer);
@@ -593,7 +688,8 @@ void McServer::temporary_origin_answered(const std::shared_ptr<Leg> &link, const
 // naming the constituent group in <mcptt-calling-group-id>: a client of that group placed a call on the temporary
 // group (clause 10.1.1.5.5). Returns true when `response` is the answer.
 bool McServer::constituent_request(const SipMessage &message, const std::string &peer, SipResponse &response) {
-  if (svc_.service != Service::mcptt || message.method != "INVITE" || legs_.contains(message.dialog_id)) return false;
+  // MCVideo: TS 24.281 clause 9.2.1.4.2 with clause 6.3.4.1.4.
+  if (message.method != "INVITE" || legs_.contains(message.dialog_id)) return false;
   if (get_header(message.headers, "Contact").find("isfocus") == std::string_view::npos) return false;
   McpttInfo info;
   try {
@@ -652,7 +748,7 @@ SipResponse McServer::constituent_invite(const SipMessage &message, const std::s
     session = found->second;
   if (session && (session->chat || has_leg(*session, constituent)))
     return refuse(486, std::nullopt, "the constituent group is in the call already");
-  auto policy = profile.value("call_policy", cfg_.at(svc_.name).value("call_policy", Json::object()));
+  auto policy = group_call_policy(profile);
   policy["protect_floor"] = profile.value("protect_floor", false);
   if (!policy_allows(policy, session ? "join_members" : "initiate_members", info.calling_user))
     return refuse(403, session ? Warning::group_call_join_not_authorised : Warning::group_call_initiation_not_authorised,
@@ -737,11 +833,21 @@ void McServer::link_confirmed(const std::shared_ptr<Leg> &leg, const std::shared
     if (leg->origin) session->established = true;
     schedule([this, session] { complete_setup(session); });
     schedule([this, leg, session] { initial_floor_state(leg, session); });
+    // TS 24.281 clause 9.2.1.4.1.2, 2xx step 2, and clause 9.2.3.4.3 trigger 1) (TS 24.379 clause 10.1.1.4.1.2): a
+    // participant subscribed already.
+    if (!leg->origin && !session->subscriptions.empty()) schedule([this, session] { ctl_conference_subscribe(session); });
     return;
   }
   if (leg->origin) session->established = true;
+  // A call this function placed on the temporary group (TS 24.379 clause 10.1.1.5.5, TS 24.281 clause 9.2.1.5.5):
+  // the controlling function's 200 (OK) carries the session identity of the temporary group session in its Contact
+  // (TS 24.379 clause 10.1.1.4.2 with clause 6.3.3.2.3.2, TS 24.281 clause 9.2.1.4.2): the target of the conference
+  // subscription of clause 10.1.3.5.3 step 2 (TS 24.281 clause 9.2.3.5.3 step 2).
+  if (session->nc_session_uri.empty()) session->nc_session_uri = sip_.remote_target(leg->dialog);
   if (session->nc_origin_pending) temporary_origin_answered(leg, session);
   session->nc_acked = true;
+  // TS 24.379 clause 10.1.3.5.3 (TS 24.281 clause 9.2.3.5.3): clients of a joined call that subscribed already.
+  if (!session->subscriptions.empty()) nc_conference_subscribe(session);
   const auto speaker = std::exchange(session->nc_speaker, std::nullopt);
   if (!speaker) return move_floor_queue(*session);
   McpttInfo info;
@@ -800,19 +906,33 @@ void McServer::move_floor_queue(Session &session) {
 // TS 24.379 clause 10.1.1.5.2.4: the controlling function's BYE (or final failure) ends the temporary group session
 // for the non-controlling function. A call that was joined to it goes on (the release policy of clause 6.3.8.1
 // keeps it): its floor control is the group's own again (TS 24.380 clause 6.5.4.16, a new general floor control in
-// 'G: Floor Idle' with Floor Idle to every client); a call started for it is released.
+// 'G: Floor Idle' with Floor Idle to every client); a call started for it is released. TS 24.379 10.1.1.5.2.1 p4:
+// the non-controlling function changes back to the controlling mode on the controlling function's BYE.
 void McServer::link_gone(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) {
   legs_.erase(leg->dialog);
   session->dialogs.erase(leg->dialog);
   leg->audio.reset();
   leg->floor.reset();
+  // TS 24.281 clause 9.2.3.5.1 (TS 24.379 clause 10.1.3.5.1): the controlling function's subscription here ends with
+  // the temporary group session (RFC 6665 section 4.2.2, a "terminated" NOTIFY: no leg of the temporary group left).
+  for (const auto &[dialog, sub] : session->subscriptions)
+    if (sub.function && sub.user == session->nc_temporary)
+      schedule([this, session, dialog] { notify_conference(session, false, dialog); });
   const auto temporary = std::exchange(session->nc_temporary, {});
+  // TS 24.380 clause 6.5.5.4.8 (TS 24.581 clause 6.5.5.4.8): the client permitted to send media at the split.
+  const auto talker = session->non_controlling ? session->non_controlling->talker() : std::nullopt;
   session->non_controlling.reset();
   session->nc_queue.clear();
-  session->nc_acked = session->nc_floor_heard = false;
+  session->nc_acked = session->nc_floor_heard = session->nc_progress_sent = false;
+  session->nc_elsewhere.clear();
   session->nc_link.clear();
   session->nc_speaker.reset();
   session->nc_originated = false;
+  // The subscription to the conference event package of the temporary group session ends with it (the controlling
+  // function terminates it when the leg goes); the clients are told the call's own participants again.
+  session->nc_session_uri.clear();
+  if (!session->nc_conference.empty()) nc_conference_ended_.insert(std::exchange(session->nc_conference, {}));
+  if (!std::exchange(session->nc_conference_users, {}).empty()) schedule([this, session] { notify_conference(session); });
   if (std::exchange(session->nc_origin_pending, false)) {
     // Clause 10.1.1.5.5, "Upon receipt of other final SIP responses": the function "shall start acting as a
     // controlling MCPTT function as specified in clause 10.1.1.4 and invite members" (NOTE 4: the call goes on with
@@ -830,20 +950,28 @@ void McServer::link_gone(const std::shared_ptr<Leg> &leg, const std::shared_ptr<
   if (session->nc_merged) {
     session->nc_merged = false;
     session->arbitrator = make_media_control(session->members, floor_options());
-    bool told = false;
-    for (const auto &other : session_legs(*session))
-      if (other->active) {
-        send_notice(*other, FloorNotice{FloorNoticeKind::Idle, other->user, "", 0});
-        told = true;
-      }
-    if (told) session->arbitrator->start_idle(monotonic_ms());
+    if (talker && has_leg(*session, *talker)) {
+      // TS 24.380 clause 6.3.2.3 (TS 24.581 clause 6.3.2.3) via clause 6.5.4.16: the new general floor control takes
+      // the talker as permitted ('G: Floor Taken'), and the other clients enter 'U: not permitted and Floor Taken'
+      // (clause 6.5.5.3.11 step 5): none is told the floor is idle.
+      split_keeps_permission(*session, *talker);
+    } else {
+      bool told = false;
+      for (const auto &other : session_legs(*session))
+        if (other->active) {
+          send_notice(*other, FloorNotice{FloorNoticeKind::Idle, other->user, "", 0});
+          told = true;
+        }
+      if (told) session->arbitrator->start_idle(monotonic_ms());
+    }
     // TS 24.379 clause 6.3.3.5: "When splitting a temporary group call into independent group calls, ... the
     // controlling MCPTT function(s) hosting the independent group calls shall start TNG3 (group call timer) for each
     // group call", with the <on-network-maximum-duration> of the group document (call_policy.maximum_duration_ms).
     session->normal_since = monotonic_ms();
     event("non_controlling_split", {{"group_id", session->group},
                                     {"temporary_group_id", temporary},
-                                    {"group_call_timer", "started"},
+                                    {"group_call_timer",
+                                     session->policy.value("maximum_duration_ms", 3600000u) ? "started" : "not started"},
                                     {"maximum_duration_ms", session->policy.value("maximum_duration_ms", 3600000u)}});
   } else {
     for (const auto &other : session_legs(*session)) bye(other->dialog);
@@ -858,8 +986,15 @@ void McServer::link_gone(const std::shared_ptr<Leg> &leg, const std::shared_ptr<
 void McServer::non_controlling_joined(const std::shared_ptr<Leg> &leg, const std::shared_ptr<Session> &session) {
   if (!leg->remote || !session->non_controlling) return;
   session->non_controlling->add(leg->user, leg->local.queueing && leg->remote->queueing, "unknown", false, false,
-                                leg->floor_sequence);
+                                leg->floor_sequence, leg->local.floor_priority);
   non_controlling_state(*leg, *session);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.5.5.5.3: the client's floor participant interface goes (MCPTT: as before, nothing goes to the
+// controlling function; the MCVideo server overrides this).
+void McServer::non_controlling_leave(Session &session, const std::string &client) {
+  session.non_controlling->remove(client);
 }
 
 //------------------------------------------------------------------------------
@@ -1019,6 +1154,394 @@ void McServer::validate_link_media(const Leg &leg, const MediaDescription &media
   const auto peer = peers_.find(leg.link_peer);
   if (peer == peers_.end() || !peer_media(peer->second, media.address) || media.floor_address != media.address)
     throw std::runtime_error("SDP address is not the other MCPTT function's");
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.5.5.4.8 steps 1 to 4 (TS 24.581 clause 6.5.5.4.8): the participant interface of the client
+// permitted to send media becomes a 'basic floor control operation towards the floor participant' instance in 'U:
+// permitted' (clause 6.3.5.5.2: the state is set, no message is sent), its priority and SSRCs moved (step 2, "an
+// implementation option"). The arbitration's own notices of that grant are not sent: the client holds the floor
+// already, and the others were told so by the controlling function.
+void McServer::split_keeps_permission(Session &session, const std::string &talker) {
+  std::shared_ptr<Leg> leg;
+  for (const auto &other : session_legs(session)) {
+    if (other->function_link || !other->active) continue;
+    if (other->user == talker) leg = other;
+  }
+  if (!leg) return;
+  // The non-controlling function told every client the transmissions with automatic reception (the video of the
+  // temporary group session goes to all of them): they go on receiving the kept transmission (MCVideo: reception
+  // control, split_transmission_kept).
+  split_transmission_kept(session, *leg);
+  (void)session.arbitrator->request(talker, monotonic_ms(), leg->granted_priority,
+                                    leg->remote && leg->local.queueing && leg->remote->queueing);
+  leg->floor_granted = session.arbitrator->is_talker(talker);
+  event("non_controlling_split_permitted",
+        {{"user_id", talker}, {"granted", leg->floor_granted}, {"session_uri", session.uri}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.3.4.1.1 items 1) and 2) of its second list (TS 24.281 clause 6.3.4.1.1 items 2) and 4)): "shall
+// include all media-level attributes from the received SDP offer": the codec, its parameters, the direction and the
+// "a=ssrc" of the speech (audio) and video sections of the controlling function's offer. The media are relayed with
+// their sender's SSRC (no SSRC of this function's own goes out on them). Addresses and ports are this function's
+// (items 1, 3 and 5); the media plane control channel keeps this function's SSRC (item 6) and fmtp attributes (item
+// 7). Only for the call the controlling function invited this function to (its offer is the link's remote media).
+void McServer::offer_from_received(Leg &leg, const Session &session) const {
+  const auto link = legs_.find(session.nc_link);
+  if (link == legs_.end() || !link->second->incoming_offer || !link->second->remote) return;
+  const auto &received = *link->second->remote;
+  leg.local.payload_type = received.payload_type;
+  leg.local.octet_aligned = received.octet_aligned;
+  leg.local.mode_set = received.mode_set;
+  leg.local.direction = received.direction;
+  leg.local.audio_ssrc = received.audio_ssrc;
+  if (leg.local.video && received.video) {
+    auto &video = *leg.local.video;
+    video.payload_type = received.video->payload_type;
+    video.ssrc = received.video->ssrc;
+    video.profile_level_id = received.video->profile_level_id;
+    video.packetization_mode = received.video->packetization_mode;
+    video.direction = received.video->direction;
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.3.5.3 (TS 24.281 clause 9.2.3.5.3), "Upon receipt of the first subscription to the conference
+// event package from an [...] client": a SUBSCRIBE in a new dialog (steps 1 and 8) to the temporary session identity
+// (step 2), the service's ICSI in P-Asserted-Service (step 3), Accept-Contact with g.3gpp.icsi-ref (step 4), Expires
+// 4294967295 (step 5), Accept application/conference-info+xml (step 6), and <mcptt-request-uri> the temporary group,
+// <mcptt-calling-group-id> the constituent group (step 7). Sent once per temporary group session.
+void McServer::nc_conference_subscribe(const std::shared_ptr<Session> &session) {
+  if (!session->non_controlling || session->nc_session_uri.empty() || !session->nc_conference.empty()) return;
+  const auto link = legs_.find(session->nc_link);
+  if (link == legs_.end() || !link->second->active || link->second->link_peer.empty()) return;
+  McpttInfo info;
+  info.request_uri = session->nc_temporary;
+  info.calling_group = session->group;
+  auto headers = function_headers(link->second->link_peer);
+  headers.push_back({"Accept-Contact", icsi_accept()});
+  headers.push_back({"Accept", "application/conference-info+xml"});
+  try {
+    session->nc_conference = sip_.subscribe(
+        session->nc_session_uri, "conference", 4294967295u, headers,
+        [this, weak = std::weak_ptr<Session>(session)](const SipResponse &answer) {
+          if (answer.status_code < 200) return;
+          schedule([this, weak, status = answer.status_code] {
+            const auto session = weak.lock();
+            event("nc_conference_subscription_answered", {{"status", status}});
+            if (session && status >= 300) session->nc_conference.clear();
+          });
+        },
+        svc_.info_mime, service_info_xml_(info));
+    event("nc_conference_subscribed", {{"group_id", session->group},
+                                       {"temporary_group_id", session->nc_temporary},
+                                       {"target", session->nc_session_uri}});
+  } catch (const std::exception &error) {
+    event("nc_conference_subscribe_failed", {{"reason", error.what()}});
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.3.5.3 (TS 24.281 clause 9.2.3.5.3), "Upon receiving an incoming SIP NOTIFY request to the
+// previously sent SIP SUBSCRIBE request": handled per RFC 6665 (step 1: 200 (OK)), the conference information stored
+// (step 2), and a NOTIFY of clause 6.3.4.3 (step 3) to every client with a subscription (step 4): this function's
+// own participants with the stored ones (notify_conference). A "terminated" NOTIFY ends the subscription. Returns
+// false when the request is not in the dialog of such a subscription.
+bool McServer::nc_conference_notify(const SipMessage &message, SipResponse &response) {
+  if (message.method != "NOTIFY") return false;
+  if (nc_conference_ended_.contains(message.dialog_id)) {
+    response.status_code = 200;
+    if (get_header(message.headers, "Subscription-State").starts_with("terminated"))
+      nc_conference_ended_.erase(message.dialog_id);
+    return true;
+  }
+  std::shared_ptr<Session> session;
+  for (const auto &[group, candidate] : sessions_)
+    if (!candidate->nc_conference.empty() && candidate->nc_conference == message.dialog_id) session = candidate;
+  if (!session) return false;
+  response.status_code = 200;
+  const auto state = get_header(message.headers, "Subscription-State");
+  auto users = session->nc_conference_users;
+  if (state.starts_with("terminated")) session->nc_conference.clear();
+  if (!apply_conference_notify(message, users)) return true;
+  session->nc_conference_users = std::move(users);
+  event("nc_conference_notified",
+        {{"group_id", session->group}, {"users", session->nc_conference_users.size()}, {"state", std::string(state)}});
+  schedule([this, session] { notify_conference(session); });
+  return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 10.1.3.4.1 (TS 24.281 clause 9.2.3.4.1) for the SUBSCRIBE of clause 10.1.3.5.3: from the peer
+// whose leg in the temporary group session is the constituent group named in <mcptt-calling-group-id>, to the session
+// identity, with <mcptt-request-uri> the temporary group. Accepted as a participant's subscription (the 200 (OK) with
+// the session identity as Contact, then a NOTIFY of clause 6.3.3.4); refreshed or ended in its dialog.
+bool McServer::function_conference_subscribe(const SipMessage &message, const std::string &peer,
+                                             SipResponse &response) {
+  if (message.method != "SUBSCRIBE" || get_header(message.headers, "Event") != "conference") return false;
+  for (const auto &entry : sessions_)
+    if (const auto sub = entry.second->subscriptions.find(message.dialog_id);
+        sub != entry.second->subscriptions.end() && sub->second.function) {
+      const auto expiry = refreshed_expires(message);
+      if (!expiry) {
+        response.status_code = 400;
+        return true;
+      }
+      sub->second.expires = std::time(nullptr) + static_cast<std::int64_t>(std::min<std::uint64_t>(*expiry, 1u << 30));
+      response.status_code = 200;
+      response.headers = {{"Expires", std::to_string(*expiry)}};
+      schedule([this, session = entry.second, dialog = message.dialog_id] { notify_conference(session, false, dialog); });
+      return true;
+    }
+  McpttInfo info;
+  try {
+    info = message_info(message, svc_);
+  } catch (const std::exception &) {
+    return false;
+  }
+  if (info.calling_group.empty() || !info.calling_user.empty()) return false;
+  const auto found = sessions_.find(info.request_uri);
+  // At a non-controlling function the session's function link is the controlling function's
+  // (controlling_conference_subscribe).
+  if (found == sessions_.end() || found->second->uri != message.request_uri || found->second->non_controlling)
+    return false;
+  const auto session = found->second;
+  std::shared_ptr<Leg> link;
+  for (const auto &leg : session_legs(*session))
+    if (leg->function_link && leg->user == info.calling_group && leg->link_peer == peer) link = leg;
+  if (!link) {
+    response.status_code = 403;
+    return true;
+  }
+  if (get_header(message.headers, "Accept").find("application/conference-info+xml") == std::string_view::npos) {
+    response.status_code = 406;
+    return true;
+  }
+  const auto expiry = refreshed_expires(message);
+  if (!expiry) {
+    response.status_code = 400;
+    return true;
+  }
+  auto &subscription = session->subscriptions[message.dialog_id];
+  subscription.user = info.calling_group;
+  subscription.dialog = message.dialog_id;
+  subscription.function = true;
+  // 4294967295 (clause 10.1.3.5.3 step 5) lasts as long as the session here.
+  subscription.expires = std::time(nullptr) + static_cast<std::int64_t>(std::min<std::uint64_t>(*expiry, 1u << 30));
+  response.status_code = 200;
+  response.headers = {{"Expires", std::to_string(*expiry)}};
+  response.contact_uri = session->uri;
+  event("function_conference_subscribed", {{"group_id", info.calling_group}, {"server", peer}, {"session_uri", session->uri}});
+  schedule([this, session] { notify_conference(session); });
+  // TS 24.281 clause 9.2.3.4.1 step 5 (TS 24.379 clause 10.1.3.4.1): "A non-controlling [...] function [...] is
+  // regarded as a participant in a temporary group session" (NOTE of clause 9.2.3.4.3).
+  schedule([this, session] { ctl_conference_subscribe(session); });
+  return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.3.4.3 (TS 24.379 clause 10.1.3.4.3), "for each non-controlling [...] function from where a SIP
+// 200 (OK) response to a SIP INVITE request for non-controlling [...] function [...] has been received and where a
+// SIP SUBSCRIBE request is not already sent": a SUBSCRIBE in a new dialog (steps 1 and 9) to the public service
+// identity of that function (step 2, the peer's), the controlling function's PSI asserted (step 3), the ICSI in
+// P-Preferred-Service (step 4; asserted too, as between the functions of this system every request is), Accept-Contact
+// with the service's media feature tag, require and explicit (step 5), Expires 4294967295 (step 6), Accept
+// application/conference-info+xml (step 7) and the info body with the constituent group in <mcvideo-request-uri> and
+// the temporary group in <mcvideo-calling-group-id> (step 8). Its responses are handled per RFC 6665: a failure ends
+// it (a later participant's first subscription tries again).
+void McServer::ctl_conference_subscribe(const std::shared_ptr<Session> &session) {
+  if (session->non_controlling || session->subscriptions.empty() || !current_session(session)) return;
+  for (const auto &leg : session_legs(*session)) {
+    if (!leg->function_link || leg->origin || !leg->active || !leg->link_conference.empty() ||
+        !peers_.contains(leg->link_peer))
+      continue;
+    McpttInfo info;
+    info.request_uri = leg->user;
+    info.calling_group = session->group;
+    auto headers = function_headers(leg->link_peer);
+    headers.push_back({"P-Preferred-Service", svc_.icsi});
+    headers.push_back({"Accept-Contact", feature_accept()});
+    headers.push_back({"Accept", "application/conference-info+xml"});
+    try {
+      leg->link_conference = sip_.subscribe(
+          peers_.at(leg->link_peer).service_uri, "conference", 4294967295u, headers,
+          [this, weak = std::weak_ptr<Leg>(leg)](const SipResponse &answer) {
+            if (answer.status_code < 200) return;
+            schedule([this, weak, status = answer.status_code] {
+              const auto link = weak.lock();
+              event("ctl_conference_subscription_answered",
+                    {{"group_id", link ? link->user : std::string()}, {"status", status}});
+              if (link && status >= 300) {
+                ctl_conference_.erase(link->link_conference);
+                link->link_conference.clear();
+                link->link_conference_users.clear();
+              }
+            });
+          },
+          svc_.info_mime, service_info_xml_(info));
+      ctl_conference_[leg->link_conference] = leg;
+      event("ctl_conference_subscribed",
+            {{"group_id", leg->user}, {"temporary_group_id", session->group}, {"server", leg->link_peer}});
+    } catch (const std::exception &error) {
+      event("ctl_conference_subscribe_failed", {{"group_id", leg->user}, {"reason", error.what()}});
+    }
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.3.4.3 (TS 24.379 clause 10.1.3.4.3), "Upon receiving an incoming SIP NOTIFY request to the
+// previously sent SIP SUBSCRIBE request": handled per RFC 6665 and RFC 4575 (step 1: 200 (OK), the participants it
+// gives stored for the link), modified as of clause 6.3.3.4 (step 2: this function's own NOTIFY, with its identity and
+// the session's participants) and sent to all other participants with a subscription (step 3, notify_conference;
+// the non-controlling function that sent it is not told its own participants back). Returns false when the request
+// is not in the dialog of such a subscription.
+bool McServer::ctl_conference_notify(const SipMessage &message, SipResponse &response) {
+  if (message.method != "NOTIFY") return false;
+  const auto found = ctl_conference_.find(message.dialog_id);
+  if (found == ctl_conference_.end()) return false;
+  response.status_code = 200;
+  const bool terminated = get_header(message.headers, "Subscription-State").starts_with("terminated");
+  const auto leg = found->second.lock();
+  if (terminated) ctl_conference_.erase(found);
+  // The session, the link or the subscription (clause 9.2.3.4.4) ended here before the last NOTIFY came.
+  if (!leg || leg->link_conference != message.dialog_id) return true;
+  if (terminated) leg->link_conference.clear();
+  auto users = leg->link_conference_users;
+  if (!apply_conference_notify(message, users)) return true;
+  leg->link_conference_users = std::move(users);
+  event("ctl_conference_notified", {{"group_id", leg->user},
+                                    {"users", leg->link_conference_users.size()},
+                                    {"terminated", terminated}});
+  if (const auto session = leg->session) schedule([this, session] { notify_conference(session); });
+  return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.3.4.4 (TS 24.379 clause 10.1.3.4.4): after a subscription ended in its dialog (step 2) or ran
+// out (the subscription timer), with no subscription left in the call of the temporary group session, each
+// subscription of clause 9.2.3.4.3 is terminated per RFC 6665 (a SUBSCRIBE in its dialog with Expires 0; the last
+// NOTIFY is answered by ctl_conference_notify).
+void McServer::ctl_conference_unsubscribe(Session &session) {
+  // TS 24.379 clause 10.1.3.5.4 steps 2 and 3: the non-controlling function's last client subscription ended (or ran
+  // out): its own subscription to the conference event package at the controlling function ends too (SUBSCRIBE with
+  // Expires 0 in its dialog; the terminated NOTIFY is answered, nc_conference_notify).
+  if (session.non_controlling) {
+    if (session.nc_conference.empty()) return;
+    const auto dialog = std::exchange(session.nc_conference, {});
+    nc_conference_ended_.insert(dialog);
+    try {
+      sip_.request_in_dialog(dialog, "SUBSCRIBE", "", "",
+                             {{"Event", "conference"},
+                              {"Expires", "0"},
+                              {"Accept", "application/conference-info+xml"},
+                              {"P-Asserted-Service", svc_.icsi}});
+      event("nc_conference_unsubscribed", {{"group_id", session.group}, {"temporary_group_id", session.nc_temporary}});
+    } catch (const std::exception &error) {
+      event("nc_conference_unsubscribe_failed", {{"group_id", session.group}, {"reason", error.what()}});
+    }
+    session.nc_conference_users.clear();
+    return;
+  }
+  for (const auto &leg : session_legs(session)) {
+    if (!leg->function_link || leg->link_conference.empty()) continue;
+    try {
+      sip_.request_in_dialog(leg->link_conference, "SUBSCRIBE", "", "",
+                             {{"Event", "conference"},
+                              {"Expires", "0"},
+                              {"Accept", "application/conference-info+xml"},
+                              {"P-Asserted-Service", svc_.icsi}});
+      event("ctl_conference_unsubscribed", {{"group_id", leg->user}, {"temporary_group_id", session.group}});
+    } catch (const std::exception &error) {
+      event("ctl_conference_unsubscribe_failed", {{"group_id", leg->user}, {"reason", error.what()}});
+    }
+    leg->link_conference.clear();
+    leg->link_conference_users.clear();
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 9.2.3.5.1 (TS 24.379 clause 10.1.3.5.1) for the SUBSCRIBE of clause 9.2.3.4.3: from the peer of
+// the session's link to the controlling function, <mcvideo-request-uri> the constituent group (item 1 a)) and the
+// temporary group as the calling party (item 1 b) ii), named <mcvideo-calling-user-id> there and
+// <mcvideo-calling-group-id> by clause 9.2.3.4.3 step 8 b): either is taken), to this function's public service
+// identity (clause 9.2.3.4.3 step 2) or its session identity. Accepted as a participant's subscription (steps 2 and 3,
+// the 200 (OK) with the session identity as Contact), then a NOTIFY of clause 6.3.4.3 (step 4: <mcvideo-request-uri>
+// the temporary group, item 5) c)); refused 480 with warning 105 in a broadcast group call (p3). Refreshed or ended in
+// its dialog (function_conference_subscribe). Item 1)'s <on-network-allow-conference-state> check is of an MCVideo
+// ID: the controlling function is none.
+bool McServer::controlling_conference_subscribe(const SipMessage &message, const std::string &peer,
+                                                SipResponse &response) {
+  if (message.method != "SUBSCRIBE" || get_header(message.headers, "Event") != "conference") return false;
+  McpttInfo info;
+  try {
+    info = message_info(message, svc_);
+  } catch (const std::exception &) {
+    return false;
+  }
+  const auto found = sessions_.find(info.request_uri);
+  if (found == sessions_.end() || !found->second->non_controlling || found->second->nc_temporary.empty()) return false;
+  const auto session = found->second;
+  if (info.calling_group != session->nc_temporary && info.calling_user != session->nc_temporary) return false;
+  const auto link = legs_.find(session->nc_link);
+  if (link == legs_.end() || link->second->link_peer != peer) {
+    response.status_code = 403;
+    return true;
+  }
+  if (get_header(message.headers, "Accept").find("application/conference-info+xml") == std::string_view::npos) {
+    response.status_code = 406;
+    return true;
+  }
+  if (session->broadcast) {
+    response.status_code = 480;
+    response.headers = {{"Warning", warning_value(warn(Warning::broadcast_subscription))}};
+    return true;
+  }
+  const auto expiry = refreshed_expires(message);
+  if (!expiry) {
+    response.status_code = 400;
+    return true;
+  }
+  auto &subscription = session->subscriptions[message.dialog_id];
+  subscription.user = session->nc_temporary;
+  subscription.dialog = message.dialog_id;
+  subscription.function = true;
+  // 4294967295 (clause 9.2.3.4.3 step 6) lasts as long as the temporary group session here.
+  subscription.expires = std::time(nullptr) + static_cast<std::int64_t>(std::min<std::uint64_t>(*expiry, 1u << 30));
+  response.status_code = 200;
+  response.headers = {{"Expires", std::to_string(*expiry)}};
+  response.contact_uri = session->uri;
+  event("controlling_conference_subscribed",
+        {{"group_id", session->group}, {"temporary_group_id", session->nc_temporary}, {"server", peer}});
+  schedule([this, session, dialog = message.dialog_id] { notify_conference(session, false, dialog); });
+  return true;
+}
+
+//------------------------------------------------------------------------------
+bool McServer::apply_conference_notify(const SipMessage &message, std::vector<ConferenceUser> &users) {
+  bool read = false;
+  for (const auto &part : parts_of(message))
+    if (part.content_type == "application/conference-info+xml") try {
+        const auto conference = parse_conference_info(part.body);
+        if (conference.full || conference.deleted) users.clear();
+        if (!conference.deleted)
+          for (auto user : conference.users) {
+            std::erase_if(users, [&user](const ConferenceUser &held) { return held.user_id == user.user_id; });
+            if (user.state == "deleted") continue;
+            user.state.clear(); // stored as a participant of this function's full documents
+            if (user.endpoint_uri.empty()) user.endpoint_uri = user.user_id;
+            if (user.status.empty()) user.status = "connected";
+            users.push_back(std::move(user));
+          }
+        read = true;
+      } catch (const std::exception &error) {
+        event("conference_notify_unreadable", {{"reason", error.what()}});
+      }
+  if (get_header(message.headers, "Subscription-State").starts_with("terminated")) {
+    users.clear();
+    read = true;
+  }
+  return read;
 }
 
 } // namespace mcx

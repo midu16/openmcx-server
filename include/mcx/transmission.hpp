@@ -149,6 +149,33 @@ bool read_reception_mode(const FloorField &field);
 bool automatic_reception(bool reception_control, bool broadcast, bool emergency, bool imminent);
 
 //------------------------------------------------------------------------------
+// TS 24.581 clauses 6.3.4 to 6.3.7 ("if a group call is a broadcast group call, a system call, an emergency call, an
+// imminent peril call, or a temporary group session, shall include the Transmission Indicator field with appropriate
+// indications", e.g. clauses 6.3.4.3.2 step 1a ii and 6.3.4.4.2 step 1c): the Transmission Indicator (clause 9.2.3.11)
+// of the messages the transmission control server sends in the call: the B-bit (broadcast group call), D-bit
+// (emergency call) or E-bit (imminent peril call), B with D or E in an emergency or imminent peril broadcast group
+// call; the A-bit (normal call) in a temporary group session that is none of these (table 9.2.3.11-2 has no bit for
+// a temporary group session). None in another call. The server has no system call (C-bit).
+std::optional<std::uint16_t> transmission_indicator(bool broadcast, bool emergency, bool imminent,
+                                                    bool temporary_group);
+
+//------------------------------------------------------------------------------
+// TS 24.581 tables 9.2.5-1, 9.2.6.1-1, 9.2.8-1, 9.2.9-1, 9.2.10.1-1, 9.2.11-1, 9.2.13-1, 9.2.15.1-1, 9.2.26-1 and
+// 9.2.30-1: whether a message the transmission control server sends has the Transmission Indicator field: Transmission
+// Granted, Rejected, Arbitration Taken and Released, Revoked, Queue Position Info, Media Transmission Notification,
+// Receive Media Response, Media Reception End Request and Transmission Idle; and the server's Transmission End Request,
+// which clause 6.3.4.5.2 step 1b names with the Transmission Revoke.
+[[nodiscard]] bool carries_indicator(Type type);
+
+//------------------------------------------------------------------------------
+// The fields every message of the controlling MCVideo function's transmission control server carries, added when the
+// sender left them out: the call's Transmission Indicator (transmission_indicator, when set) in a message that has the
+// field (carries_indicator), and in a Transmission Idle or Media Transmission Notification the Message Sequence Number
+// "increased with 1" (TS 24.581 clauses 6.3.4.3.2 step 1a i, 6.3.4.4.2 step 3c, 6.3.5.3.7 step 2a, 6.3.5.4.5 steps 2c
+// and 4e): sequence is the participant's last one, incremented here.
+void complete_server_message(Packet &packet, std::optional<std::uint16_t> indicator, std::uint16_t &sequence);
+
+//------------------------------------------------------------------------------
 // TS 24.581 clause 9.2.13: a Media Transmission Notification to the participant whose RTCP SSRC is ssrc, of the
 // transmission by transmitter with these audio and video SSRCs: the Permission to Request the Transmission field,
 // the Transmission Indicator field when indicator is set, and the Reception Mode field.
@@ -220,6 +247,15 @@ public:
 
   // TS 24.581 clauses 6.5.5.3 and 6.5.5.4 with 6.5.4.2 to 6.5.4.5: a transmission control message from a client.
   Output from_client(const std::string &client, const Packet &packet);
+
+  // TS 24.581 clause 6.5.2.3.3 steps 2 and 3: the active transmission request queue the function built up while it
+  // acted as the transmission control server, first to be granted first: for each client's queued request a
+  // Transmission Request to the controlling MCVideo function with the fields the client included (2.a.i.), the
+  // temporary identifier at the end of the <Transmission Participant Reference> of its Track Info field (2.a.ii.) or a
+  // Track Info field of its own (2.a.iii.: the negotiated "mc_queueing", the participant type, the temporary
+  // identifier), and the request in the passive transmission request queue (step 3). A client without a participant
+  // interface, or holding the permission to send media, is skipped.
+  Output move_queue(const std::vector<std::pair<std::string, Packet>> &requests);
 
   // TS 24.581 clauses 6.5.4.6 to 6.5.4.11 with 6.5.5.3, 6.5.5.4 and 6.5.5.5.2: a transmission control message from
   // the controlling MCVideo function.
@@ -321,5 +357,12 @@ private:
   std::optional<Pending> reception_timer_; // T103 or T104
   std::vector<Type> failed_;
 };
+
+//------------------------------------------------------------------------------
+// TS 24.581 clause 6.3.5.4.4 (third paragraph, steps 2.a.iii. and p6 1.b.ii.): "if the Transmission Media Request
+// included a Track Info field, shall include the received Track Info field" in the Transmission Reject and the
+// Transmission Queue Position Info answering it; the other answers of the transmission control server to a
+// participant have no such item.
+inline bool returns_request_track(Type type) { return type == Type::Rejected || type == Type::QueuePositionInfo; }
 
 } // namespace mcx::transmission

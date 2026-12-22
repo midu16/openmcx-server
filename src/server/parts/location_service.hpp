@@ -91,6 +91,9 @@ public:
   virtual LocationInfo location_info(const SipMessage &message, const BodyPart &info_part) = 0;
   // The service information body part(s) to send.
   virtual std::vector<BodyPart> location_info_parts(const LocationInfo &info) = 0;
+  // The peer controlling this server's calls when it is a participating function only, else empty: the way to the
+  // participating functions of users this server does not know (peer_of).
+  [[nodiscard]] virtual std::string location_controller() const { return {}; }
 };
 
 //------------------------------------------------------------------------------
@@ -157,7 +160,7 @@ private:
   void serve_client_targets(const location::Content &content, const std::vector<std::string> &targets,
                             const std::string &requester, const BodyPart &location_part);
   void serve_peer_targets(const location::Content &content, const std::vector<std::string> &targets,
-                          const std::string &requester, const std::string &peer);
+                          const LocationUser &requester, const std::string &peer, const BodyPart &location_part);
   std::optional<SipResponse> relay(const location::Report &report, const std::string &body, const std::string &peer);
 
   LocationHost &host_;

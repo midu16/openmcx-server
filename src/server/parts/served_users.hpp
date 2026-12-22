@@ -18,6 +18,7 @@
 #include "mcx/service.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <ctime>
 #include <map>
 #include <optional>
@@ -41,15 +42,50 @@ struct ServiceSettings {
 };
 
 //------------------------------------------------------------------------------
+// RFC 3261 section 17.1.2.2: timer F, 64*T1 (T1 500 ms), the lifetime of a non-INVITE client transaction. A group
+// information entry being de-affiliated lasts twice as long (TS 24.379 clause 9.2.2.2.3 steps 14 a ii B and 15 a iii,
+// TS 24.281 clause 8.2.2.2.3 likewise), and so does a functional alias information entry being deactivated (TS 24.379
+// clause 9A.2.2.2.3 steps 12 b ii and 13 a iii, TS 24.281 clause 20.2.2.2.3 likewise).
+inline constexpr std::int64_t timer_f_s = 32;
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.2 (TS 24.281 clause 8.2.2.2.2): the affiliation status of an MC group information entry.
+// A served user's entries are those of its one client (a binding names one client ID, clause 7.3.3 step 5a).
+enum class AffiliationState { affiliating, affiliated, deaffiliating, deaffiliated };
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.2 items 2 to 5 (TS 24.281 clause 8.2.2.2.2): an MC group information entry: the affiliation
+// status, the expiration time and the next publishing time (Unix seconds), and the affiliating p-id (the <p-id> of the
+// client's PUBLISH that set the entry to "affiliating"; empty for an implicit affiliation).
+struct GroupEntry {
+  AffiliationState status = AffiliationState::affiliating;
+  std::int64_t expires = 0;
+  std::string affiliating_pid;
+  std::int64_t next_publish = 0;
+};
+
+//------------------------------------------------------------------------------
 // A service authorised user (TS 24.379 clause 7.3.3 step 5a). peer: the server of a user served elsewhere (MCPTT-3),
 // learned from its registration; empty for a user served here. subscription: the dialog of its affiliation status
 // subscription (TS 24.379 clause 9.2.2.2.5, TS 24.282 clause 8.3.2.4); the entity tags of its service
 // authorisation and affiliation publications (RFC 3903); groups: its affiliated groups; csk: the CSK its client
 // uploaded at service authorisation (TS 33.180 clause 5.1.5, TS 24.379 clause 6.6.2.2); expires: the end of its
 // service authorisation.
+// TS 24.379 clause 9.2.2.3.2 (TS 24.281 clause 8.2.2.3.2), at the server owning a group: its list of MCPTT group
+// information entries (TS 24.379 9.2.2.3.2 p1) is kept as these records, served here or by a peer (peer_served,
+// PartsGlue::peer_affiliation): the group's entry is the group ID in `groups` (TS 24.379 9.2.2.3.2 p2 1)), its list of
+// MCPTT user information entries the users holding it (TS 24.379 9.2.2.3.2 p2 3)), each with its MCPTT ID `id`
+// (TS 24.379 9.2.2.3.2 p3 1)), its expiration time `expires` (TS 24.379 9.2.2.3.2 p3 3); a peer's user has no end of
+// its own) and its one MCPTT client information entry, the client ID `client` (TS 24.379 9.2.2.3.2 p4 1)).
 struct ServedUser {
   std::string id, client, sip, subscription, auth_etag, affiliation_etag, peer;
   std::set<std::string> groups;
+  // TS 24.379 clause 9.2.2.2.2 (TS 24.281 clause 8.2.2.2.2): the MC group information entries of the user's client, by
+  // group ID (set_affiliation_entries, affiliation_outcome). `groups` above stays the set of the groups the user is
+  // taken as affiliated to (the entries "affiliating" or "affiliated"); an entry "deaffiliating" lives on, out of
+  // `groups`, until the owning server's outcome or its expiration. The MCData server keeps none: its notification lists
+  // `groups` (affiliation_status).
+  std::map<std::string, GroupEntry> entries;
   std::optional<keying::KeyMessage> csk;
   // The CSK that the upload of a renewed service authorisation replaced, and until when (Unix seconds) it still opens
   // what is received from the client (replace_csk, receiving_csk); set by the MCData server.
@@ -59,6 +95,11 @@ struct ServedUser {
   // TS 24.379 clauses 7.3.3 and 7.3.4 step 8 (TS 24.281, TS 24.282 likewise): the service settings the client
   // published, cached until they expire; none before the client published any (an authorisation by REGISTER).
   std::optional<ServiceSettings> settings;
+  // TS 24.379 and TS 24.281 clauses 7.3.2 step 2c) and 7.3.3 step 3c), TS 24.282 clauses 7.3.2 and 7.3.3: the
+  // <gw-mcptt-usage>, <gw-mcvideo-usage> or <gw-mcdata-usage> element of the service authorisation was present and set
+  // to true: the server has determined that the client uses an MC gateway UE to access the service (clause 5.6.3;
+  // the NOTE: "resources can be allocated over Rx, N5 or N33").
+  bool gateway_ue = false;
 };
 
 //------------------------------------------------------------------------------
@@ -175,8 +216,49 @@ Affiliation service_affiliation(const ServiceProfile &service, const std::string
                                 std::string publication_id);
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 9.2.2.2.5, TS 24.282 clause 8.3.2.5: the affiliation status of a user: every affiliated group.
+// TS 24.379 clause 9.2.2.2.5 step 3 (TS 24.281 clause 8.2.2.2.5 step 3), TS 24.282 clause 8.3.2.5: the affiliation
+// status of a user: each group of `groups` with the status of its entry ("affiliated" without one), and each entry
+// "deaffiliating" not yet expired (step 3 a; "deaffiliated" entries are left out, step 3 b).
 Affiliation affiliation_status(const ServiceProfile &service, const ServedUser &user, std::string publication_id);
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.3.1.2 (TS 24.281 clause 8.3.1.2): the "status" attribute value of an affiliation state.
+std::string_view affiliation_state_name(AffiliationState state);
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.3 steps 13 to 16 (TS 24.281 clause 8.2.2.2.3), clause 9.2.2.2.12 step 7 and clause
+// 9.2.2.2.15 step 8 (TS 24.281 clauses 8.2.2.2.12 and 8.2.2.2.15): the candidate list of the user's group information
+// entries for the new set of groups the user is affiliated to, at `now`; it replaces the entries, and `groups` becomes
+// `wanted`. An entry of a group in `wanted` that has not expired is kept and its expiration time renewed (step 14 a i
+// A and C); one "deaffiliating" or "deaffiliated" becomes "affiliating" with `pid` (step 14 a i B). An entry of a group
+// not in `wanted` that has not expired is kept, and one "affiliated" or "affiliating" becomes "deaffiliating" with an
+// expiration time twice timer F ahead (step 14 a ii B, step 15). A group in `wanted` without an entry, or whose entry
+// has expired, gets a new entry "affiliating" with `pid` (step 14 a iii). The expiration interval of an affiliation is
+// 4294967295 s (step 5). Expired entries are dropped. Returns the groups whose entry became "affiliating" (step 17:
+// those the owning server is told of).
+std::set<std::string> set_affiliation_entries(ServedUser &user, const std::set<std::string> &wanted, std::int64_t now,
+                                              const std::string &pid = {});
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.15 steps 8 and 9 (TS 24.281 clause 8.2.2.2.15): of the groups of <ImplicitAffiliations>
+// (`configured`, in their order), those the candidate list adds at `now`: a group the user is not affiliated to whose
+// entry is missing, expired or being de-affiliated (step 8 b); none of them means nothing to do (step 8 c). Step 9:
+// no more groups than N2 (`limit`, 0 for none) with those the user has (one client per binding); OpenMCS's policy
+// (NOTE 1) keeps the groups the user has, then the configured ones in their order. A group `admitted` refuses (the
+// user is no member: the owning server would refuse it, TS 24.379 clause 9.2.2.3.3 step 5) is left out.
+std::vector<std::string> configured_affiliations(const ServedUser &user, const std::vector<std::string> &configured,
+                                                 std::int64_t now, unsigned limit,
+                                                 const std::function<bool(const std::string &)> &admitted);
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9.2.2.2.7 (TS 24.281 clause 8.2.2.2.7) and the last paragraph of clause 9.2.2.2.6: the outcome of
+// the server owning the group for the user's entry of the group, at `now`. affiliated true (the user is listed): an
+// entry "affiliating" becomes "affiliated" and its next publishing time is half way to its expiration (step 1 a).
+// affiliated false: an entry "affiliated" or "deaffiliating" becomes "deaffiliated" and expires now (step 2), and
+// is dropped. refused (a final response above 299 or timer F, clause 9.2.2.2.6): the entry is removed. Returns
+// whether the entry changed. `groups` is left to the caller (apply_affiliation, registration_refused).
+bool affiliation_outcome(ServedUser &user, const std::string &group, bool affiliated, std::int64_t now,
+                         bool refused = false);
 
 //------------------------------------------------------------------------------
 // Helper: whether a JSON list (of a group or policy document) names the ID; anything but a list names nobody.

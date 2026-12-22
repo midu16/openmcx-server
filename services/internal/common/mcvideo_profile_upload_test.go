@@ -79,8 +79,11 @@ func TestMCVideoProfileUpload(test *testing.T) {
 		test.Fatalf("upload: %d", rr.Code)
 	}
 	cfg.Users[0].MCVideo["max_affiliations"] = 3
+	// TS 24.484 clause 9.3.2.1 item 9 e: <MaxSimultaneousVideoStreams>, the server's C9 limit (TS 24.581 table 11.2.3-1).
+	cfg.Users[0].MCVideo["max_video_streams"] = 2
 	if rr = send(roleHandler(test, RoleCMS, cfg, key, dir), http.MethodGet, path, alice, "", ""); rr.Code != http.StatusOK ||
-		!strings.Contains(rr.Body.String(), right+"true<") || !strings.Contains(rr.Body.String(), "<MaxAffiliationsN2>3<") {
+		!strings.Contains(rr.Body.String(), right+"true<") || !strings.Contains(rr.Body.String(), "<MaxAffiliationsN2>3<") ||
+		!strings.Contains(rr.Body.String(), "<MaxSimultaneousVideoStreams>2<") {
 		test.Fatalf("not superseded by the configuration:\n%s", rr.Body.String())
 	}
 }

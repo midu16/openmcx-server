@@ -8,6 +8,7 @@
 // Specifications: TS 24.380 V19.2.0 (Rel-19), TS 23.379 V19.11.0 (Rel-19).
 
 #include "mcptt_server.hpp"
+#include "mcx/multi_talker.hpp"
 
 #include <algorithm>
 #include <utility>
@@ -18,7 +19,7 @@ namespace {
 //------------------------------------------------------------------------------
 // Helper: whether the arbitration holds a request of the participant: it has the floor or is queued.
 bool arbitration_holds(const MediaPlaneController &arbitrator, const std::string &participant) {
-  if (arbitrator.owner() == participant) return true;
+  if (arbitrator.is_talker(participant)) return true;
   const auto queued = arbitrator.queued_requests();
   return std::any_of(queued.begin(), queued.end(),
                      [&](const auto &request) { return request.participant == participant; });
@@ -38,6 +39,10 @@ std::optional<std::uint32_t> last_reference(const TrackInfo &track) {
 // client: Floor Ack (clause 8.2.13), Floor Request (clauses 6.3.5.3.4 and 6.3.5.4.4), Floor Release (clauses
 // 6.3.5.4.5 and 6.3.5.5.3), Floor Queue Position Request (clause 6.3.5.4.7), Queued Floor Requests (clauses 6.3.5.4.12
 // and 6.3.5.5.11) and Floor Revoke Request (clause 6.3.5.4.15).
+// TS 24.380 clause 6.3.5.1: one 'basic floor control operation towards the floor participant' per leg (p26); a
+// message with no procedure in the participant's state is discarded, its media not forwarded (p29). TS 24.380
+// clauses 9.3.2.4.2 and 9.3.2.4.3: over a pre-established session in use the floor control messages and RTP media
+// are handled as for an on-demand session (clause 6.4.1).
 void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
   // A leg over a pre-established session takes the Acknowledge of its Connect before it is active (TS 24.380 clause
   // 9.3.2.4.7); any other leg only once active.
@@ -56,8 +61,7 @@ void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
     return;
   const bool learning = !leg.remote->floor_ssrc && !leg.learned_floor_ssrc;
   if (learning && learned_floor_ssrc_refused(leg, ssrc)) return;
-  auto *user = by_id(leg.user);
-  auto *keys = user ? floor_keys(*user) : nullptr;
+  auto *keys = leg_floor_keys(leg);
   if (floor_protected(leg) && !keys) throw std::runtime_error("floor key unavailable");
   auto bytes = floor_protected(leg) ? keys->unprotect_floor(datagram.bytes) : datagram.bytes;
   // RFC 6263 section 4.3: a client's RTCP keepalive (a receiver report without blocks) latches the channel, and is
@@ -100,6 +104,8 @@ void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
     if (leg.floor_retries) leg.floor_retries->receive(packet);
     return;
   }
+  // TS 24.380 clauses 6.3.5.3.7, 6.3.5.4.5, 6.3.5.5.3 and 6.3.5.6.5 step 1: the Floor Ack of a Floor Release that
+  // asks for one (Message Type '4', Source '2').
   if (packet.ack_required) {
     FloorPacket ack{FloorType::Ack,
                     false,
@@ -114,8 +120,14 @@ void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
   } else if (!id.empty() && id != leg.user)
     throw std::runtime_error("floor identity mismatch");
   // TS 24.380 clause 6.3.4.1: 'G: Initialising' (clause 6.3.4.8) has no procedure for a floor control message from a
-  // participant: it is discarded.
-  if (arbitrator.state() == FloorState::Initialising) {
+  // participant: it is discarded; but the participant interface in 'U: not permitted and initiating' takes a Floor
+  // Request (clause 6.3.5.10.5: queued) and a Floor Release (clause 6.3.5.10.7: its Floor Ack above, the queued
+  // request removed), below. That state is the one of a non-controlling function (a constituent group, clause
+  // 6.3.5.10.1: "Floor Request messages can be received from the non-controlling MCPTT function"); a client served
+  // directly has no such procedure, and its Floor Request and Floor Release are discarded too.
+  const bool initiating = arbitrator.state() == FloorState::Initialising;
+  if (initiating &&
+      (!leg.function_link || (packet.type != FloorType::Request && packet.type != FloorType::Release))) {
     event("floor_message_discarded", {{"user_id", leg.user},
                                       {"session_uri", session->uri},
                                       {"state", "initialising"},
@@ -140,12 +152,26 @@ void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
     floor_request(leg, session, arbitrator, priority);
     if (leg.function_link) link_next_waiting(leg, session, arbitrator);
   } else if (packet.type == FloorType::Release) {
+    // TS 24.380 clause 6.3.5.3.7 step 2 (Floor Idle back in 'U: not permitted and Floor Idle'), clause 6.3.5.4.5
+    // (Floor Taken back in 'U: not permitted and Floor Taken', a queued request removed), clause 6.3.5.5.3 step 4 and
+    // clause 6.3.5.6.5 step 3 (from 'U: permitted' or 'U: pending Floor Revoke' to the arbitration logic).
     if (leg.floor_retries) leg.floor_retries->cancel(FloorType::Granted);
+    // TS 24.380 clause 6.3.5.5.3 step 2 and clause 6.3.5.6.5 step 2: the overriding participant's release goes to the
+    // 'dual floor control operation' (dual_floor.cpp); clause 6.3.5.5.3 step 3: the overridden participant's to the
+    // general one, its indication removed.
+    if (dual_floor_release(leg, session)) return;
+    leg.dual_overridden = false;
     // TS 24.380 clause 6.3.5.7.4: a Floor Release leaves 'U: not permitted but sends media' with Floor Idle or
     // Floor Taken (below); from 'U: permitted' it is the release clause 6.3.5.3.8 looks back to.
-    leg.released_floor = arbitrator.owner() == leg.user;
+    leg.released_floor = arbitrator.is_talker(leg.user);
     leg.sends_without_permission = false;
     auto released = arbitrator.release(leg.user, monotonic_ms());
+    // TS 24.380 clause 6.3.5.10.7 steps 2 to 4: in 'U: not permitted and initiating' the queued request is removed
+    // (release) and the state kept: no Floor Idle or Floor Taken.
+    if (initiating) {
+      event("floor_release_initiating", {{"user_id", leg.user}, {"session_uri", session->uri}});
+      return;
+    }
     if (leg.function_link && !leg.link_waiting.empty() && !released.empty() &&
         !arbitration_holds(arbitrator, leg.user)) {
       // The next client waiting behind the same non-controlling function asks at once: its clients get no Floor
@@ -162,7 +188,14 @@ void McpttServer::floor_packet(Leg &leg, const Datagram &datagram) {
       notices(*session, released);
     if (leg.function_link) link_next_waiting(leg, session, arbitrator);
   } else if (packet.type == FloorType::QueuePositionRequest) {
-    send_notice(leg, arbitrator.queue_position(leg.user));
+    // TS 24.380 clause 6.3.5.1 (the last paragraph): in 'U: not permitted and Floor Idle' (no floor owner) clause
+    // 6.3.5.3 has no procedure for a Floor Queue Position Request: it is discarded.
+    if (!arbitrator.owner()) {
+      event("floor_message_discarded", {{"user_id", leg.user}, {"session_uri", session->uri},
+                                        {"reason", "Floor Queue Position Request in 'U: not permitted and Floor Idle'"}});
+      return;
+    }
+    send_notice(leg, arbitrator.queue_status(leg.user));
   } else if (packet.type == FloorType::QueuedFloorRequests) {
     queued_floor_requests(leg, session, arbitrator, packet);
   } else if (packet.type == FloorType::RevokeRequest) {
@@ -278,13 +311,17 @@ void McpttServer::floor_request(Leg &leg, const std::shared_ptr<Session> &sessio
     event("floor_denied_ambient_listening", {{"user_id", leg.user}, {"session_uri", session->uri}});
     return;
   }
-  // TS 24.380 clause 6.3.4.1: a Floor Request (an implicit one of an upgrade among them) in 'G: Initialising' is
-  // discarded.
-  if (arbitrator.state() == FloorState::Initialising) {
+  // TS 24.380 clause 6.3.4.1: an implicit Floor Request (of an upgrade) in 'G: Initialising' is discarded; a Floor
+  // Request message is queued (clause 6.3.5.10.5, below).
+  if (implicit && arbitrator.state() == FloorState::Initialising) {
     event("floor_request_discarded", {{"user_id", leg.user}, {"session_uri", session->uri}, {"implicit", implicit}});
     return;
   }
 
+  // TS 24.380 clause 6.3.4.3.3 item 1 a (the only client of the call is denied with cause #3) is not applied to a chat
+  // call, which its members join one by one (TS 24.379 clause 10.1.2): its lone creator is granted the floor, as
+  // TS 37.579-2 6.1.2.7, 6.1.2.9, 6.1.2.11 to 6.1.2.13 and P.14.3 expect (docs/3GPP_CORRECTION_CANDIDATES.md P35,
+  // option B). The implicit request of an upgrade to the only participant is still denied (upgrade_floor_request).
   // TS 24.380 clause 6.3.5.3.4 steps 1 and 2: only the broadcast initiator reaches arbitration,
   // unless call_policy.broadcast_overriders authorises an override.
   const bool overrider = session->broadcast && leg.user != session->initiator &&
@@ -305,16 +342,29 @@ void McpttServer::floor_request(Leg &leg, const std::shared_ptr<Session> &sessio
     session->broadcast_overriders.insert(leg.user);
     event("broadcast_override_requested", {{"user_id", leg.user}, {"session_uri", session->uri}});
   }
-  if (arbitrator.owner() == leg.user) {
+  // TS 24.380 clause 6.3.5.5.7 step 2 with clause 6.3.6.3.7: a Floor Request of the overriding participant.
+  if (session->dual && session->dual->participant == leg.user && leg.dual_overriding) {
+    dual_floor_request(leg, *session);
+    return;
+  }
+  // TS 24.380 clause 6.3.4.4.7 step 3: local policy lets both talk (clause 6.3.6.2.2).
+  if (start_dual_floor(leg, session, priority, preemptive)) return;
+  if (arbitrator.is_talker(leg.user)) {
     if (arbitrator.state() == FloorState::PendingRevoke)
       send_notice(leg, {FloorNoticeKind::Revoke, leg.user, leg.user, arbitrator.revoke_cause()});
     else
+      // TS 24.380 clause 6.3.5.5.7: a Floor Request in 'U: permitted' goes to the arbitration logic.
       // TS 24.380 clause 6.3.4.4.8: Floor Granted again, with the T2 still running for the participant.
       send_notice(leg, {FloorNoticeKind::Granted, leg.user, leg.user, 0, leg.granted_priority, 254,
-                        arbitrator.talk_time_remaining(monotonic_ms())});
-  } else
-    notices(*session, arbitrator.request(leg.user, monotonic_ms(), priority, leg.local.queueing && leg.remote->queueing,
-                                         preemptive));
+                        arbitrator.talk_time_remaining(leg.user, monotonic_ms())});
+  } else {
+    // TS 24.380 clause 6.3.5.10.5 steps 3 and 4: in 'U: not permitted and initiating' the <Queueing Capability> of the
+    // Track Info of a non-controlling function's request says whether it is queued or denied.
+    const bool queueing = arbitrator.state() == FloorState::Initialising && leg.function_link && leg.link_track
+                              ? leg.link_track->queueing == 1
+                              : leg.local.queueing && leg.remote->queueing;
+    notices(*session, arbitrator.request(leg.user, monotonic_ms(), priority, queueing, preemptive));
+  }
 
   event("floor_request", {{"user_id", leg.user},
                           {"session_uri", session->uri},
@@ -384,6 +434,9 @@ std::optional<InitiatorFloorRequest> McpttServer::initiator_floor_request(Leg &l
 // outcome as Floor Granted (clause 8.2.5), Floor Taken (clause 8.2.9), Floor Queue Position Info
 // (clause 8.2.12), Floor Deny (clause 8.2.6), Floor Revoke (clause 8.2.10) or Floor Idle (clause 8.2.8),
 // with the Floor Indicator (clause 8.2.3.15).
+// TS 24.380 clauses 6.3.5.3.3, 6.3.5.3.5, 6.3.5.3.6, 6.3.5.3.10, 6.3.5.4.3, 6.3.5.4.9, 6.3.5.5.4, 6.3.5.5.5,
+// 6.3.5.5.9, 6.3.5.6.6 and 6.3.5.6.7: each message of the arbitration logic is forwarded to the participant, whose
+// state follows it (clauses 6.3.5.3.2, 6.3.5.4.2, 6.3.5.5.2 and 6.3.5.6.2).
 void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
   if (!leg.remote) return; // no SDP answer yet: no floor control channel (send_notice checks it too)
   FloorPacket packet;
@@ -393,8 +446,19 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
   // other "with appropriate indications" of a temporary group session).
   const auto indicator = floor_call_type_bits(leg.session->broadcast, state.emergency, state.imminent) |
                          (leg.local.queueing && leg.remote->queueing ? 0x0400 : 0) |
-                         (leg.session->temporary_group ? 0x0100 : 0);
-  packet.fields.push_back(floor_indicator_field(static_cast<std::uint16_t>(indicator)));
+                         (leg.session->temporary_group ? 0x0100 : 0) |
+                         // Bit G, Dual floor (clause 6.3.6): the messages of the 'dual floor control operation'.
+                         (notice.dual ? 0x0200 : 0);
+  // TS 24.380 clauses 6.3.4.4.2 step 1b, 6.3.4.4.7a steps 3a iv and 3c iii and 8.2.14: the I-bit (Multi-talker) of a
+  // multi-talker group's Floor Granted and Floor Taken while more than one participant talks, and of its Floor Release
+  // Multi Talker.
+  const auto *multi_arbitrator = dynamic_cast<const MultiTalkerArbitrator *>(leg.session->arbitrator.get());
+  const auto talkers = multi_arbitrator ? multi_arbitrator->talkers() : std::vector<std::string>{};
+  const bool multi = multi_arbitrator && (notice.kind == FloorNoticeKind::ReleaseMultiTalker ||
+                                          ((notice.kind == FloorNoticeKind::Granted ||
+                                            notice.kind == FloorNoticeKind::Taken) &&
+                                           talkers.size() > 1));
+  packet.fields.push_back(floor_indicator_field(static_cast<std::uint16_t>(indicator | (multi ? 0x0080 : 0))));
   switch (notice.kind) {
   case FloorNoticeKind::Granted:
     if (!leg.floor_granted) {
@@ -413,6 +477,10 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
       leg.floor_granted = true;
     }
     packet.type = FloorType::Granted;
+    if (multi_arbitrator) leg.session->talker_ssrcs[leg.user] = leg.audio_ssrc;
+    // TS 24.380 clause 6.3.5.4.9 step 3: a Floor Granted with the G-bit stores that the participant is overriding
+    // without revoke.
+    if (notice.dual) leg.dual_overriding = true;
     leg.granted_priority = notice.priority;
     leg.sends_without_permission = leg.released_floor = false;
     if (leg.session->broadcast && leg.user == leg.session->initiator) leg.session->broadcast_transmitted = true;
@@ -424,8 +492,21 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
     packet.fields.push_back(priority_field(notice.priority));
     break;
   case FloorNoticeKind::Taken:
-    leg.floor_granted = false;
-    leg.released_floor = false; // now 'U: not permitted and Floor Taken' (clause 6.3.5.4.2)
+    // TS 24.380 clause 6.3.5.5.9: a Floor Taken with the G-bit to the participant in 'U: permitted' stores that it
+    // is overridden without revoke and keeps the state; clause 6.3.5.4.10: in 'U: not permitted and Floor Taken' the
+    // state is kept (the indication of two sources set by the dual floor, dual_floor.cpp).
+    if (notice.dual && leg.floor_granted) {
+      leg.dual_overridden = true;
+    } else if (multi && leg.floor_granted && multi_arbitrator->is_talker(leg.user)) {
+      // TS 24.380 clause 6.3.5.5.9 p3: a Floor Taken with the I-bit to a talker in 'U: permitted' keeps the state and
+      // stores that it listens to more than one source.
+      leg.multi_talker_sources = true;
+    } else {
+      // TS 24.380 clause 6.3.5.4.10 p2: with the I-bit, the indication of more than one source is stored.
+      leg.multi_talker_sources = multi;
+      leg.floor_granted = false;
+      leg.released_floor = false; // now 'U: not permitted and Floor Taken' (clause 6.3.5.4.2)
+    }
     packet.type = FloorType::Taken;
     packet.fields.push_back(message_sequence_field(++leg.floor_sequence));
     packet.fields.push_back(granted_party_identity_field(floor_party(*leg.session, notice.participant)));
@@ -436,6 +517,29 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
     for (auto &[dialog, granted] : legs_)
       if (granted->session == leg.session && granted->user == notice.participant)
         packet.fields.push_back(audio_ssrc_field(granted->audio_ssrc));
+    // TS 24.380 clause 6.3.4.4.7a step 3c iv and v (clause 6.3.4.4.2 step 1b ii and iii): the List of Granted Users and
+    // the List of SSRCs of the talkers, in the order they were granted.
+    if (multi) {
+      std::vector<std::uint32_t> ssrcs;
+      for (const auto &talker : talkers)
+        for (auto &[dialog, granted] : legs_)
+          if (granted->session == leg.session && granted->user == talker && granted->floor_granted) {
+            ssrcs.push_back(granted->audio_ssrc);
+            break;
+          }
+      packet.fields.push_back(uri_list_field(FloorFieldId::ListOfGrantedUsers, talkers));
+      packet.fields.push_back(ssrc_list_field(ssrcs));
+    }
+    break;
+  case FloorNoticeKind::ReleaseMultiTalker:
+    // TS 24.380 clauses 6.3.4.4.3 step 5a, 6.3.4.4.6 step 5a, 6.3.4.4.11 step 2a, 6.3.4.5.4, 6.3.4.5.5 and 6.3.4.5.6,
+    // and clauses 6.3.5.4.11, 6.3.5.5.10, 6.3.5.6.8, 6.3.5.7.6 and 6.3.5.10.8 (the interface forwards it, the state
+    // kept): Floor Release Multi Talker with the User ID of the talker gone and its SSRC (clause 8.2.14: coded as the
+    // Audio SSRC of Granted Participant field).
+    packet.type = FloorType::ReleaseMultiTalker;
+    packet.fields.push_back(user_id_field(notice.participant));
+    if (const auto ssrc = leg.session->talker_ssrcs.find(notice.participant); ssrc != leg.session->talker_ssrcs.end())
+      packet.fields.push_back(audio_ssrc_field(ssrc->second));
     break;
   case FloorNoticeKind::QueuePosition:
     packet.type = FloorType::QueuePositionInfo;
@@ -450,21 +554,33 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
     packet.fields.push_back(reject_cause_field(notice.reject_cause));
     break;
   case FloorNoticeKind::Idle:
-    leg.floor_granted = false;
+    // TS 24.380 clause 6.3.5.5.4 steps 1 and 3: a Floor Idle with the G-bit to the overridden or the overriding
+    // participant removes its indication and keeps 'U: permitted'; clause 6.3.5.4.3 step 3: one to a participant
+    // listening to two sources removes that indication and keeps 'U: not permitted and Floor Taken'.
+    if (notice.dual && (leg.dual_overridden || leg.dual_overriding)) {
+      leg.dual_overridden = leg.dual_overriding = false;
+    } else {
+      leg.floor_granted = false;
+    }
+    leg.dual_two_sources = false;
+    leg.multi_talker_sources = false;
     packet.type = FloorType::Idle;
     packet.fields.push_back(message_sequence_field(++leg.floor_sequence));
     break;
   }
-  packet.ack_required = packet.type != FloorType::Revoke && cfg_.at(svc_.name).value("floor_ack", true);
+  packet.ack_required = packet.type != FloorType::Revoke && packet.type != FloorType::ReleaseMultiTalker &&
+                        cfg_.at(svc_.name).value("floor_ack", true);
   if (leg.function_link) {
     // TS 24.380 clauses 6.5.4.6 to 6.5.4.11: an answer to a request relayed by a non-controlling function carries the
     // request's Track Info, by which that function finds the client; Floor Idle and Floor Taken without one go to all
     // its clients, without asking it for an acknowledgement.
-    if (packet.type == FloorType::Taken || packet.type == FloorType::Idle)
-      packet.ack_required = false;
-    if (leg.link_notice_track)
+    // A Floor Release Multi Talker is for every client too (clause 6.5.4.17 relays one with a Track Info to its one).
+    const bool for_all = packet.type == FloorType::Taken || packet.type == FloorType::Idle ||
+                         packet.type == FloorType::ReleaseMultiTalker;
+    if (for_all) packet.ack_required = false;
+    if (leg.link_notice_track && packet.type != FloorType::ReleaseMultiTalker)
       packet.fields.push_back(track_info_field(*leg.link_notice_track));
-    else if (leg.link_track && packet.type != FloorType::Taken && packet.type != FloorType::Idle)
+    else if (leg.link_track && !for_all)
       packet.fields.push_back(track_info_field(*leg.link_track));
   }
   if (packet.type == FloorType::Taken || packet.type == FloorType::Idle || packet.type == FloorType::Granted) {
@@ -473,6 +589,10 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
   }
   if (packet.type == FloorType::Idle || packet.type == FloorType::Revoke || packet.type == FloorType::Taken)
     leg.floor_retries->cancel(FloorType::Granted);
+  // TS 24.380 clause 8.2.13 with clause 6.3.4.4.3 step 5a (and the other Floor Release Multi Talker steps): once a
+  // talker's release is told, a Floor Taken naming that talker is stale and is not repeated after it; one naming a
+  // talker who still talks keeps waiting for its Floor Ack.
+  if (packet.type == FloorType::ReleaseMultiTalker) leg.floor_retries->cancel(FloorType::Taken, notice.participant);
   validate_on_network_floor(packet);
   // TS 24.380 clauses 10.2.3.2 and 10.2.3.3: Floor Idle and Floor Taken to a participant listening to the
   // conversation's MBMS subchannel go over it, once (src/server/mbms.cpp), and are not repeated for a Floor Ack.
@@ -489,7 +609,7 @@ void McpttServer::send_floor_notice(Leg &leg, const FloorNotice &notice) {
     };
     if (mbms_control(leg, kind, subchannel)) return;
   }
-  leg.floor_retries->send(packet, monotonic_ms());
+  leg.floor_retries->send(packet, monotonic_ms(), packet.type == FloorType::Taken ? notice.participant : std::string());
   transmit_floor(leg, packet);
 }
 
@@ -598,10 +718,10 @@ void McpttServer::floor_revoke_request(Leg &leg, const std::shared_ptr<Session> 
     event("floor_revoke_request_ignored",
           {{"user_id", leg.user}, {"session_uri", session->uri}, {"target", target}, {"reason", reason}});
   };
-  if (!owner || *owner == leg.user) return ignore("not in 'U: not permitted and Floor Taken'");
+  if (!owner || arbitrator.is_talker(leg.user)) return ignore("not in 'U: not permitted and Floor Taken'");
   if (!floor_authorised(*session, leg.user, "floor_revoke_users")) return ignore("not authorised");
   if (arbitrator.state() != FloorState::Taken) return ignore("not in 'G: Floor Taken'");
-  if (target != *owner) return ignore("the user named does not hold the floor");
+  if (!arbitrator.is_talker(target)) return ignore("the user named does not hold the floor");
   if (const auto *audio = find_floor_field(packet, FloorFieldId::AudioSsrc)) {
     const auto ssrc = read_audio_ssrc(*audio);
     const bool talker = std::ranges::any_of(legs_, [&](const auto &entry) {

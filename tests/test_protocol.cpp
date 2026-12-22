@@ -594,6 +594,23 @@ int main() {
           "calling user in empty service information");
   }
 
+  // TS 24.281 clauses 6.3.2.3.1 and 6.3.2.3.2: the <GKTP>s of an <MKFC-GKTPs> in a controlling function's
+  // mcvideo-info, in <mcvideo-Params> or its <anyExt>; none without the element.
+  {
+    const std::string ns = mcvideo_service.info_ns;
+    const auto gktps = service_info_mkfc_gktps(
+        "<mcvideoinfo xmlns=\"" + ns + "\"><mcvideo-Params><MKFC-GKTPs><GKTP id=\"1\"> 0102 </GKTP><GKTP id=\"2\">"
+        "0304</GKTP></MKFC-GKTPs><anyExt><MKFC-GKTPs><GKTP id=\"3\">05</GKTP></MKFC-GKTPs></anyExt></mcvideo-Params>"
+        "</mcvideoinfo>",
+        mcvideo_service);
+    check(gktps == std::vector<std::string>{"0102", "0304", "05"}, "MKFC-GKTPs read");
+    McpttInfo plain;
+    plain.session_type = "prearranged";
+    check(service_info_mkfc_gktps(service_info_xml(plain, mcvideo_service), mcvideo_service).empty(),
+          "no MKFC-GKTPs");
+    rejects([&] { (void)service_info_mkfc_gktps(mcptt_info_xml(plain), mcvideo_service); });
+  }
+
   // TS 24.379 clause 6.2.1 and TS 24.380 clause 12.1.2.3: the SDP offer with the "mc_priority" and "mc_floor_ssrc"
   // fmtp attributes (TS 24.380 clauses 14.2.3 and 14.2.7).
   const std::string sdp = "v=0\r\no=- 123 1 IN IP4 192.0.2.1\r\ns=MCPTT\r\nc=IN IP4 "
@@ -837,6 +854,23 @@ int main() {
     auto vp8 = video_sdp;
     vp8.replace(vp8.find("H264/90000"), 10, "VP8/90000");
     rejects([&] { parse_sdp(vp8); });
+    // TS 24.281 clauses 9.2.1.4.2 p2 2) and 22.3.2.1.1 p2 5): no video media stream or no MCVideo codec is a media
+    // refusal (SdpNotAcceptable, 488), not a parse error (400); the MCPTT video and a malformed line stay plain.
+    const auto unacceptable = [](const std::string &text) {
+      try {
+        (void)parse_sdp(text);
+      } catch (const SdpNotAcceptable &) {
+        return true;
+      } catch (const std::exception &) {
+      }
+      return false;
+    };
+    check(unacceptable(no_video), "MCVideo SDP without video media is not acceptable (488)");
+    check(unacceptable(vp8), "MCVideo SDP without the H.264 codec is not acceptable (488)");
+    auto no_rtpmap = video_sdp;
+    no_rtpmap.erase(no_rtpmap.find("a=rtpmap:97 H264/90000\r\n"), 24);
+    check(unacceptable(no_rtpmap), "MCVideo SDP without a video rtpmap is not acceptable (488)");
+    check(!unacceptable(in_mcptt) && !unacceptable(no_ssrc), "other SDP refusals stay parse errors (400)");
     auto ptt_video = ptt;
     ptt_video.video = video_media;
     rejects([&] { (void)make_sdp(ptt_video, 4); });
@@ -1902,9 +1936,18 @@ int main() {
         "bare regroup removal lost");
   rejects([&] { (void)regroup_xml({"create", "sip:regroup-3@mcx.test", "sip:preconf@mcx.test", {}, {}}); });
   rejects([&] { (void)regroup_xml({"create", "sip:regroup-3@mcx.test", {}, {}, {"sip:alice@mcx.test"}}); });
+  // TS 24.281 clauses 21.2.4.1 and 21.2.4.3 steps 6) and 7) (TS 24.379 clause 16.2.4.3): a group regroup's creation
+  // notice to a terminating participating function names the constituent groups and the members it serves; a removal
+  // names groups or users, not both (annex F.7.3).
+  {
+    const Regroup notice{"create", "sip:regroup-3@mcx.test", "sip:preconf@mcx.test", {"sip:north@mcx.test"},
+                         {"sip:alice@mcx.test"}};
+    const auto copy = parse_regroup(regroup_xml(notice));
+    check(copy.groups == notice.groups && copy.users == notice.users, "group regroup notice with its users lost");
+  }
   rejects([&] {
     (void)regroup_xml(
-        {"create", "sip:regroup-3@mcx.test", "sip:preconf@mcx.test", {"sip:north@mcx.test"}, {"sip:alice@mcx.test"}});
+        {"remove", "sip:regroup-3@mcx.test", "sip:preconf@mcx.test", {"sip:north@mcx.test"}, {"sip:alice@mcx.test"}});
   });
   // TS 24.379 annex F.7.2: every identity of a regroup is a URI, and the document is bounded.
   rejects([&] { (void)regroup_xml({"create", "regroup 3", "sip:preconf@mcx.test", {"sip:north@mcx.test"}, {}}); });

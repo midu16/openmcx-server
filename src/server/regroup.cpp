@@ -86,15 +86,15 @@ void McServer::send_regroup(const std::string &uri, const Regroup &regroup, cons
   });
   headers.insert(headers.end(), carry.contact.begin(), carry.contact.end());
   if (to_user && !accept) headers.push_back({"Accept-Contact", feature_accept()});
+  const auto body = carry.regroup.empty() ? regroup_xml(regroup, svc_) : carry.regroup;
   if (carry.info.empty()) {
-    sip_.request("MESSAGE", uri, regroup_mime_of(svc_), regroup_xml(regroup, svc_), headers, std::move(handler));
+    sip_.request("MESSAGE", uri, regroup_mime_of(svc_), body, headers, std::move(handler));
     return;
   }
   const auto boundary = "mcx-" + random_id();
-  sip_.request(
-      "MESSAGE", uri, "multipart/mixed; boundary=" + boundary,
-      multipart_body({{svc_.info_mime, carry.info}, {regroup_mime_of(svc_), regroup_xml(regroup, svc_)}}, boundary),
-      headers, std::move(handler));
+  sip_.request("MESSAGE", uri, "multipart/mixed; boundary=" + boundary,
+               multipart_body({{svc_.info_mime, carry.info}, {regroup_mime_of(svc_), body}}, boundary), headers,
+               std::move(handler));
 }
 
 //------------------------------------------------------------------------------
@@ -106,6 +106,9 @@ SipResponse McServer::regroup_message(const SipMessage &message, User &user, con
   Regroup regroup;
   try {
     regroup = parse_regroup(body, svc_);
+    // TS 24.281 annex F.6.3 (TS 24.379 annex F.7.3): a request names groups or users, not both.
+    if (!regroup.groups.empty() && !regroup.users.empty())
+      throw std::runtime_error("a regroup names groups or users, not both");
   } catch (const std::exception &error) {
     event("regroup_rejected", {{"user_id", user.id}, {"reason", error.what()}});
     response.status_code = 403;
@@ -132,13 +135,70 @@ SipResponse McServer::regroup_message(const SipMessage &message, User &user, con
     // TS 24.379 clause 16.2.2.2 steps 4 to 6: to the controlling function of the preconfigured group, the service
     // information copied (5 c), with the user in <mcptt-calling-user-id>) and this function's PSI asserted (5 e).
     const auto held = regroups_.find(regroup.regroup_uri);
-    const auto owner =
+    auto owner =
         !create && held != regroups_.end() ? held->second.controller : group_controller(regroup.preconfigured_group);
+    // A removal goes to the controlling function that accepted the creation (selected after a 480, below).
+    if (const auto routed = regroup_routes_.find(regroup.regroup_uri); !create && routed != regroup_routes_.end())
+      owner = routed->second;
     if (!owner.empty())
-      return relay_message(relayed_for(message, user.id), peers_.at(owner).service_uri, relayed_to(owner));
+      return regroup_relay(relayed_for(message, user.id), regroup.regroup_uri, create,
+                           create ? regroup_controllers(owner) : std::vector<std::string>{owner});
   }
-  if (!create) return regroup_remove(user, regroup, regroup_carry(message));
+  if (!create) return regroup_remove(user, regroup, regroup_carry(message), body);
   return regroup.users.empty() ? regroup_create(message, user, regroup) : regroup_user_create(message, user, regroup);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clauses 21.2.2.2 p1 4) and p2 1) and 21.3.2.2 p1 4) and p2 1) (TS 24.379 clauses 16.2.2.2 and 16.3.2.2
+// likewise): the controlling functions a creation request may go to, in order: the preconfigured group's controller
+// first, then the ones configured as "regroup_controllers" (NOTE 1: the selection is a deployment decision).
+std::vector<std::string> McServer::regroup_controllers(const std::string &first) const {
+  std::vector<std::string> owners{first};
+  for (const auto &name : cfg_.at(svc_.name).value("regroup_controllers", std::vector<std::string>{}))
+    if (std::find(owners.begin(), owners.end(), name) == owners.end() && peers_.contains(name))
+      owners.push_back(name);
+  return owners;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clauses 21.2.2.2 and 21.3.2.2 (TS 24.379 clauses 16.2.2.2 and 16.3.2.2; clauses 21.2.2.3 and 16.2.2.3 for
+// a removal): the request passed to the controlling function owners[next]. Its 480 (Temporarily Unavailable) to a
+// creation: p2 1) to 3), the next controlling function is selected and sent the request; any other final response is
+// passed back to the client (p3 and p4, the Warning header fields included). The function that accepted a creation
+// is remembered for the removal.
+SipResponse McServer::regroup_relay(const SipMessage &message, const std::string &regroup, bool create,
+                                    std::vector<std::string> owners, std::size_t next) {
+  const auto owner = owners.at(next);
+  auto headers = relayed_to(owner);
+  for (const auto &header : relayed_headers(message.headers)) headers.push_back(header);
+  const auto [type, body] = without_location_requests(message.content_type, message.body);
+  sip_.request("MESSAGE", peers_.at(owner).service_uri, type, body, headers,
+               [this, message, regroup, create, owners, next](const SipResponse &answer) {
+                 if (answer.status_code < 200) return;
+                 schedule([this, message, regroup, create, owners, next, answer] {
+                   if (create && answer.status_code == 480 && next + 1 < owners.size()) {
+                     event("regroup_controller_unavailable", {{"regroup", regroup}, {"server", owners[next]}});
+                     (void)regroup_relay(message, regroup, create, owners, next + 1);
+                     return;
+                   }
+                   if (answer.status_code < 300) {
+                     if (!create)
+                       regroup_routes_.erase(regroup);
+                     else if (next > 0)
+                       regroup_routes_[regroup] = owners[next];
+                   }
+                   SipResponse reply;
+                   reply.status_code = answer.status_code;
+                   reply.reason = answer.reason;
+                   reply.headers = relayed_headers(answer.headers);
+                   reply.content_type = answer.content_type;
+                   reply.body = answer.body;
+                   sip_.respond(message.transaction_id, reply);
+                 });
+               });
+  SipResponse response;
+  response.deferred = true;
+  return response;
 }
 
 //------------------------------------------------------------------------------
@@ -380,6 +440,14 @@ SipResponse McServer::regroup_from_function(const std::string &peer, const std::
     response.status_code = 400;
     return response;
   }
+  if (regroup_participating_notice(peer, body, regroup, carry)) return response;
+  // TS 24.281 annex F.6.3 (TS 24.379 annex F.7.3): a request names groups or users, not both (a notice naming both
+  // is for the users this participating function serves, above).
+  if (!regroup.groups.empty() && !regroup.users.empty()) {
+    event("regroup_rejected", {{"server", peer}, {"reason", "a regroup names groups or users, not both"}});
+    response.status_code = 400;
+    return response;
+  }
   const auto found = regroups_.find(regroup.regroup_uri);
   if (found != regroups_.end() && found->second.controller != peer) {
     // Only the function that controls a regroup changes it.
@@ -396,8 +464,9 @@ SipResponse McServer::regroup_from_function(const std::string &peer, const std::
         told.push_back(id);
     regroup_discard(regroup.regroup_uri, state);
     event("regroup_removed", {{"regroup", regroup.regroup_uri}, {"server", peer}, {"controlling", false}});
+    // TS 24.379 clause 16.2.2.5 step 3) e): the notice copies the received regroup body (its <preconfigured-group>,
+    // if any); the groups only pick the members told.
     Regroup notice = regroup;
-    notice.preconfigured_group = state.preconfigured;
     notice.groups = state.groups;
     notice.users.clear();
     if (!state.groups.empty())
@@ -430,6 +499,35 @@ SipResponse McServer::regroup_from_function(const std::string &peer, const std::
 }
 
 //------------------------------------------------------------------------------
+// TS 24.281 clause 21.2.2.4 (TS 24.379 clause 16.2.2.4): a group regroup's creation notice addressed to this
+// terminating participating function's PSI, naming in <users-for-regroup> the members it serves (a creation request
+// to a non-controlling function names no users): step 3, each listed user served here is sent a copy without
+// <users-for-regroup> (e)), this function's PSI asserted (f)), and is affiliated with the regroup (h)); step 4, the
+// regroup is stored until it is removed. Returns false when the request is not such a notice.
+bool McServer::regroup_participating_notice(const std::string &peer, const std::string &body, const Regroup &regroup,
+                                            const RegroupCarry &carry) {
+  if (regroup.action != "create" || regroup.groups.empty() || regroup.users.empty()) return false;
+  std::vector<const User *> served;
+  for (const auto &id : regroup.users)
+    if (const auto *target = by_id(id); target && target->peer.empty()) served.push_back(target);
+  if (served.empty()) return false;
+  regroup_relayed(peer, body);
+  if (const auto held = regroups_.find(regroup.regroup_uri); held != regroups_.end()) {
+    for (const auto *target : served) held->second.affiliated.insert(target->id);
+    // TS 24.379 clause 16.2.2.4 step 4) c): the MCPTT IDs of <users-for-regroup> stored as the regroup's users (its
+    // members are those of the constituent groups and these, group_profile).
+    if (held->second.users.empty()) held->second.users = regroup.users;
+  }
+  Regroup notice = regroup;
+  notice.users.clear();
+  for (const auto *target : served)
+    send_regroup(target->sip, notice, carry,
+                 {{"P-Asserted-Identity", "<" + own_service_uri() + ">"}, {"P-Asserted-Service", svc_.icsi}}, true);
+  event("regroup_notified", {{"regroup", regroup.regroup_uri}, {"created", true}, {"notified", served.size()}});
+  return true;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clauses 16.2.2.4 step 4 and 16.2.2.5: a participating function passing a group
 // regroup notice on to its user keeps the regroup until it is removed, so that
 // the user can affiliate to it and call it through this function.
@@ -443,7 +541,7 @@ void McServer::regroup_relayed(const std::string &peer, const std::string &body)
   const auto found = regroups_.find(regroup.regroup_uri);
   if (regroup.action == "remove") {
     // A temporary group ends when its GMS removes it, which this server reads itself.
-    if (found != regroups_.end() && found->second.controller == peer && found->second.users.empty() &&
+    if (found != regroups_.end() && found->second.controller == peer && !found->second.groups.empty() &&
         !found->second.temporary)
       regroup_discard(regroup.regroup_uri, found->second);
     return;
@@ -468,7 +566,8 @@ void McServer::regroup_discard(const std::string &id, const RegroupState state) 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 16.2.3.2 (clause 16.3.3.2 for a user regroup): the controlling function removes the regroup
 // on a user's request, everywhere it is held (TS 24.379 clause 16.2.4.2 at the non-controlling functions).
-SipResponse McServer::regroup_remove(const User &user, const Regroup &regroup, const RegroupCarry &carry) {
+SipResponse McServer::regroup_remove(const User &user, const Regroup &regroup, const RegroupCarry &carry,
+                                     const std::string &body) {
   SipResponse response;
   const auto found = regroups_.find(regroup.regroup_uri);
   // TS 24.379 clause 16.2.3.2 step 3: the regroup does not exist.
@@ -486,7 +585,7 @@ SipResponse McServer::regroup_remove(const User &user, const Regroup &regroup, c
     response.headers = {{"Warning", warning_value(warn(Warning::regroup_remove_in_emergency))}};
     return response;
   }
-  regroup_teardown(regroup.regroup_uri, state, user.id, carry);
+  regroup_teardown(regroup.regroup_uri, state, user.id, carry, body);
   response.status_code = 200;
   return response;
 }
@@ -498,7 +597,7 @@ SipResponse McServer::regroup_remove(const User &user, const Regroup &regroup, c
 // user regroup are told, the call on the regroup is released, and the members
 // this server serves are notified.
 void McServer::regroup_teardown(const std::string &id, const RegroupState state, const std::string &by,
-                                const RegroupCarry &carry) {
+                                const RegroupCarry &carry, const std::string &body) {
   const Regroup regroup{"remove", id, {}, {}, {}};
   regroup_discard(id, state);
   std::vector<std::string> local;
@@ -522,8 +621,12 @@ void McServer::regroup_teardown(const std::string &id, const RegroupState state,
         else
           local.push_back(member_id);
       }
+    // TS 24.281 clause 21.2.3.2 p1 4)a)vi) (TS 24.379 clause 16.2.3.2 step 5 likewise): on a user's request the
+    // regroup body is a copy of the request's; a removal this function decided on (clause 21.2.3.3) builds it.
+    auto copied = carry;
+    copied.regroup = body;
     for (const auto &owner : functions)
-      send_regroup(peers_.at(owner).service_uri, forward, carry, function_headers(owner), false);
+      send_regroup(peers_.at(owner).service_uri, forward, copied, function_headers(owner), false);
     for (const auto &[peer, ids] : remote) {
       if (!peers_.contains(peer)) continue;
       Regroup members = forward;
@@ -533,8 +636,11 @@ void McServer::regroup_teardown(const std::string &id, const RegroupState state,
   }
   schedule([this, id] { end_group_calls(id); });
   event("regroup_removed", {{"regroup", id}, {"user_id", by}, {"controlling", state.controlling}});
+  // TS 24.379 clause 16.2.2.5 step 3) e): the notice copies the regroup body of the request (its
+  // <preconfigured-group>, if it names one; clauses 16.2.1.2 and 16.2.3.3 1) iv) need only the regroup); a removal
+  // this function decided on names the regroup only.
   Regroup notice = regroup;
-  notice.preconfigured_group = state.preconfigured;
+  if (!body.empty()) notice.preconfigured_group = parse_regroup(body, svc_).preconfigured_group; // parsed already
   notice.groups = state.groups;
   if (!state.groups.empty())
     schedule([this, notice, was_told = state.told, carry] { regroup_notify(notice, false, was_told, carry); });
@@ -562,12 +668,30 @@ void McServer::regroup_member_added(const std::string &user, const std::string &
   const auto found = regroups_.find(mapped->second);
   const auto *target = by_id(user);
   if (found == regroups_.end() || !target) return;
-  const Regroup notice{"create", mapped->second, found->second.preconfigured, found->second.groups, {}};
+  Regroup notice{"create", mapped->second, found->second.preconfigured, found->second.groups, {}};
   found->second.told.insert(user);
   // TS 24.379 clause 16.2.2.4 step 3 h): affiliated with the regroup as it is told.
   found->second.affiliated.insert(user);
-  send_regroup(target->sip, notice, found->second.carry, user_route(*target, {{"P-Asserted-Service", svc_.icsi}}),
-               true);
+  if (!target->peer.empty() && peers_.contains(target->peer)) {
+    // TS 24.281 clause 21.2.4.3 (TS 24.379 clause 16.2.4.3): to the user's terminating participating function, at
+    // its PSI (4)), with the Accept-Contact and Reject-Contact header fields (3)) and the mcvideo-info (5)) of the
+    // creation request, the regroup body from it (6)) with <users-for-regroup> the members of the group affiliated to
+    // it that the same function serves (1), 7)), and this function's PSI asserted (8)).
+    notice.users.push_back(user);
+    try {
+      for (const auto &id : group_profile(group).at("members").get<std::vector<std::string>>())
+        if (const auto *other = by_id(id);
+            id != user && other && other->peer == target->peer && affiliated(id, group))
+          notice.users.push_back(id);
+    } catch (const std::exception &) {
+      // Without the group document only the affiliating user is named.
+    }
+    send_regroup(peers_.at(target->peer).service_uri, notice, found->second.carry, function_headers(target->peer),
+                 false);
+  } else {
+    send_regroup(target->sip, notice, found->second.carry, user_route(*target, {{"P-Asserted-Service", svc_.icsi}}),
+                 true);
+  }
   event("regroup_member_notified", {{"regroup", mapped->second}, {"group_id", group}, {"user_id", user}});
 }
 

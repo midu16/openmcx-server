@@ -920,17 +920,23 @@ FloorAckRetry::FloorAckRetry(std::uint32_t local_ssrc, std::uint32_t peer_ssrc, 
 
 //------------------------------------------------------------------------------
 // Helper: records a sent message; one asking for a Floor Ack is kept until it is acknowledged.
-void FloorAckRetry::send(const FloorPacket &packet, std::uint64_t now_ms) {
+void FloorAckRetry::send(const FloorPacket &packet, std::uint64_t now_ms, std::string tag) {
   (void)encode_floor(packet);
   if (packet.ssrc != local_ssrc_) throw std::runtime_error("unexpected local floor SSRC");
   std::erase_if(pending_, [&](const auto &entry) { return entry.packet.type == packet.type; });
-  if (packet.ack_required) pending_.push_back({packet, now_ms, 1});
+  if (packet.ack_required) pending_.push_back({packet, now_ms, 1, std::move(tag)});
 }
 
 //------------------------------------------------------------------------------
 // Helper: stops retransmitting messages of this type.
 void FloorAckRetry::cancel(FloorType type) {
   std::erase_if(pending_, [&](const auto &entry) { return entry.packet.type == type; });
+}
+
+//------------------------------------------------------------------------------
+// Helper: stops retransmitting the message of this type sent with this tag; one with another tag is kept.
+void FloorAckRetry::cancel(FloorType type, std::string_view tag) {
+  std::erase_if(pending_, [&](const auto &entry) { return entry.packet.type == type && entry.tag == tag; });
 }
 
 //------------------------------------------------------------------------------
@@ -1280,14 +1286,61 @@ FloorArbitrator::FloorArbitrator(std::vector<std::string> authorized, FloorArbit
 // (cause #1); an unauthorized participant is denied (cause #255).
 std::vector<FloorNotice> FloorArbitrator::request(std::string_view participant, std::uint64_t now_ms,
                                                   std::uint8_t priority, bool queue_capable, std::uint8_t preemptive) {
-  // TS 24.380 clause 6.3.4.1: 'G: Initialising' has no procedure for a Floor Request: it is discarded.
-  if (initialising_) return {};
   const std::string id(participant);
   if (!is_authorized(participant)) {
     return {{FloorNoticeKind::Denied, id, owner_.value_or(""), 255}};
   }
+  // TS 24.380 clause 6.3.5.10.5 ('U: not permitted and initiating', while the arbitration is in 'G: Initialising'):
+  // the request is put in the active floor request queue by its effective priority (steps 1 and 2) and answered with
+  // Floor Queue Position Info when the participant supports queueing (step 3), else with Floor Deny cause #1 (step 4).
+  // The queue is served once 'G: Initialising' is left (initialised).
+  if (initialising_) {
+    if (!queue_capable) return {{FloorNoticeKind::Denied, id, "", 1}};
+    const auto found = std::find_if(queue_.begin(), queue_.end(),
+                                    [&](const auto &entry) { return entry.participant == participant; });
+    if (found == queue_.end()) {
+      if (queue_.size() >= std::clamp(options_.queue_depth, 1u, 253u))
+        return {{FloorNoticeKind::Denied, id, "", 7}}; // cause #7 (Queue full)
+      queue_.push_back({id, priority, preemptive});
+    } else {
+      found->priority = priority;
+      found->preemptive = preemptive;
+    }
+    std::stable_sort(queue_.begin(), queue_.end(), [](const auto &left, const auto &right) {
+      if (left.preemptive != right.preemptive) return left.preemptive > right.preemptive;
+      return !left.preemptive && left.priority > right.priority;
+    });
+    return {report_position(participant)};
+  }
   if (owner_) {
     if (*owner_ == participant) return {};
+    // TS 24.380 clause 6.3.2.2 (audio cut-in floor control): "Each new floor request results in the floor being
+    // revoked from the current talker and being granted to the new requesting talker", not according to priority and
+    // never queued; clause 6.3.5.4.4: the request goes to the arbitration logic. The revoke (Floor Revoke cause #4,
+    // Media burst pre-empted, clause 6.3.4.5.2) ends at once, as T3 counts as zero (clause 6.3.4.5.1), and the floor
+    // goes to the requester (clause 6.3.4.3.2 via 6.3.4.5.5).
+    if (options_.audio_cut_in) {
+      queue_.clear();
+      queue_.push_back({id, priority, preemptive});
+      media_supervised_ = false;
+      queued_grant_ = false;
+      last_revoke_ms_ = now_ms;
+      std::vector<FloorNotice> notices{{FloorNoticeKind::Revoke, *owner_, *owner_, 4, owner_priority_}};
+      auto next = finish_owner(now_ms);
+      queued_grant_ = false; // granted at once: no T20 repetition of a queued grant
+      notices.insert(notices.end(), next.begin(), next.end());
+      return notices;
+    }
+    // TS 24.380 6.3.5.4.4 p6 6. and TS 24.581 6.3.5.4.4 p4 1.a.: a pre-emptive request of a participant that did not
+    // negotiate queueing, while another participant's pre-emptive request is already queued, is denied with cause
+    // #1 (Another client has permission); only the first pre-emptive request revokes the transmitter (p6 5., p3 5.).
+    // A queue-capable requester stays queued (no clause covers it) and the transmitter-is-pre-emptive case is the
+    // deny below.
+    const bool other_preemptive_queued = std::any_of(queue_.begin(), queue_.end(), [&](const auto &entry) {
+      return entry.preemptive && entry.participant != participant;
+    });
+    if (preemptive > owner_preemptive_ && !queue_capable && other_preemptive_queued)
+      return {{FloorNoticeKind::Denied, id, *owner_, 1}};
     if (preemptive > owner_preemptive_) {
       const auto found = std::find_if(queue_.begin(), queue_.end(),
                                       [&](const auto &entry) { return entry.participant == participant; });
@@ -1310,7 +1363,11 @@ std::vector<FloorNotice> FloorArbitrator::request(std::string_view participant, 
         revoke_cause_ = 4;
         notices.push_back({FloorNoticeKind::Revoke, *owner_, *owner_, 4, owner_priority_});
       }
-      if (queue_capable) notices.push_back(queue_position(participant));
+      if (queue_capable) notices.push_back(report_position(participant));
+      {
+        auto moved = moved_positions(participant);
+        notices.insert(notices.end(), moved.begin(), moved.end());
+      }
       if (options_.revoke_grace_ms == 0) {
         auto next = finish_owner(now_ms);
         notices.insert(notices.end(), next.begin(), next.end());
@@ -1332,13 +1389,17 @@ std::vector<FloorNotice> FloorArbitrator::request(std::string_view participant, 
         if (left.preemptive != right.preemptive) return left.preemptive > right.preemptive;
         return !left.preemptive && left.priority > right.priority;
       });
-      return {queue_position(participant)};
+      std::vector<FloorNotice> notices{report_position(participant)};
+      auto moved = moved_positions(participant);
+      notices.insert(notices.end(), moved.begin(), moved.end());
+      return notices;
     }
     return {{FloorNoticeKind::Denied, id, *owner_, 1}};
   }
 
   idle_sent_ms_.reset();
   owner_ = id;
+  burst_media_idle_ms_ = burst_max_talk_ms_ = 0;
   last_media_ms_ = now_ms;
   media_supervised_ = true;
   first_media_ms_.reset();
@@ -1369,6 +1430,25 @@ std::vector<FloorNotice> FloorArbitrator::finish_owner(std::uint64_t now_ms) {
   queued_grant_ = false;
   first_media_ms_.reset();
   revoked_at_ms_.reset();
+  // TS 24.380 clause 6.3.4.3.2 (the state machine of clause 6.3.6 exists): the general state is set to 'G: Floor
+  // Taken' (step 4) for the overriding participant, with T1 and T2 set to its T11 and T12 (clause 6.3.6.3.9 steps 1
+  // and 2); the termination instruction goes to the 'dual floor control operation' (step 5). The one notice, without a
+  // recipient, tells the caller, which sends the Floor Idle and Floor Taken of steps 2 and 3.
+  if (auto successor = std::exchange(successor_, std::nullopt)) {
+    idle_sent_ms_.reset();
+    owner_ = successor->participant;
+    owner_priority_ = successor->priority;
+    owner_preemptive_ = successor->preemptive;
+    revoke_cause_ = revoke_cause_media_burst_too_long;
+    media_supervised_ = true;
+    first_media_ms_ = successor->first_media_ms;
+    last_media_ms_ = successor->first_media_ms ? successor->last_media_ms : now_ms;
+    grant_transmissions_ = options_.max_grant_transmissions; // its grant is not repeated (T20 not started)
+    // T1 and T2 take the values of T11 and T12 for this burst (clause 6.3.6.3.9 steps 1 and 2).
+    burst_media_idle_ms_ = dual_timers().t11_ms;
+    burst_max_talk_ms_ = dual_timers().t12_ms;
+    return {{FloorNoticeKind::Taken, "", successor->participant, 0, successor->priority}};
+  }
   if (queue_.empty()) {
     start_idle(now_ms);
     return idle_notices();
@@ -1384,8 +1464,9 @@ std::vector<FloorNotice> FloorArbitrator::finish_owner(std::uint64_t now_ms) {
 // TS 24.380 clauses 6.3.4.4.6 and 6.3.4.5.4: a Floor Release from the permitted participant enters 'G: Floor
 // Idle'; from a queued participant it removes its queued request.
 std::vector<FloorNotice> FloorArbitrator::release(std::string_view participant, std::uint64_t now_ms) {
-  if (initialising_) return {}; // TS 24.380 clause 6.3.4.1: discarded in 'G: Initialising'
   std::erase_if(queue_, [&](const auto &entry) { return entry.participant == participant; });
+  // TS 24.380 clause 6.3.5.10.7 steps 2 and 3: in 'G: Initialising' only the queued request goes.
+  if (initialising_) return {};
   if (!owner_ || *owner_ != participant) return {};
   return finish_owner(now_ms);
 }
@@ -1434,7 +1515,7 @@ QueuedRequestsCancellation FloorArbitrator::cancel_queued(const std::optional<st
                                                                       : QueuedRequestsResult::Removed);
   for (std::size_t index = 0; index < queue_.size(); ++index) {
     const auto was = std::find(before.begin(), before.end(), queue_[index].participant) - before.begin();
-    if (static_cast<std::size_t>(was) != index) outcome.positions.push_back(queue_position(queue_[index].participant));
+    if (static_cast<std::size_t>(was) != index) outcome.positions.push_back(report_position(queue_[index].participant));
   }
   return outcome;
 }
@@ -1461,6 +1542,8 @@ std::vector<FloorNotice> FloorArbitrator::revoke(std::string_view participant, s
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clauses 6.3.5.10.2, 6.3.5.10.3, 6.3.5.10.4 and 6.3.5.10.6: the participants of a temporary group
+// session are in 'U: not permitted and initiating' until 'G: Initialising' is left with Floor Granted, Taken or Idle.
 // TS 24.380 clause 6.3.4.8.2: enter 'G: Initialising' (from 'Start-stop', clause 6.3.4.2.2 step 4): nobody has the
 // floor, no Floor Idle is sent and no timer runs (clause 6.3.4.8.1).
 void FloorArbitrator::initialise() {
@@ -1512,10 +1595,9 @@ std::vector<FloorNotice> FloorArbitrator::initialised(const std::optional<Initia
   const bool general = std::any_of(cached.begin(), cached.end(), [](const auto &request) { return !request.dual; });
   for (const auto &request : cached)
     if (!request.dual) candidates.push_back({request.participant, request.priority, request.preemptive});
-  if (candidates.empty()) {
-    start_idle(now_ms);
-    return idle_notices();
-  }
+  // Without a candidate: 'G: Floor Idle' (clause 6.3.4.3.2), whose entry grants the top of the queue of the requests
+  // received in 'U: not permitted and initiating' (clause 6.3.5.10.5), if any.
+  if (candidates.empty()) return finish_owner(now_ms);
   // The first of the highest (pre-emption level, floor priority).
   auto selected = candidates.begin();
   for (auto candidate = candidates.begin(); candidate != candidates.end(); ++candidate)
@@ -1531,6 +1613,7 @@ std::vector<FloorNotice> FloorArbitrator::initialised(const std::optional<Initia
   if (!is_authorized(chosen.participant))
     authorized_.insert(std::lower_bound(authorized_.begin(), authorized_.end(), chosen.participant),
                        chosen.participant);
+  std::erase_if(queue_, [&](const auto &entry) { return entry.participant == chosen.participant; });
   auto granted = request(chosen.participant, now_ms, chosen.priority, false, chosen.preemptive);
   notices.insert(notices.end(), granted.begin(), granted.end());
   return notices;
@@ -1553,6 +1636,8 @@ std::vector<FloorNotice> FloorArbitrator::add(std::string_view participant) {
 
 //------------------------------------------------------------------------------
 // Helper: a participant leaves the call; the floor is released if it held it.
+// TS 24.380 clause 6.3.4.4.11 step 1 and clause 6.3.5.8.2 step 5: the permitted participant's release from the
+// call makes the floor idle (no multi-talker floor control).
 std::vector<FloorNotice> FloorArbitrator::remove(std::string_view participant, std::uint64_t now_ms) {
   const auto found = std::lower_bound(authorized_.begin(), authorized_.end(), participant);
   if (found == authorized_.end() || *found != participant) return {};
@@ -1595,9 +1680,9 @@ void FloorArbitrator::media_received(std::string_view participant, std::uint64_t
 // TS 24.380 clause 6.3.4.4.8 step 1a: the value of T2 (Stop talking) running for the permitted participant. T2
 // starts with its first RTP packet (clause 6.3.4.4.5), so before that it is the whole maximum talk time.
 std::uint64_t FloorArbitrator::talk_time_remaining(std::uint64_t now_ms) const {
-  if (!owner_ || !first_media_ms_) return max_talk_ms_;
+  if (!owner_ || !first_media_ms_) return talk_ms();
   const auto talked = now_ms >= *first_media_ms_ ? now_ms - *first_media_ms_ : 0;
-  return talked >= max_talk_ms_ ? 0 : max_talk_ms_ - talked;
+  return talked >= talk_ms() ? 0 : talk_ms() - talked;
 }
 
 //------------------------------------------------------------------------------
@@ -1611,6 +1696,44 @@ FloorNotice FloorArbitrator::queue_position(std::string_view participant) const 
               queue_[index].priority,         static_cast<std::uint8_t>(index + 1)};
   }
   return {FloorNoticeKind::QueuePosition, std::string(participant), std::string(participant), 0, 0, 254};
+}
+
+//------------------------------------------------------------------------------
+// A Queue Position Request: the Queue Info of the participant (queue_position); a queued participant is marked as
+// having requested its queue status, with the position reported (TS 24.380 clause 6.3.5.2.2 p1 3.b.iv., TS 24.581
+// clause 6.3.5.2.2 p1 3.c.iv.).
+FloorNotice FloorArbitrator::queue_status(std::string_view participant) {
+  for (auto &entry : queue_)
+    if (entry.participant == participant) entry.status_requested = true;
+  return report_position(participant);
+}
+
+//------------------------------------------------------------------------------
+// Helper: the Queue Info of a participant, about to be sent to it: the position is remembered as the one its last
+// Queue Position Info reported.
+FloorNotice FloorArbitrator::report_position(std::string_view participant) {
+  auto notice = queue_position(participant);
+  for (auto &entry : queue_)
+    if (entry.participant == participant) entry.reported_position = notice.queue_position;
+  return notice;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.5.2.2 p1 3.b.iv. and TS 24.581 clause 6.3.5.2.2 p1 3.c.iv.: after a request was queued, a Queue
+// Position Info with the updated status to every other queued participant that requested its queue status and whose
+// position changed since the previous Queue Position Info sent to it. Queueing is negotiated by every queued
+// participant but a non-queueing pre-emptive one, which never sends a Queue Position Request. The clauses name the
+// implicit request of a joining client; an explicit request queued ahead of others moves them the same way and gets
+// the same update.
+std::vector<FloorNotice> FloorArbitrator::moved_positions(std::string_view requester) {
+  std::vector<FloorNotice> notices;
+  for (std::size_t index = 0; index < queue_.size(); ++index) {
+    auto &entry = queue_[index];
+    if (entry.participant == requester || !entry.status_requested) continue;
+    if (entry.reported_position == static_cast<std::uint8_t>(index + 1)) continue;
+    notices.push_back(report_position(entry.participant));
+  }
+  return notices;
 }
 
 //------------------------------------------------------------------------------
@@ -1632,6 +1755,8 @@ FloorState FloorArbitrator::state() const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.5.6.2: Floor Revoke starts T8 (revoke_retry_ms). TS 24.380 clause 6.3.4.4.10: after
+// C20 (Floor Granted) repeats the state stays 'G: Floor Taken'.
 // TS 24.380 clause 6.3.4: the server timers: T7 expiry resends Floor Idle (clause 6.3.4.3.4); in 'G: pending
 // Floor Revoke', T3 expiry (clause 6.3.4.5.5) and T1 expiry (clause 6.3.4.5.6) end the floor, and Floor Revoke is
 // resent as on T8 expiry (clause 6.3.5.6.3); in 'G: Floor Taken', T1 expiry (clause 6.3.4.4.3) ends the floor, T20 expiry resends Floor Granted
@@ -1652,7 +1777,7 @@ std::vector<FloorNotice> FloorArbitrator::tick(std::uint64_t now_ms) {
   }
   if (revoked_at_ms_) {
     if (elapsed(*revoked_at_ms_, options_.revoke_grace_ms)) return finish_owner(now_ms);
-    if (media_supervised_ && options_.media_idle_ms && elapsed(last_media_ms_, options_.media_idle_ms))
+    if (media_supervised_ && media_idle_ms() && elapsed(last_media_ms_, media_idle_ms()))
       return finish_owner(now_ms);
     if (elapsed(last_revoke_ms_, options_.revoke_retry_ms)) {
       last_revoke_ms_ = now_ms;
@@ -1660,16 +1785,16 @@ std::vector<FloorNotice> FloorArbitrator::tick(std::uint64_t now_ms) {
     }
     return {};
   }
-  if (options_.media_idle_ms && elapsed(last_media_ms_, options_.media_idle_ms)) return finish_owner(now_ms);
+  if (media_idle_ms() && elapsed(last_media_ms_, media_idle_ms())) return finish_owner(now_ms);
   if (awaiting_grant_media() && grant_transmissions_ < options_.max_grant_transmissions &&
       elapsed(last_grant_ms_, options_.grant_retry_ms)) {
     ++grant_transmissions_;
     last_grant_ms_ = now_ms;
-    return {{FloorNoticeKind::Granted, *owner_, *owner_, 0, owner_priority_, 254, max_talk_ms_}};
+    return {{FloorNoticeKind::Granted, *owner_, *owner_, 0, owner_priority_, 254, talk_ms()}};
   }
 
   // TS 24.380 clause 6.3.4.4.5: T2 runs from the first RTP packet of the permitted participant.
-  if (!first_media_ms_ || !elapsed(*first_media_ms_, max_talk_ms_)) return {};
+  if (!first_media_ms_ || !elapsed(*first_media_ms_, talk_ms())) return {};
   media_supervised_ = false; // T2 expiry stops T1; subsequent RTP restarts T1.
   revoked_at_ms_ = now_ms;
   last_revoke_ms_ = now_ms;

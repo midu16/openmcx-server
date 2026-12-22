@@ -30,10 +30,14 @@ int main() {
       "101 service authorisation failed",
       "102 too many simultaneous affiliations",
       "103 maximum simultaneous MCPTT group calls reached",
+      "104 isfocus not assigned",
       "105 subscription not allowed in a broadcast group call",
       "107 user not authorised to make private calls",
       "110 user declined the call invitation",
       "112 group call abandoned due to required group members not part of the group session",
+      // TS 24.379 clause 6.3.5.2 steps 2 and 3 (added 2026-12-17).
+      "113 group document does not exist",
+      "114 unable to retrieve group document",
       "115 group is disabled",
       "116 user is not part of the MCPTT group",
       "117 the group identity indicated in the request is a prearranged group",
@@ -48,6 +52,7 @@ int main() {
       "126 user not authorised to make private call with manual commencement",
       "127 user not authorised to be called in private call",
       "136 authentication of the MIKEY-SAKKE I_MESSAGE failed",
+      "137 the indicated group call does not exist",
       "138 subscription of conference events not allowed",
       "139 integrity protection check failed",
       "140 unable to decrypt XML content",
@@ -72,6 +77,7 @@ int main() {
       "163 the group identity indicated in the request does not exist",
       "165 group ID for regroup already in use",
       "167 call is not allowed on the preconfigured group",
+      "168 alert is not allowed on the preconfigured group",
       "169 user not authorised to remove regroup in an emergency state",
       "170 user not authorised to make a private call transfer request",
       "173 user not authorised to make a private call forwarding request",
@@ -99,6 +105,20 @@ int main() {
   assert(warning_text(mcptt_service, Warning::function_not_allowed, "group call in progress") ==
          "100 function not allowed due to group call in progress");
 
+  // TS 24.281 clauses 9.2.1.3.1.1 step 3, 9.2.2.3.1.1 step 3 and 10.2.2.3.2 step 3 (TS 24.379 the same codes): 108,
+  // 109 and 146; clauses 9.2.1.3.2 p2 2) and 9.2.2.3.1.3 p2 2): 104.
+  for (const auto *service : {&mcptt_service, &mcvideo_service}) {
+    assert(warning_text(*service, Warning::isfocus_not_assigned) == "104 isfocus not assigned");
+    assert(warning_text(*service, Warning::chat_calls_not_authorised) ==
+           "108 user not authorised to make chat group calls");
+    assert(warning_text(*service, Warning::prearranged_calls_not_authorised) ==
+           "109 user not authorised to make prearranged group calls");
+    assert(warning_text(*service, Warning::service_settings_unknown) ==
+           "146 T-PF unable to determine the service settings for the called user");
+  }
+  // TS 24.281 clause 6.3.5.2 p3 2) and 3): 113 and 114.
+  assert(warning_text(mcvideo_service, Warning::group_document_missing) == "113 group document does not exist");
+  assert(warning_text(mcvideo_service, Warning::group_document_unavailable) == "114 unable to retrieve group document");
   // TS 24.281 table 4.4.2-2 numbers some warnings differently from TS 24.379 table 4.4.2-2.
   assert(warning_text(mcvideo_service, Warning::location_target_invalid) ==
          "191 Invalid location request target client list");
@@ -157,6 +177,11 @@ int main() {
   assert(warning_text(mcptt_service, Warning::constituent_emergency) ==
          "166 constituent group is in an emergency call state");
   assert(refused([] { (void)warning_text(mcvideo_service, Warning::constituent_emergency); }));
+  // TS 24.379 clause 10.1.1.5.2.2 and TS 24.281 clause 9.2.1.5.2.2 p6, tables 4.4.2-2: 196 and 195.
+  assert(warning_text(mcptt_service, Warning::participates_elsewhere) ==
+         "196 user participates under another constituent group");
+  assert(warning_text(mcvideo_service, Warning::participates_elsewhere) ==
+         "195 user participates under another constituent group");
   // TS 24.379 and TS 24.281 clause 6.3.3.3 step 1 a) ii), table 4.4.2-2: 111.
   assert(warning_text(mcptt_service, Warning::proceeded_without_required) ==
          "111 group call proceeded without all required group members");

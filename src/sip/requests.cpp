@@ -144,6 +144,8 @@ std::string SipEngine::Impl::write_request(const OutgoingRequest &request, const
   text += "CSeq: " + std::to_string(request.cseq) + " " + request.method + "\r\n";
   if (!request.contact.empty()) text += "Contact: " + request.contact + "\r\n";
   for (const auto &header : request.headers) text += header.name + ": " + header.value + "\r\n";
+  if (asserts_identity(config, request.method, request.headers))
+    text += "P-Asserted-Identity: " + config.asserted_identity + "\r\n";
   if (!config.access_network_info.empty() && request.method != "CANCEL" && request.method != "ACK" &&
       get_header(request.headers, "P-Access-Network-Info").empty())
     text += "P-Access-Network-Info: " + config.access_network_info + "\r\n";
@@ -334,7 +336,8 @@ bool SipEngine::Impl::retry_with_credentials(const resip::SipMessage &challenge,
 //------------------------------------------------------------------------------
 // RFC 3261 section 8.1.3: a final response (received, or the stack's own for a timeout or a transport failure) goes to
 // what its request was sent for: the application's handler (after a digest retry), the digest registration, or the
-// IMS AKA registration procedure; provisional responses are not passed.
+// IMS AKA registration procedure. A provisional response other than 100 (Trying) goes to the handler of an initial
+// INVITE (invite_response) or of a re-INVITE (offer_provisional); those of other requests are not passed.
 void SipEngine::Impl::receive_response(const resip::SipMessage &message) {
   // RFC 3261 section 9.1: the response to this side's CANCEL (the stack gives it the INVITE's transaction identifier)
   // says nothing of the INVITE, whose own final response follows.
@@ -352,6 +355,8 @@ void SipEngine::Impl::receive_response(const resip::SipMessage &message) {
   }
   if (status_of(message) < 200) {
     if (found->second.purpose == Purpose::invite) invite_response(message, found->second);
+    if (found->second.purpose == Purpose::offer && message.header(resip::h_CSeq).method() == resip::INVITE)
+      offer_provisional(message, found->second);
     return;
   }
   Pending entry = std::move(found->second);

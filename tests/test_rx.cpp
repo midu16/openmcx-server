@@ -8,6 +8,8 @@
 // mapping, access selection).
 //
 // Specifications: TS 29.214 V19.3.0 (Rel-19), RFC 6733, RFC 8101.
+// The Rx interface of the participating MCPTT function towards the PCRF: TS 24.379 V19.7.0 clause 4.13
+// (req 24.379:4.13/p1/-1).
 #include "diameter_core.hpp"
 #include "mcx/rx.hpp"
 

@@ -626,7 +626,8 @@ LABS = [
         ['private_services_scenario'],
         ['mcptt'],
     ),
-    # TS 24.380 clauses 14.2.5, 14.3.5, 6.3.5.2.2 and 6.2.4.2.2: calls set up with an implicit floor request.
+    # TS 24.380 clauses 14.2.5, 14.3.5, 6.3.5.2.2 and 6.2.4.2.2: calls set up with an implicit floor request. The chat
+    # call creator, alone, is granted (docs/3GPP_CORRECTION_CANDIDATES.md P35, option B).
     lab(
         'implicit-floor',
         'single',

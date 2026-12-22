@@ -27,6 +27,9 @@ enum class FloorNoticeKind {
   Idle,
   Revoke,
   QueuePosition,
+  // TS 24.380 clause 8.2.14: Floor Release Multi Talker (multi-talker floor control): the participant named has left
+  // the list of currently granted talkers.
+  ReleaseMultiTalker,
 };
 
 //------------------------------------------------------------------------------
@@ -41,8 +44,30 @@ struct FloorNotice {
   // TS 24.380 clauses 6.3.4.4.2 and 6.3.4.4.8: in a Floor Granted, the value of T2 (Stop talking) for the Duration
   // field (clause 8.2.3.3), in milliseconds.
   std::uint64_t duration_ms{};
+  // TS 24.380 clause 8.2.3.15: the G-bit (Dual floor) of the Floor Indicator, for the messages of the 'dual floor
+  // control operation' (clause 6.3.6).
+  bool dual{false};
+  // TS 24.380 clause 8.2.3.15: the I-bit (Multi-talker) of the Floor Indicator: a Floor Granted or Floor Taken of the
+  // 'multi-talker floor control' while more than one participant has permission to send media (clauses 6.3.4.4.2
+  // step 1b and 6.3.4.4.7a step 3), and a Floor Release Multi Talker.
+  bool multi_talker{false};
 
   bool operator==(const FloorNotice &) const = default;
+};
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 6.3.4.3.2 (its second paragraph, the state machine of clause 6.3.6 exists) and clause 6.3.6.3.9:
+// the overriding participant of the 'dual floor control operation', which keeps the floor once the general floor
+// ends: its T11 (End of RTP dual) becomes T1 and its T12 (Stop talking dual) T2. first_media_ms: its first RTP packet
+// (T12 started), if any; last_media_ms: its last one (T11 restarted).
+struct FloorSuccessor {
+  std::string participant;
+  std::uint8_t priority{};
+  std::uint8_t preemptive{};
+  std::optional<std::uint64_t> first_media_ms;
+  std::uint64_t last_media_ms{};
+
+  bool operator==(const FloorSuccessor &) const = default;
 };
 
 //------------------------------------------------------------------------------
@@ -118,6 +143,11 @@ public:
   virtual void start_idle(std::uint64_t now_ms) = 0;
   // TS 24.380 clause 8.2.3.5: the Queue Info of a participant.
   [[nodiscard]] virtual FloorNotice queue_position(std::string_view participant) const = 0;
+  // A Floor (Transmission) Queue Position Request from a participant, answered with its Queue Info (TS 24.380 clause
+  // 8.2.3.5). The arbitration remembers that a queued participant requested its queue status and the position the
+  // answer reported: TS 24.380 clause 6.3.5.2.2 p1 3.b.iv. and TS 24.581 clause 6.3.5.2.2 p1 3.c.iv. send the updated
+  // Queue Position Info to the queued clients "which have requested the queue status".
+  virtual FloorNotice queue_status(std::string_view participant) { return queue_position(participant); }
   [[nodiscard]] virtual FloorState state() const = 0;
   [[nodiscard]] virtual std::uint16_t revoke_cause() const = 0;
   [[nodiscard]] virtual bool awaiting_grant_media() const = 0;
@@ -147,6 +177,11 @@ public:
     return {};
   }
 
+  // TS 24.581 clauses 6.3.5.5.7 step 1b and 6.3.4.4.5 step 1: a Transmission Request of the permitted participant
+  // stops timer T4 (Transmission Grant), the repetition of the grant of a queued request (TS 24.380: T20); the rest of
+  // the arbitration is unchanged. An arbitration without that timer has nothing to stop.
+  virtual void stop_grant_timer() {}
+
   // TS 24.380 clause 6.3.4.8.2: a temporary group session enters 'G: Initialising' (clause 6.3.4.2.2 step 4). An
   // arbitration without that state (MCVideo transmission control) is never put in it.
   virtual void initialise() {}
@@ -168,6 +203,35 @@ public:
   // TS 24.380 clause 6.3.4: runs the server timers.
   virtual std::vector<FloorNotice> tick(std::uint64_t now_ms) = 0;
   [[nodiscard]] virtual std::optional<std::string> owner() const = 0;
+  // TS 24.380 clause 6.3.4.4.7a step 3b: the list of currently granted talkers of a multi-talker group, in the order
+  // they were granted; one talker at most (the owner) without multi-talker floor control.
+  [[nodiscard]] virtual std::vector<std::string> talkers() const {
+    if (auto current = owner()) return {*current};
+    return {};
+  }
+  // Whether the participant has permission to send media (one of the talkers).
+  [[nodiscard]] bool is_talker(std::string_view participant) const {
+    const auto list = talkers();
+    for (const auto &talker : list)
+      if (talker == participant) return true;
+    return false;
+  }
+  // TS 24.380 clause 6.3.4.4.8: T2 (Stop talking) still running for one of the talkers.
+  [[nodiscard]] virtual std::uint64_t talk_time_remaining(std::string_view participant, std::uint64_t now_ms) const {
+    (void)participant;
+    return talk_time_remaining(now_ms);
+  }
   [[nodiscard]] virtual bool is_authorized(std::string_view participant) const = 0;
+  // TS 24.380 clause 6.3.4.4.7: the pre-emption level of the participant with permission to send media.
+  [[nodiscard]] virtual std::uint8_t owner_preemptive() const { return 0; }
+  // TS 24.380 clauses 6.3.4.3.2 and 6.3.6.3.9: while the 'dual floor control operation' runs, the end of the general
+  // floor hands it to the overriding participant (nullopt: none). An arbitration without dual floor control (MCVideo
+  // transmission control) ignores it.
+  virtual void set_successor(std::optional<FloorSuccessor> successor) { (void)successor; }
+  // TS 24.380 clause 6.3.6: T11 (End of RTP dual) and T12 (Stop talking dual), in ms.
+  struct DualTimers {
+    std::uint64_t t11_ms{}, t12_ms{};
+  };
+  [[nodiscard]] virtual DualTimers dual_timers() const { return {}; }
 };
 } // namespace mcx

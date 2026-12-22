@@ -23,7 +23,11 @@ docker build --target openmcx-mcptt-server -t openmcx-mcptt-server:0.1 -f docker
 ```
 
 `docker/Dockerfile` has one build stage (Go services and their tests, the C++ programs and their unit tests, on the
-development image) and one runtime target per program:
+development image) and one runtime target per program. The C++ compile goes through ccache with its cache in a BuildKit
+cache mount (`id=openmcx-ccache`, at most 5 GB), kept between builds: after a source change only the files it touches
+are compiled again (a change to a widely included header still recompiles most of the tree). ccache keys on the
+preprocessed content, so builds of different branches share the cache safely. `docker builder prune --filter
+type=exec.cachemount` empties it.
 
 | Target | Program(s) |
 |---|---|

@@ -156,6 +156,13 @@ struct SipConfig {
   // 6.3.3.2.3, TS 24.281 clauses 6.3.2.1.4 and 6.3.3.2.3, TS 24.282 clause 6.3.7.1.23). Empty for a client.
   std::vector<SipHeader> invite_provisional_headers;
   std::vector<SipHeader> invite_success_headers;
+  // A server's public service identity as a P-Asserted-Identity value ("<sip:...>"): the engine adds it to every
+  // request it sends but ACK, CANCEL and REGISTER, and to every response but 100 (Trying), unless the application names
+  // a P-Asserted-Identity of its own (a request relayed for a user keeps that user's). TS 24.281 clauses 6.3.2.1.5 p1
+  // 4), 6.3.2.2.8.1 p1 3), 9.2.5.3.1.1 p2 1)a), 11.2.2.1 p2 1)a), 11.2.2.3 p1 4)d), 18.2.2 p1 6), 20.4.2.2.2 p2 1)a),
+  // 21.2.2.4 p1 3)f) and the like (TS 24.379 the same clauses for MCPTT): each server-originated BYE, MESSAGE, NOTIFY
+  // and response asserts the function's PSI. Empty (clients): none added.
+  std::string asserted_identity;
   // A server's own header fields of its initial INVITE requests: its P-Asserted-Identity, unless the request names
   // one, and the "tdialog" and "norefersub" option tags of its Supported header field (TS 24.379 clauses 6.3.2.2.3,
   // 6.3.2.2.5.2 and 6.3.2.2.6.2; TS 24.281 clauses 6.3.2.2.3, 6.3.2.2.5.2 and 6.3.2.2.6.2). Empty for a client.
@@ -164,6 +171,11 @@ struct SipConfig {
   // "tdialog" option tags (TS 24.379 clauses 10.1.1.3.1.3, 10.1.1.4.7, 11.1.1.3.1.3; TS 24.281 clauses 9.2.1.3.1.3,
   // 9.2.1.4.7, 10.2.2.3.1.3). Empty for a client.
   std::vector<SipHeader> reinvite_success_headers;
+  // A server's header fields for one of its served users, given the user's URI: added to the initial INVITE request
+  // whose Request-URI it is and to the 18x and 2xx responses to an initial INVITE request whose P-Asserted-Identity
+  // (else From) it is (TS 24.229 clause 5.7.1.23: the AS's Priority-Share; TS 24.281 and TS 24.379 clause 6.7). Unset
+  // (clients): none.
+  std::function<std::vector<SipHeader>(std::string_view)> served_user_headers;
   // RFC 3261 section 8.2.2.3: option tags of a Require header field that this endpoint's application handles beyond
   // the engine's own (an INVITE requiring any other is refused with 420), such as "replaces" for a client that takes
   // an INVITE with Replaces on its pre-established session (TS 24.379 clause 6.3.2.2.5.3 step 1 a, RFC 3891
@@ -174,6 +186,13 @@ struct SipConfig {
 //------------------------------------------------------------------------------
 // RFC 3261 section 7.3.1: the value of the first header field with the name (case-insensitive), or empty.
 [[nodiscard]] std::string_view get_header(const std::vector<SipHeader> &headers, std::string_view name) noexcept;
+
+//------------------------------------------------------------------------------
+// SipConfig::asserted_identity: whether a request of the method (or a response to one, but 100) carrying the header
+// fields gets the configured P-Asserted-Identity: a server's identity is configured, the method is none of ACK, CANCEL
+// and REGISTER, and the header fields name no P-Asserted-Identity of their own.
+[[nodiscard]] bool asserts_identity(const SipConfig &config, std::string_view method,
+                                    const std::vector<SipHeader> &headers) noexcept;
 
 //------------------------------------------------------------------------------
 // RFC 5373 section 2: the answer-mode-value of an Answer-Mode or Priv-Answer-Mode header field value, without its
@@ -241,6 +260,21 @@ struct SipResponse {
   // A provisional answer (other than 100) to an initial INVITE carries the parts as its body (without SDP); by
   // default a provisional answer has no body, and the parts wait for the final answer.
   bool provisional_parts = false;
+  // RFC 3262 (UAS): a provisional answer (101 to 199) to an initial INVITE, or to a re-INVITE answered deferred (through
+  // SipEngine::respond), sent reliably: Require "100rel" and RSeq, retransmitted over UDP until its PRACK (RFC 3262
+  // section 3). Only for a request that supports or requires "100rel" (SipMessage::headers; std::invalid_argument
+  // otherwise). With local_media or local_sdp it carries the SDP answer to the request's offer (RFC 3264 section 4,
+  // RFC 3262 section 5); an UPDATE with a new offer (SipEngine::update) may then go before the final answer (RFC 3311
+  // section 5.1), and the final 2xx carries no SDP. on_prack hears the PRACK (true), or (false) that none came in
+  // 64*T1: an initial INVITE is then answered 500 (Server Internal Error) here (RFC 3262 section 3), a re-INVITE is the
+  // application's to answer. TS 24.379 clause 6.3.3.1.8, TS 24.281 clause 6.3.3.1.7: the reliable SIP 183 (Session
+  // Progress) of the Resource-Priority correction.
+  bool reliable = false;
+  std::function<void(bool acknowledged)> on_prack;
+  // RFC 4028 section 9: on the answer to an initial INVITE whose Session-Expires names no refresher, the refresher
+  // this side chooses (true: "uas", this side), in place of SipConfig::uas_refresher: the terminating participating
+  // function's 200 (OK) to the controlling function (TS 24.379 and TS 24.281 clauses 6.3.2.2.4.2 step 2).
+  std::optional<bool> uas_refresher;
   // As SipMessage::protection_error, for a received response.
   std::string protection_error;
   // Body parts of a 2xx INVITE answer that depend on the dialog, built once its
@@ -322,7 +356,7 @@ public:
   [[nodiscard]] bool running() const noexcept;
   void poll(std::chrono::milliseconds timeout);
   // One wait as poll(timeout) that also ends as soon as one of the application's sockets (media, floor control) is
-  // readable, so that its packets are handled at once rather than after the SIP wait (prototype/resiprocate/PLAN.md
+  // readable, so that its packets are handled at once rather than after the SIP wait (the reSIProcate migration plan,
   // phase 4). The sockets are given anew with each call; none is read.
   void poll(std::chrono::milliseconds timeout, std::span<const int> wake_sockets);
   // Retained non-INVITE dialogs, for operational resource diagnostics.
@@ -375,11 +409,21 @@ public:
                                        const std::vector<BodyPart> &application_parts, SipResponseHandler handler = {},
                                        const std::vector<SipHeader> &headers = {});
   // Complete an incoming INVITE initially answered with a provisional response.
-  // A stale answer after cancellation is harmless.
+  // A stale answer after cancellation is harmless. RFC 3262 section 3: a provisional answer to an INVITE that requires
+  // 100rel is sent reliably and retransmitted until its PRACK; while a reliable provisional answer awaits its PRACK, a
+  // further provisional answer and the 2xx wait for it (TS 24.379 and TS 24.281 clause 6.3.2.2.5.2 p3 2)b): the 2xx
+  // after the 200 (OK) to the PRACK); a failure answer goes at once; no PRACK in 64*T1: the INVITE is answered 500.
   void answer(std::string_view dialog_id, const SipResponse &response);
+  // RFC 3261 section 14.1: a re-INVITE with an SDP offer in a confirmed dialog. The handler gets each provisional
+  // response other than 100 (Trying) (a reliable one acknowledged with PRACK, RFC 3262 section 4), then the final
+  // response: a handler that waits for the final answer ignores status codes below 200 (TS 24.379 clause 6.3.2.2.6.3:
+  // the client's 180 (Ringing) or 183 (Session Progress) to a re-INVITE over its pre-established session is
+  // forwarded). The same holds for reinvite_sdp and reinvite_without_offer.
   void reinvite(std::string_view dialog_id, const MediaDescription &media, const std::vector<BodyPart> &parts,
                 SipResponseHandler handler = {}, const std::vector<SipHeader> &headers = {});
-  // RFC 3311 section 5.1: an UPDATE with an SDP offer in a confirmed dialog (TS 24.379 clauses 8.3.1.1 and 8.3.2.2);
+  // RFC 3311 section 5.1: an UPDATE with an SDP offer in a confirmed dialog (TS 24.379 clauses 8.3.1.1 and 8.3.2.2),
+  // or in a UAS dialog whose INVITE or re-INVITE offer this side answered in a PRACKed reliable provisional response
+  // (SipResponse::reliable; TS 24.281 clause 6.3.3.1.7);
   // the handler gets its final response. A received UPDATE with an offer reaches on_request (method "UPDATE", with
   // remote_media) like a re-INVITE; a 2xx response's local_media is the SDP answer, anything else gives 488 (Not
   // Acceptable Here) (TS 24.379 clause 8.3.1.2). The negotiated media then reach on_media.
@@ -404,13 +448,29 @@ public:
   // RFC 3261 section 12: the Call-ID and tags of an INVITE dialog of this engine, for a Target-Dialog (RFC 4538) or
   // Replaces (RFC 3891) header field naming it, or to match a received one; none before the dialog has both tags.
   [[nodiscard]] std::optional<DialogIdentifiers> dialog_identifiers(std::string_view dialog_id) const;
+  // RFC 3261 section 12.1: the remote target of a dialog of this engine (the peer's Contact URI, for a UAC from the
+  // 2xx), or empty for an unknown dialog.
+  [[nodiscard]] std::string remote_target(std::string_view dialog_id) const;
   // TS 33.203 clause 7.1: the security associations of an IMS AKA registration, or none (digest, not registered).
   [[nodiscard]] std::optional<SipSecurityStatus> security_status() const;
 
+  // A BYE received in the INVITE dialog is passed to the application with a transaction id before it is answered,
+  // and the application's response is the answer, deferrable (SipResponse::deferred, respond): a function that passes
+  // the BYE on answers it once the other side has (TS 24.379 and TS 24.281 clauses 6.3.2.1.5 and 6.3.2.2.8.1).
+  // Otherwise a BYE is answered 200 (OK) at once and the application hears of it after. No effect on an unknown
+  // dialog.
+  void answer_bye_later(std::string_view dialog_id);
+  // Whether the dialog exists and is not being ended by this side (a bye() would send a BYE or a CANCEL whose
+  // response reaches its handler).
+  [[nodiscard]] bool dialog_active(std::string_view dialog_id) const;
   // End an established call or cancel a pending call. Repeated ends are harmless.
   // A single application part becomes the BYE body; a CANCEL carries none.
   void bye(std::string_view dialog_id, SipResponseHandler handler = {}, const std::vector<SipHeader> &headers = {},
            const std::vector<BodyPart> &parts = {});
+  // RFC 3261 section 15: a BYE in the early dialog of an INVITE sent and cancelled (bye()) whose final response has not
+  // come, with the body bye() was given (TS 24.379 clause 11.1.1.4.2 step 8) d): no 487 in time). False when the dialog
+  // is no such early dialog any more.
+  bool bye_early(std::string_view dialog_id);
 
 private:
   struct Impl;

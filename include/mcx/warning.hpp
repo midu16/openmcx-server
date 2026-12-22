@@ -25,10 +25,13 @@ enum class Warning {
   service_authorisation_failed,          // code 101 in TS 24.379 and TS 24.281 table 4.4.2-2
   too_many_affiliations,                 // code 102 in TS 24.379 and TS 24.281 table 4.4.2-2
   max_group_calls,                       // code 103 in TS 24.379 and TS 24.281 table 4.4.2-2
+  isfocus_not_assigned,                  // code 104 in TS 24.379 and TS 24.281 table 4.4.2-2
   broadcast_subscription,                // code 105 in TS 24.379 and TS 24.281 table 4.4.2-2
   private_call_not_authorised,           // code 107 in TS 24.379 and TS 24.281 table 4.4.2-2
   declined,                              // code 110 in TS 24.379 and TS 24.281 table 4.4.2-2
   required_members_abandoned,            // code 112 in TS 24.379 and TS 24.281 table 4.4.2-2
+  group_document_missing,                // code 113 in TS 24.379 and TS 24.281 table 4.4.2-2
+  group_document_unavailable,            // code 114 in TS 24.379 and TS 24.281 table 4.4.2-2
   group_disabled,                        // code 115 in TS 24.379 and TS 24.281 table 4.4.2-2
   not_group_member,                      // code 116 in TS 24.379 and TS 24.281 table 4.4.2-2
   prearranged_group_mismatch,            // code 117 in TS 24.379 and TS 24.281 table 4.4.2-2
@@ -43,6 +46,7 @@ enum class Warning {
   manual_commencement_not_authorised,    // code 126 in TS 24.379 and TS 24.281 table 4.4.2-2
   not_callable_in_private_call,          // code 127 in TS 24.379 and TS 24.281 table 4.4.2-2
   mikey_authentication_failed,           // code 136 in TS 24.379 and TS 24.281 table 4.4.2-2
+  group_call_not_found,                  // code 137 in TS 24.379 and TS 24.281 table 4.4.2-2
   conference_subscription_not_allowed,   // code 138 in TS 24.379 and TS 24.281 table 4.4.2-2
   integrity_check_failed,                // code 139 in TS 24.379 and TS 24.281 table 4.4.2-2
   no_signing_key,                        // code 139 in TS 24.379 and TS 24.281 table 4.4.2-2 (the table text)
@@ -68,6 +72,7 @@ enum class Warning {
   group_unknown,                         // code 163 in TS 24.379 and TS 24.281 table 4.4.2-2
   regroup_id_in_use,                     // code 165 in TS 24.379 and TS 24.281 table 4.4.2-2
   preconfigured_use_only,                // code 167 in TS 24.379 and TS 24.281 table 4.4.2-2
+  alert_preconfigured_use_only,          // code 168 in TS 24.379 and TS 24.281 table 4.4.2-2
   regroup_remove_in_emergency,           // code 169 in TS 24.379 table 4.4.2-2 (MCPTT only)
   transfer_not_authorised,               // code 170 in TS 24.379 table 4.4.2-2 (MCPTT only)
   forwarding_not_authorised,             // code 173 in TS 24.379 table 4.4.2-2 (MCPTT only)
@@ -108,6 +113,13 @@ enum class Warning {
   // Added with the acknowledged group call (TS 24.379 and TS 24.281 clause 6.3.3.3: the SIP 200 (OK) at the expiry of
   // TNG1 with the action "proceed").
   proceeded_without_required, // code 111 in TS 24.379 and TS 24.281 table 4.4.2-2
+  // Added with the refusal codes of TS 24.281 clauses 9.2.1.3.1.1 step 3, 9.2.2.3.1.1 step 3 and 10.2.2.3.2 step 3.
+  chat_calls_not_authorised,        // code 108 in TS 24.379 and TS 24.281 table 4.4.2-2
+  prearranged_calls_not_authorised, // code 109 in TS 24.379 and TS 24.281 table 4.4.2-2
+  service_settings_unknown,         // code 146 in TS 24.379 and TS 24.281 table 4.4.2-2
+  // Added with the required members at the non-controlling function (TS 24.379 and TS 24.281 clause 10.1.1.5.2.2 /
+  // 9.2.1.5.2.2 p6): recognised in a client's refusal, never sent by the server.
+  participates_elsewhere, // code 196 in TS 24.379 table 4.4.2-2, 195 in TS 24.281 table 4.4.2-2
 };
 
 //------------------------------------------------------------------------------
@@ -134,11 +146,14 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
   case Warning::max_group_calls: return {103, "maximum simultaneous MCPTT group calls reached"};
+  case Warning::isfocus_not_assigned: return {104, "isfocus not assigned"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};
   case Warning::required_members_abandoned:
     return {112, "group call abandoned due to required group members not part of the group session"};
+  case Warning::group_document_missing: return {113, "group document does not exist"};
+  case Warning::group_document_unavailable: return {114, "unable to retrieve group document"};
   case Warning::group_disabled: return {115, "group is disabled"};
   case Warning::not_group_member: return {116, "user is not part of the MCPTT group"};
   case Warning::prearranged_group_mismatch:
@@ -156,6 +171,7 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
     return {126, "user not authorised to make private call with manual commencement"};
   case Warning::not_callable_in_private_call: return {127, "user not authorised to be called in private call"};
   case Warning::mikey_authentication_failed: return {136, "authentication of the MIKEY-SAKKE I_MESSAGE failed"};
+  case Warning::group_call_not_found: return {137, "the indicated group call does not exist"};
   case Warning::conference_subscription_not_allowed: return {138, "subscription of conference events not allowed"};
   case Warning::integrity_check_failed: return {139, "integrity protection check failed"};
   case Warning::no_signing_key: return {139, "integrity protection check failed"};
@@ -186,6 +202,7 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::max_authorizations: return {164, "maximum number of service authorizations reached"};
   case Warning::regroup_id_in_use: return {165, "group ID for regroup already in use"};
   case Warning::preconfigured_use_only: return {167, "call is not allowed on the preconfigured group"};
+  case Warning::alert_preconfigured_use_only: return {168, "alert is not allowed on the preconfigured group"};
   case Warning::regroup_remove_in_emergency:
     return {169, "user not authorised to remove regroup in an emergency state"};
   case Warning::transfer_not_authorised: return {170, "user not authorised to make a private call transfer request"};
@@ -229,6 +246,11 @@ constexpr WarningEntry mcptt_warning(Warning warning) {
   case Warning::forwardings_exceeded: return {174, "maximum number of allowed forwardings exceeded"};
   case Warning::constituent_emergency: return {166, "constituent group is in an emergency call state"};
   case Warning::proceeded_without_required: return {111, "group call proceeded without all required group members"};
+  case Warning::chat_calls_not_authorised: return {108, "user not authorised to make chat group calls"};
+  case Warning::prearranged_calls_not_authorised: return {109, "user not authorised to make prearranged group calls"};
+  case Warning::service_settings_unknown:
+    return {146, "T-PF unable to determine the service settings for the called user"};
+  case Warning::participates_elsewhere: return {196, "user participates under another constituent group"};
   }
   return {};
 }
@@ -241,11 +263,14 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::service_authorisation_failed: return {101, "service authorisation failed"};
   case Warning::too_many_affiliations: return {102, "too many simultaneous affiliations"};
   case Warning::max_group_calls: return {103, "maximum simultaneous MCVideo group calls reached"};
+  case Warning::isfocus_not_assigned: return {104, "isfocus not assigned"};
   case Warning::broadcast_subscription: return {105, "subscription not allowed in a broadcast group call"};
   case Warning::private_call_not_authorised: return {107, "user not authorised to make private calls"};
   case Warning::declined: return {110, "user declined the call invitation"};
   case Warning::required_members_abandoned:
     return {112, "group call abandoned due to required group members not part of the group session"};
+  case Warning::group_document_missing: return {113, "group document does not exist"};
+  case Warning::group_document_unavailable: return {114, "unable to retrieve group document"};
   case Warning::group_disabled: return {115, "group is disabled"};
   case Warning::not_group_member: return {116, "user is not part of the MCVideo group"};
   case Warning::prearranged_group_mismatch:
@@ -263,6 +288,7 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
     return {126, "user not authorised to make private call with manual commencement"};
   case Warning::not_callable_in_private_call: return {127, "user not authorised to be called in private call"};
   case Warning::mikey_authentication_failed: return {136, "authentication of the MIKEY-SAKKE I_MESSAGE failed"};
+  case Warning::group_call_not_found: return {137, "the indicated group call does not exist"};
   case Warning::conference_subscription_not_allowed: return {138, "subscription of conference events not allowed"};
   case Warning::integrity_check_failed:
   case Warning::no_signing_key: return {139, "integrity protection check failed"};
@@ -283,6 +309,7 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::max_authorizations: return {166, "maximum number of service authorizations reached"};
   case Warning::regroup_id_in_use: return {165, "group ID for regroup already in use"};
   case Warning::preconfigured_use_only: return {167, "call is not allowed on the preconfigured group"};
+  case Warning::alert_preconfigured_use_only: return {168, "alert is not allowed on the preconfigured group"};
   // TS 24.281 clause 22.3.2.1.1 step 9 (the procedure's wording, see above).
   // TS 24.281 clauses 22.3.2.1.1 and 22.3.2.2.1 (local policy of the participating function).
   case Warning::adhoc_calls_not_authorised: return {184, "user not authorised to make adhoc group calls"};
@@ -337,6 +364,11 @@ constexpr WarningEntry mcvideo_warning(Warning warning) {
   case Warning::forwardings_exceeded: return {};
   case Warning::constituent_emergency: return {};
   case Warning::proceeded_without_required: return {111, "group call proceeded without all required group members"};
+  case Warning::chat_calls_not_authorised: return {108, "user not authorised to make chat group calls"};
+  case Warning::prearranged_calls_not_authorised: return {109, "user not authorised to make prearranged group calls"};
+  case Warning::service_settings_unknown:
+    return {146, "T-PF unable to determine the service settings for the called user"};
+  case Warning::participates_elsewhere: return {195, "user participates under another constituent group"};
   }
   return {};
 }

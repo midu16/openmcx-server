@@ -94,14 +94,17 @@ inline McpttInfo kept_alert_receipt_info(const McpttInfo &request, const std::st
 //     as an authorised emergency call cancellation, 2) j) i)), <emergency-ind> "false";
 //   - <alert-ind> "false", unauthorised, with an authorised in-progress emergency state cancellation: clause 11.2.3.2
 //     1) b) vii) to ix): <alert-ind> "true", <alert-ind-rcvd> "true", <emergency-ind> "false", <mcvideo-client-id>;
+//   - <alert-ind> "false", authorised, with an unauthorised emergency call cancellation (emergency_kept: the group stays
+//     in the in-progress emergency state): clause 11.2.3.2 2) j) i) B): <emergency-ind> "true";
 //   - no <alert-ind>: as priority_receipt_info (no clause of 11.2.3 handles it).
-// The unauthorised variants of clause 11.2.3.2 1) a) and 2) j) B) do not arise here: such a request is refused with a
-// SIP 403 (Forbidden) response. As in priority_receipt_info, <mcvideo-request-uri> is the originator's MCVideo ID, the
+// The unauthorised variant of clause 11.2.3.2 1) a) does not arise here: such a request is refused with a SIP 403
+// (Forbidden) response. As in priority_receipt_info, <mcvideo-request-uri> is the originator's MCVideo ID, the
 // message names the group and the originator, and the receipt of an authorised cancellation keeps the request's
 // <originated-by>. (Clause 11.2.3.1 v) refers to "clause 6.3.3.1.20", which in TS 24.281 is the emergency alert area
 // notification; the message is the one of TS 24.379 clause 6.3.3.1.20, a MESSAGE to a served user.)
 inline McpttInfo mcvideo_priority_receipt_info(const McpttInfo &request, const std::string &group,
-                                               const std::string &id, bool alert_cancel_authorised) {
+                                               const std::string &id, bool alert_cancel_authorised,
+                                               bool emergency_kept = false) {
   if (!request.alert.has_value()) return priority_receipt_info(request, group, id, false);
   McpttInfo receipt;
   receipt.request_uri = id;
@@ -117,7 +120,10 @@ inline McpttInfo mcvideo_priority_receipt_info(const McpttInfo &request, const s
   } else {
     receipt.alert = false;
     receipt.originated_by = request.originated_by;
-    if (request.emergency == false) receipt.emergency = false;
+    if (emergency_kept)
+      receipt.emergency = true;
+    else if (request.emergency == false)
+      receipt.emergency = false;
   }
   return receipt;
 }
@@ -156,6 +162,30 @@ inline bool priority_fanout_tells_sender(const McpttInfo &request, bool sender_j
 //   - otherwise: yes, when the request carries <alert-ind>.
 inline bool separate_alert_notification(const McpttInfo &change) {
   return change.alert.has_value() && change.emergency != false;
+}
+
+//------------------------------------------------------------------------------
+// What an authorised emergency or imminent peril indication in a call (INVITE or re-INVITE) did to the group's
+// in-progress state, which decides how the other members are told (McServer::priority_fanout):
+//   - new_state: the request put the group into the in-progress emergency state (TS 24.379 clause 10.1.1.4.7 step 6
+//     d), TS 24.281 clause 9.2.1.4.7 step 6) d)): participants by re-INVITE, the others by SIP MESSAGE;
+//   - additional: the group was already in that state and a further user indicates it: every other affiliated member
+//     gets the SIP MESSAGE notification of clause 6.3.3.1.11 and no re-INVITE. For an emergency: TS 24.379 clause
+//     10.1.1.4.7 step 6 c), 10.1.2.4.1.1 step 13) b) i); TS 24.281 clause 9.2.1.4.7 step 6) c), 9.2.2.4.1.1 p2 13)
+//     b) i). For imminent peril (in-progress emergency state "false", imminent peril state "true" before and after
+//     the request): TS 24.379 clauses 10.1.1.4.8 1) a) i), 10.1.2.4.1.1 step 14) b) i), 10.1.2.4.1.3 2) b) i);
+//     TS 24.281 clauses 9.2.1.4.8 p3 1) a) i), 9.2.2.4.1.1 p2 14) b) i), 9.2.2.4.1.3 p2 2) b) i), each with
+//     <imminentperil-ind> "true" (A));
+//   - none: anything else (a new imminent peril state is told by re-INVITE and MESSAGE as a state change, clause
+//     9.2.1.4.8 p3 1) b) / 10.1.1.4.8 1) b)).
+enum class PriorityIndication { none, new_state, additional };
+inline PriorityIndication priority_indication(const McpttInfo &request, bool was_emergency, bool is_emergency,
+                                              bool was_imminent, bool is_imminent) {
+  if (request.emergency == true && is_emergency)
+    return was_emergency ? PriorityIndication::additional : PriorityIndication::new_state;
+  if (request.imminent_peril == true && request.emergency != true && !is_emergency && was_imminent && is_imminent)
+    return PriorityIndication::additional;
+  return PriorityIndication::none;
 }
 
 } // namespace mcx

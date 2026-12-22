@@ -18,8 +18,10 @@ namespace mcx {
 // TS 24.379 clause 10.1.1.4.2 step 3 (or the same check of TS 24.281): controlling-function feature selection: whether
 // the Accept-Contact header fields carry the service's media feature tag and the g.3gpp.icsi-ref with its ICSI. Parse
 // complete parameter names and complete feature values; never accept a substring in another tag. Multiple header
-// fields and quoted comma-separated ICSI value lists are valid.
-inline bool has_service_accept_contact(const std::vector<std::string> &headers, const ServiceProfile &service) {
+// fields and quoted comma-separated ICSI value lists are valid. Without `feature_tag_needed`, the ICSI alone (TS 24.379
+// clause 9A.4.2.3.2 step 2, TS 24.281 clause 20.4.2.3.2 step 2: the g.3gpp.icsi-ref media feature tag only).
+inline bool has_service_accept_contact(const std::vector<std::string> &headers, const ServiceProfile &service,
+                                       bool feature_tag_needed = true) {
   const std::string feature_tag = service.feature_tag;
   const auto trim = [](std::string_view value) {
     const auto start = value.find_first_not_of(" \t\r\n");
@@ -93,7 +95,7 @@ inline bool has_service_accept_contact(const std::vector<std::string> &headers, 
       }
     }
   }
-  return feature && icsi;
+  return (feature || !feature_tag_needed) && icsi;
 }
 
 //------------------------------------------------------------------------------

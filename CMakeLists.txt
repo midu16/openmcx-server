@@ -79,14 +79,14 @@ target_link_libraries(mcx_keying PUBLIC mcx_dependencies)
 target_compile_options(mcx_keying PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(mcx-keytool src/keytool/keytool.cpp)
 target_link_libraries(mcx-keytool PRIVATE mcx_keying)
-add_library(mcx_core src/media/floor.cpp src/media/non_controlling.cpp src/media/mbms.cpp src/media/pre_established.cpp src/media/media.cpp src/media/video.cpp src/media/transmission.cpp src/protocol/affiliation.cpp src/protocol/bodies.cpp src/protocol/conference.cpp src/protocol/functional_alias.cpp src/protocol/group_document.cpp src/protocol/group_dynamic_data.cpp src/protocol/mbms_usage.cpp src/protocol/location.cpp src/protocol/profiles.cpp src/protocol/reginfo.cpp src/protocol/resource_lists.cpp src/protocol/refer.cpp src/protocol/ice_sdp.cpp src/protocol/sdp.cpp src/protocol/service_info.cpp src/protocol/xml_support.cpp src/protocol/mcdata.cpp src/media/msrp.cpp src/media/ipconn.cpp src/security/http.cpp src/security/crl.cpp src/security/certificate_profile.cpp src/security/security.cpp src/security/xml_security.cpp src/security/c14n11.cpp src/security/transport_keys.cpp src/security/kms_xml_signature.cpp src/location/location.cpp src/location/seal_location.cpp)
+add_library(mcx_core src/media/floor.cpp src/media/multi_talker.cpp src/media/non_controlling.cpp src/media/mbms.cpp src/media/pre_established.cpp src/media/media.cpp src/media/video.cpp src/media/transmission.cpp src/protocol/affiliation.cpp src/protocol/bodies.cpp src/protocol/conference.cpp src/protocol/functional_alias.cpp src/protocol/group_document.cpp src/protocol/group_dynamic_data.cpp src/protocol/mbms_usage.cpp src/protocol/location.cpp src/protocol/profiles.cpp src/protocol/reginfo.cpp src/protocol/resource_lists.cpp src/protocol/refer.cpp src/protocol/ice_sdp.cpp src/protocol/sdp.cpp src/protocol/service_info.cpp src/protocol/xml_support.cpp src/protocol/mcdata.cpp src/media/msrp.cpp src/media/ipconn.cpp src/security/http.cpp src/security/crl.cpp src/security/certificate_profile.cpp src/security/security.cpp src/security/xml_security.cpp src/security/c14n11.cpp src/security/transport_keys.cpp src/security/kms_xml_signature.cpp src/location/location.cpp src/location/seal_location.cpp)
 target_link_libraries(mcx_core PUBLIC mcx_dependencies PkgConfig::OPENH264)
 # TS 33.180 annex D: the KMS documents sign, verify and unwrap with the transport keys of mcx_core.
 target_link_libraries(mcx_keying PUBLIC mcx_core)
 target_link_libraries(mcx-keytool PRIVATE mcx_core)
 target_compile_options(mcx_core PRIVATE -Wall -Wextra -Wpedantic)
 if(BUILD_TESTING)
-    foreach(component floor pre_established refer ice_sdp media video transmission protocol mcdata msrp ipconn http http_crl certificate_profile security protected_call private_call adhoc_call xml_security transport_keys location warning seal_location srtcp_index floor_rekey group_dynamic_data priority_receipt remote_floor non_controlling acknowledged_call)
+    foreach(component floor multi_talker pre_established refer ice_sdp media video transmission protocol mcdata msrp ipconn http http_crl certificate_profile security protected_call private_call adhoc_call xml_security transport_keys location warning seal_location srtcp_index floor_rekey group_dynamic_data priority_receipt remote_floor non_controlling acknowledged_call)
         add_executable(test_${component} tests/test_${component}.cpp)
         target_link_libraries(test_${component} PRIVATE mcx_core)
         add_test(NAME ${component} COMMAND test_${component})
@@ -126,26 +126,6 @@ if(BUILD_TESTING)
     target_include_directories(test_ibe_hostile PRIVATE src/security)
     target_link_libraries(test_ibe_hostile PRIVATE mcx_keying)
     add_test(NAME ibe_hostile COMMAND test_ibe_hostile)
-    # The reSIProcate prototype (prototype/resiprocate/README.md): built when the prototype is in the tree (an image
-    # build copies only what the programs need); no program links it.
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/prototype/resiprocate")
-        add_executable(test_resip_probe prototype/resiprocate/resip_probe.cpp)
-        target_link_libraries(test_resip_probe PRIVATE mcx_resiprocate)
-        add_test(NAME resip_probe COMMAND test_resip_probe)
-        # reSIProcate looks for TLS certificates in $HOME/.sipCerts and logs when it is missing.
-        set_tests_properties(resip_probe PROPERTIES ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}")
-        # IMS AKA registration over reSIProcate against a lab's P-CSCF (prototype/resiprocate/run-aka-probe.sh): not a
-        # ctest, it needs the lab and CAP_NET_ADMIN.
-        add_executable(aka_probe prototype/resiprocate/aka_probe.cpp prototype/resiprocate/runtime_shim.cpp
-            src/security/xfrm.cpp)
-        target_include_directories(aka_probe PRIVATE include)
-        target_link_libraries(aka_probe PRIVATE mcx_ims_aka mcx_resiprocate)
-        # SIP over TLS with the TLS profile (prototype/resiprocate/run-tls-probe.sh): not a ctest, it needs the openssl
-        # tool and test certificates.
-        add_executable(tls_probe prototype/resiprocate/tls_probe.cpp)
-        target_include_directories(tls_probe PRIVATE include)
-        target_link_libraries(tls_probe PRIVATE mcx_resiprocate)
-    endif()
 endif()
 
 # IMS AKA in the UE (TS 33.203): the software ISIM on hostap's MILENAGE, vendored unmodified in dependencies/hostap
@@ -286,6 +266,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
     set_target_properties(mcx_server_core PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
     # The MCPTT server: class McpttServer (src/mcptt/mcptt_server.hpp) on the shared core, with floor control.
     add_executable(openmcx-mcptt-server
+        src/mcptt/dual_floor.cpp
         src/mcptt/floor_control.cpp
         src/mcptt/main.cpp
         src/mcptt/mcptt_server.cpp)
@@ -298,6 +279,8 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/mcvideo/lab_commands.cpp
         src/mcvideo/main.cpp
         src/mcvideo/mcvideo_server.cpp
+        src/mcvideo/reception.cpp
+        src/mcvideo/reception_control.cpp
         src/mcvideo/recording.cpp
         src/mcvideo/non_controlling.cpp
         src/mcvideo/transmission_control.cpp
@@ -357,11 +340,43 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         # reSIProcate looks for TLS certificates in $HOME/.sipCerts and logs when it is missing.
         set_tests_properties(sip_tls sip_tcp PROPERTIES TIMEOUT 45 RUN_SERIAL TRUE ENVIRONMENT "HOME=${CMAKE_CURRENT_BINARY_DIR}")
         # The service profiles (include/mcx/service.hpp) and the service parts (src/server/parts).
-        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client group_document_subscriber subscription_protection)
+        foreach(component service location_service peers peer_protection alias_registry served_users settings_subscriptions affiliation_subscriptions runtime_parts service_config_client group_document_subscriber subscription_protection transmission_server)
             add_executable(test_${component} tests/test_${component}.cpp)
             target_link_libraries(test_${component} PRIVATE mcx_service_parts)
             add_test(NAME ${component} COMMAND test_${component})
         endforeach()
+        # TS 24.281: the MCVideo server (McvideoServer on the shared core McServer) built from its sources but main.cpp,
+        # constructed without starting its SIP engine, its member functions driven directly.
+        add_executable(test_mcvideo_server tests/test_mcvideo_server.cpp
+            src/mcvideo/lab_commands.cpp
+            src/mcvideo/mcvideo_server.cpp
+            src/mcvideo/reception.cpp
+            src/mcvideo/reception_control.cpp
+            src/mcvideo/recording.cpp
+            src/mcvideo/non_controlling.cpp
+            src/mcvideo/transmission_control.cpp
+            src/mcvideo/video_media.cpp
+            src/mcvideo/video_push_pull.cpp)
+        target_include_directories(test_mcvideo_server PRIVATE src/mcvideo)
+        target_link_libraries(test_mcvideo_server PRIVATE mcx_server_core OpenSSL::SSL)
+        set_target_properties(test_mcvideo_server PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+        add_test(NAME mcvideo_server COMMAND test_mcvideo_server)
+        # TS 24.379 / TS 24.380: the MCPTT server (McpttServer on the shared core McServer) built from its sources but
+        # main.cpp, constructed without starting its SIP engine (tests/support/mcptt_server_harness.hpp), its member
+        # functions driven directly; each test in a process of its own (one freeDiameter core per process).
+        foreach(component mcptt_server mcptt_services floor_control)
+            add_executable(test_${component} tests/test_${component}.cpp src/mcptt/dual_floor.cpp src/mcptt/floor_control.cpp
+                src/mcptt/mcptt_server.cpp)
+            target_include_directories(test_${component} PRIVATE src/mcptt)
+            # mcx_resiprocate: the headers of the SIP engine's implementation (src/sip/resip_impl.hpp).
+            target_link_libraries(test_${component} PRIVATE mcx_server_core mcx_resiprocate OpenSSL::SSL)
+            set_target_properties(test_${component} PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
+            add_test(NAME ${component} COMMAND test_${component})
+        endforeach()
+        # TS 24.581 clauses 6.3.6 and 6.3.7: the MCVideo reception control state machines (plain logic).
+        add_executable(test_reception_control tests/test_reception_control.cpp src/mcvideo/reception_control.cpp)
+        target_include_directories(test_reception_control PRIVATE src/mcvideo)
+        add_test(NAME reception_control COMMAND test_reception_control)
         add_executable(test_runtime tests/test_runtime.cpp)
         target_link_libraries(test_runtime PRIVATE mcx_sip)
         add_test(NAME runtime_identity COMMAND test_runtime)

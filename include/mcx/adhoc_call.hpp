@@ -330,10 +330,11 @@ inline std::optional<std::vector<std::string>> adhoc_alert_cancel_notified(const
 // TS 24.379 clause 12.1A.3.2 step 4 d) i) to v) with clause 6.3.3.1.11: the MCPTT information of the SIP MESSAGE
 // telling a member of the cancellation: <mcptt-calling-user-id> the one of the request (the canceller, as its
 // participating function set it, clause 12.1A.2.1 step 9), <originated-by> copied from the request when it has one,
-// <adhoc-alert-ind> "false"; <mcptt-calling-group-id> the ad hoc group identity and <mcptt-request-uri> the member.
+// <adhoc-alert-ind> "false"; <mcptt-calling-group-id> the ad hoc group identity and <mcptt-request-uri> the member;
+// step iv): the request's <adhoc-additional-information>.
 inline McpttInfo adhoc_alert_cancel_info(const std::string &group, const std::string &target,
                                          const std::string &calling_user, const std::string &originated_by,
-                                         const std::string &criteria) {
+                                         const std::string &criteria, const std::string &additional = {}) {
   McpttInfo info;
   info.request_uri = target;
   info.calling_user = calling_user;
@@ -341,6 +342,7 @@ inline McpttInfo adhoc_alert_cancel_info(const std::string &group, const std::st
   info.adhoc_alert = false;
   info.originated_by = originated_by;
   info.participant_criteria = criteria;
+  info.adhoc_additional_information = additional;
   return info;
 }
 

@@ -78,6 +78,9 @@ public:
 
   std::vector<std::string> location_alias_users(const std::string & /*alias*/) override { return {}; }
 
+  std::string controller; // a participating function only: its controlling function (location_controller)
+  [[nodiscard]] std::string location_controller() const override { return controller; }
+
   LocationInfo location_info(const SipMessage & /*message*/, const BodyPart &info_part) override {
     const auto json = Json::parse(info_part.body);
     LocationInfo info;
@@ -372,6 +375,66 @@ void Clause_13_2_3_3_PeerRequest(bool mcdata) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.281 clause 18.2.2A step 7 b) (TS 24.379 clause 13.2.2A step 7b): a configuration for a user that a
+// participating function only does not know goes to its controlling function (peer_of, location_controller), which
+// passes it on to the participating function serving the user, as the requesting function would have.
+void Clause_18_2_2A_ConfigurationThroughController(bool mcdata) {
+  Fixture participating(mcdata);
+  EventLog events;
+  participating.host.peers["controller"] = "sip:controller@example.com";
+  participating.host.controller = "controller";
+  location::Configuration configuration;
+  location::Trigger trigger;
+  trigger.kind = location::Trigger::Kind::Periodic;
+  trigger.id = "t1";
+  trigger.amount = 60;
+  configuration.triggers.push_back(trigger);
+  participating.service.from_client(Fixture::message(
+      "sip:alice@example.com",
+      {{resource_lists_mime, resource_list_xml({"sip:erin@mcx.example"})}, participating.location(configuration)}));
+  participating.host.run();
+  assert(participating.host.sent.size() == 1);
+  const auto forwarded = participating.host.sent.front();
+  assert(forwarded.uri == "sip:controller@example.com");
+  assert(header(forwarded, "P-Asserted-Identity") == "<sip:alice@example.com>");
+  assert(events.last(participating.event("location_forwarded")).at("server") == "controller");
+
+  // The controlling function knows erin through the other participating function ("part-2").
+  Fixture controlling(mcdata);
+  const auto expires = static_cast<std::int64_t>(std::time(nullptr)) + 3600;
+  controlling.host.peers["part-1"] = "sip:part1@example.com";
+  controlling.host.peers["part-2"] = "sip:part2@example.com";
+  controlling.host.users["sip:erin@example.com"] = {"sip:erin@mcx.example", "sip:erin@example.com", "part-2", expires};
+  controlling.host.users["sip:alice@example.com"].peer = "part-1";
+  SipMessage relayed;
+  relayed.method = "MESSAGE";
+  relayed.request_uri = "sip:server@example.com";
+  relayed.from_uri = "sip:alice@example.com";
+  relayed.headers = forwarded.headers;
+  relayed.content_type = forwarded.type;
+  relayed.body = forwarded.body;
+  const auto answered = controlling.service.from_peer(relayed, "part-1");
+  assert(answered && answered->status_code == 200);
+  controlling.host.run();
+  assert(controlling.host.sent.size() == 1);
+  const auto &onward = controlling.host.sent.front();
+  assert(onward.uri == "sip:part2@example.com" && header(onward, "Route") == "<sip:part2@example.com;lr>");
+  assert(header(onward, "P-Asserted-Identity") == "<sip:alice@example.com>");
+  const auto parts = parse_body_parts(onward.type, onward.body);
+  assert(part_of(parts, controlling.profile.location_mime) && part_of(parts, resource_lists_mime));
+  assert(events.last(controlling.event("location_forwarded")).at("server") == "part-2");
+
+  // Without a controlling function (a server controlling calls itself) the target stays unknown.
+  Fixture alone(mcdata);
+  alone.service.from_client(Fixture::message(
+      "sip:alice@example.com",
+      {{resource_lists_mime, resource_list_xml({"sip:erin@mcx.example"})}, alone.location(configuration)}));
+  alone.host.run();
+  assert(alone.host.sent.empty());
+  assert(events.last(alone.event("location_target_unknown")).at("user_id") == "sip:erin@mcx.example");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.3.2 step 7A b iv (TS 24.282 clause 17.2.3.2 step 7A-b-iv): a report the <LocationFilter>
 // keeps back is not sent; the core's event names the filter's side.
 void Clause_13_2_3_2_LocationFilter(bool mcdata) {
@@ -454,6 +517,7 @@ int main() {
     Clause_6_3_2_4_1_AlertAreaNotice(mcdata);
     Clause_13_2_5_RequestsRemoved(mcdata);
     Clause_13_2_3_1_RequestToClientExpires(mcdata);
+    Clause_18_2_2A_ConfigurationThroughController(mcdata);
   }
   std::cout << "location_service: all checks passed\n";
 }

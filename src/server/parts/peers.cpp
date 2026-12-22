@@ -138,11 +138,26 @@ std::string psi_request_user(const SipMessage &message, const McpttInfo &info, c
                              const ServicePeer &peer, bool controls, bool served_by_peer) {
   if (!peer.controlling || bare_uri(message.request_uri) != bare_uri(own_psi)) return {};
   if (message.method == "INVITE") {
-    if (get_header(message.headers, "Contact").find("isfocus") == std::string_view::npos) return {};
+    // Without the focus Contact the INVITE is still the terminating participating function's (which refuses it, TS
+    // 24.281 clauses 9.2.1.3.2 p2 2), 9.2.2.3.1.3 p2 2), 10.2.2.3.2, TS 24.379 likewise) where it cannot be a request
+    // a peer's participating function passes on to this server's controlling function: at a server that does not
+    // control calls, or for a group call (a participating function names the group in <mcptt-request-uri>, not a user).
+    const bool focus = get_header(message.headers, "Contact").find("isfocus") != std::string_view::npos;
+    if (!focus && controls && info.session_type != "prearranged" && info.session_type != "chat") return {};
   } else if (message.method != "MESSAGE" || (controls && served_by_peer)) {
     return {};
   }
   return info.request_uri;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 and TS 24.281 clause 6.3.2.2.5.2 step 1 a) to c).
+bool automatic_commencement(std::string_view answer_mode, std::string_view priv_answer_mode,
+                            std::string_view client_mode) {
+  if (answer_mode_value(priv_answer_mode) == "Auto") return true; // a)
+  const auto mode = answer_mode_value(answer_mode);
+  if (priv_answer_mode.empty() && answer_mode.empty()) return client_mode == "Auto"; // b)
+  return mode == "Auto" && client_mode == "Auto";                                    // c)
 }
 
 } // namespace mcx

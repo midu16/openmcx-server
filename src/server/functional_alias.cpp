@@ -9,7 +9,20 @@
 
 #include "server.hpp"
 
+#include <ctime>
+
 namespace mcx {
+
+//------------------------------------------------------------------------------
+// TS 24.379 clause 9A.3.1.2: the "expires" attribute (xs:dateTime) `seconds` from now.
+std::string McServer::alias_expiry(std::uint64_t seconds) {
+  const auto at = static_cast<std::time_t>(std::time(nullptr) + static_cast<std::int64_t>(seconds));
+  std::tm calendar{};
+  gmtime_r(&at, &calendar);
+  char text[32];
+  std::strftime(text, sizeof text, "%Y-%m-%dT%H:%M:%SZ", &calendar);
+  return text;
+}
 
 //------------------------------------------------------------------------------
 // Helper: whether the identity is a functional alias: an active one, or one the CMS defines.
@@ -53,7 +66,7 @@ SipResponse McServer::functional_alias_publish(const SipMessage &message, const 
   // The service's own namespace: TS 24.379 clause 9A.3.1 or TS 24.281 clause 20.3.1.
   if (request.mcdata != (svc_.service == Service::mcdata) || request.mcvideo != (svc_.service == Service::mcvideo))
     return reject(400, "functional alias of another service");
-  if (request.user_id != user.id || request.client_id != user.client) return reject(403, "identity mismatch");
+  if (request.user_id == user.id && request.client_id != user.client) return reject(403, "identity mismatch");
 
   std::map<std::string, Json> definitions;
   for (const auto &alias : request.aliases) {
@@ -80,6 +93,15 @@ SipResponse McServer::functional_alias_publish(const SipMessage &message, const 
   if (!deactivate && expires != "4294967295") {
     response.status_code = 423;
     response.headers = {{"Min-Expires", "4294967295"}};
+    return response;
+  }
+  // TS 24.379 clause 9A.2.2.2.3 steps 8 and 9 (TS 24.281 clause 20.2.2.2.3 likewise): the 200 (OK) with the candidate
+  // expiration time comes before the "entity" attribute of the PIDF's <presence> is looked at; one other than the
+  // served MC service ID goes no further (no status changed, nobody notified).
+  if (request.user_id != user.id) {
+    event("functional_alias_entity_ignored", {{"user_id", user.id}, {"entity", request.user_id}});
+    response.status_code = 200;
+    response.headers = {{"Expires", deactivate ? "0" : "4294967295"}, {"SIP-ETag", random_id()}};
     return response;
   }
   // TS 24.379 clause 9A.2.2.3.3 steps 4 to 6: <mcptt-user-list> or, for MCVideo, <mcvideo-user-list> (TS 24.484
@@ -140,8 +162,17 @@ SipResponse McServer::functional_alias_publish(const SipMessage &message, const 
   if (possible.empty()) alias_takeover_possible_.erase(user.id);
   std::set<std::string> aliases(request.aliases.begin(), request.aliases.end());
   aliases.insert(held.begin(), held.end());
-  schedule([this, changed_users, aliases, publisher = user.id, pid = request.publish_id] {
+  // Steps 12 b and 13 (TS 24.281 clause 20.2.2.2.3 likewise): an alias left out is first the serving function's entry
+  // "deactivating", expiring twice timer F ahead, which the user's NOTIFY lists (clause 9A.2.2.2.5 step 2); then the
+  // owning function's outcome (clause 9A.2.2.2.7 step 2, here at once) makes it "deactivated", and the next NOTIFY
+  // leaves it out. Both carry the handled p-id-fa, as on split servers (owner_alias_notify).
+  std::map<std::string, std::int64_t> deactivating;
+  for (const auto &[alias, outcome] : outcomes)
+    if (outcome == "deactivated") deactivating[alias] = std::time(nullptr) + 2 * timer_f_s;
+  schedule([this, changed_users, aliases, deactivating, publisher = user.id, pid = request.publish_id] {
+    if (!deactivating.empty()) alias_deactivating_[publisher] = deactivating;
     alias_status_changed(changed_users, aliases, publisher, pid);
+    if (alias_deactivating_.erase(publisher)) alias_status_changed({publisher}, {}, publisher, pid);
   });
   std::vector<std::string> changed;
   for (const auto &[alias, outcome] : outcomes)
@@ -223,10 +254,35 @@ SipResponse McServer::alias_subscribe(const SipMessage &message, const std::stri
     subscription = existing->second;
   } else {
     if (req_type == "functional-alias-status-determination") {
-      // TS 24.379 clause 9A.2.2.2.4 step 4: another user's aliases would need an authorisation this server has
-      // no policy for.
-      if (info.request_uri != subscriber) return refuse(403, "status of another user");
-      subscription.user = subscriber;
+      // TS 24.281 clause 20.2.2.2.4 step 1 (TS 24.379 clause 9A.2.2.2.4): the served ID in <mcvideo-request-uri>, the
+      // subscriber's own without it.
+      const auto served = info.request_uri.empty() ? subscriber : info.request_uri;
+      if (served != subscriber) {
+        // TS 24.281 clause 20.2.2.2.9 (TS 24.379 clause 9A.2.2.2.9): another user served by another server: the
+        // SUBSCRIBE goes on to that server's terminating participating function (steps 3 a to d: its PSI, this
+        // function's PSI asserted, the target and the originating ID in the service information, the other
+        // signalling elements), its responses and NOTIFYs come back (last paragraph). The user was authorised with
+        // its service authorisation (step 2).
+        if (peer.empty()) {
+          const auto route = affiliation_route_of(served, {});
+          if (route.kind == AffiliationRoute::Kind::to_peer) {
+            const auto [type, key] = alias_request_type(info);
+            return relay_presence_subscribe(message, subscriber, served, route.peer, default_subscription_s,
+                                            "functional_alias_subscription_relayed", {{key, type}});
+          }
+          if (route.kind == AffiliationRoute::Kind::unknown) return refuse(404, "no server serves " + served);
+        }
+        // Step 4: another user's status needs the subscriber's authorisation; this server takes the user profile's
+        // <allow-query-functional-alias-other-user> (TS 24.484 clause 9.3.2.1) for it.
+        bool authorised = false;
+        try {
+          authorised = user_profile(subscriber).value("functional_alias_query", false);
+        } catch (const std::exception &) {
+          authorised = false; // no user profile: no right
+        }
+        if (!authorised) return refuse(403, "status of another user");
+      }
+      subscription.user = served;
     } else {
       Json definition;
       try {
@@ -249,6 +305,93 @@ SipResponse McServer::alias_subscribe(const SipMessage &message, const std::stri
         {{"user_id", subscriber}, {"alias", subscription.alias}, {"expires", expires}, {"peer", peer}});
   schedule([this, dialog = message.dialog_id] { notify_alias_status(dialog); });
   return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 9A.2.1.3 step 2 and 9A.2.2.2.4: MCPTT carries "functional-alias-status-determination" in
+// <request-type> (annex F.1.3); MCVideo (TS 24.281 clause 20.2.1.3 step 2) and MCData in <req-type>, which carries
+// "fa-user-status-determination" for MCPTT as well.
+std::pair<std::string, std::string> McServer::alias_request_type(const McpttInfo &info) const {
+  auto req_type = info.service.contains("req-type") ? info.service.at("req-type") : std::string{};
+  if (svc_.service == Service::mcptt && req_type == "functional-alias-status-determination") req_type.clear();
+  if (svc_.service == Service::mcptt && info.service.contains("request-type") &&
+      info.service.at("request-type") == "functional-alias-status-determination")
+    return {info.service.at("request-type"), "request-type"};
+  return {req_type, "req-type"};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 20.2.2.2.4 (TS 24.379 clause 9A.2.2.2.4) at the terminating participating function: another server
+// passes on a user's subscription to the functional alias status of a user served here (clause 20.2.2.2.9 step 3:
+// this function's PSI as Request-URI, the target in <mcvideo-request-uri>, the originating ID in
+// <mcvideo-calling-user-id>, step 3 of clause 20.2.2.2.4); one served by yet another server goes on to that server
+// (as TS 24.379 clause 9.2.2.2.10 does for the affiliation status). A request in the dialog of such a subscription is
+// taken by peer_alias_users_subscribe.
+bool McServer::peer_alias_status_subscribe(const SipMessage &message, const std::string &peer,
+                                           const std::string &event_name, SipResponse &response) {
+  if (message.method != "SUBSCRIBE" || event_name != "presence") return false;
+  McpttInfo info;
+  try {
+    info = message_info(message, svc_);
+  } catch (const std::exception &) {
+    return false; // no service information: not this procedure
+  }
+  const auto [req_type, key] = alias_request_type(info);
+  if (req_type != "functional-alias-status-determination") return false;
+  if (info.request_uri.empty() || info.calling_user.empty()) {
+    response.status_code = 403;
+    event("functional_alias_subscription_rejected",
+          {{"peer", peer}, {"status", 403}, {"reason", "served or originating ID missing"}});
+    return true;
+  }
+  const auto route = affiliation_route_of(info.request_uri, peer);
+  if (route.kind == AffiliationRoute::Kind::to_peer) {
+    response = relay_presence_subscribe(message, info.calling_user, info.request_uri, route.peer,
+                                        default_subscription_s, "functional_alias_subscription_relayed",
+                                        {{key, req_type}});
+    return true;
+  }
+  if (route.kind == AffiliationRoute::Kind::unknown) {
+    response.status_code = 404;
+    event("functional_alias_subscription_rejected",
+          {{"peer", peer}, {"status", 404}, {"target", info.request_uri}, {"reason", "user not served"}});
+    return true;
+  }
+  response = alias_subscribe(message, info.calling_user, info, req_type, peer);
+  return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 clause 20.2.2.2.3 (TS 24.379 clause 9A.2.2.2.3) at the terminating participating function: a PUBLISH with
+// the per-user functional alias information (clause 20.3.1) of a user served here in <mcvideo-request-uri> (steps 1
+// and 2), passed on by another server. Step 3: the originating ID is <mcvideo-calling-user-id>; step 4: one other than
+// the served ID is refused (403). Past that the served user's own procedure (the server owning the aliases as well,
+// or the serving server of split servers passing each change on, clause 20.2.2.2.6).
+bool McServer::peer_served_alias_publish(const SipMessage &message, const std::string &peer, SipResponse &response) {
+  McpttInfo info;
+  try {
+    info = message_info(message, svc_);
+  } catch (const std::exception &) {
+    return false;
+  }
+  if (info.request_uri.empty() || info.calling_user.empty()) return false;
+  auto *served = served_target(info.request_uri);
+  if (!served || served->id != info.request_uri) return false;
+  if (info.calling_user != served->id) {
+    response.status_code = 403;
+    event("functional_alias_rejected", {{"user_id", served->id},
+                                        {"status", 403},
+                                        {"reason", "originating ID " + info.calling_user + " is not the served one"},
+                                        {"peer", peer}});
+    return true;
+  }
+  const auto pidf = std::find_if(message.parts.begin(), message.parts.end(), [](const BodyPart &part) {
+    return part.content_type == "application/pidf+xml" && is_functional_alias_pidf(part.body);
+  });
+  if (pidf == message.parts.end()) return false;
+  response = aliases_owned_elsewhere() ? served_alias_publish(message, *served, info, pidf->body)
+                                       : functional_alias_publish(message, *served, info, pidf->body);
+  return true;
 }
 
 //------------------------------------------------------------------------------
@@ -295,8 +438,8 @@ std::string McServer::alias_binding_refusal(const User &user, const SipMessage &
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9A.4.2.3.2 (TS 24.281 clause 20.4.2.3.2): the controlling function binds the alias to the
-// listed groups, or unbinds it from them; a group bound to another alias of the same user refuses the binding
-// with warning 178.
+// listed groups, or unbinds it from them, for a request with the service's ICSI in Accept-Contact (step 2, else 403);
+// a group bound to another alias of the same user refuses the binding with warning 178.
 SipResponse McServer::alias_binding_message(const SipMessage &message, const User &user, const McpttInfo &info) {
   SipResponse response;
   const auto refuse = [&](const std::string &warning) {
@@ -305,6 +448,12 @@ SipResponse McServer::alias_binding_message(const SipMessage &message, const Use
     event("functional_alias_binding_rejected", {{"user_id", user.id}, {"warning", warning}});
     return response;
   };
+  // TS 24.379 clause 9A.4.2.3.2 step 2 (TS 24.281 clause 20.4.2.3.2 step 2): the service's ICSI in Accept-Contact.
+  if (!accepts_mcptt(message, false)) {
+    response.status_code = 403;
+    event("functional_alias_binding_rejected", {{"user_id", user.id}, {"reason", "no Accept-Contact with the ICSI"}});
+    return response;
+  }
   if (const auto warning = alias_binding_refusal(user, message, info); !warning.empty()) return refuse(warning);
   const bool binding = info.service.at("binding-ind") == "true";
   const auto alias = info.service.at(binding ? "binding-fa-uri" : "unbinding-fa-uri");
@@ -345,6 +494,14 @@ void McServer::notify_alias_status(const std::string &dialog, const std::string 
     for (const auto &[alias, users] : functional_aliases_.activations())
       if (std::find(users.begin(), users.end(), subscription.user) != users.end())
         status.entries.push_back({alias, {}, "activated", {}});
+    // TS 24.379 clause 9A.2.2.3.3 steps 12 b and 13 (TS 24.281 clause 20.2.2.2.3): the entries being deactivated, with
+    // their expiration time (functional_alias_publish).
+    if (const auto leaving = alias_deactivating_.find(subscription.user); leaving != alias_deactivating_.end()) {
+      const auto now = std::time(nullptr);
+      for (const auto &[alias, until] : leaving->second)
+        if (until > now && !functional_aliases_.active(alias, subscription.user))
+          status.entries.push_back({alias, {}, "deactivating", alias_expiry(static_cast<std::uint64_t>(until - now))});
+    }
     // Split servers: the entries this server keeps for the user (TS 24.379 clause 9A.2.2.2.5 step 2: all but the
     // deactivated and expired ones).
     if (const auto entries = served_aliases_.find(subscription.user); entries != served_aliases_.end())
@@ -358,7 +515,10 @@ void McServer::notify_alias_status(const std::string &dialog, const std::string 
   } else {
     status.entity = status.tuple_id = subscription.alias;
     status.per_alias = true;
-    for (const auto &user : functional_alias_users(subscription.alias)) status.entries.push_back({{}, user, {}, {}});
+    // TS 24.379 clause 9A.2.2.3.5 step 3 a (TS 24.281 clause 20.2.2.3.5 step 3 a): each user with the "expires" of its
+    // activation, which lasts until changed (Expires 4294967295, clause 9A.2.2.3.3 step 7).
+    for (const auto &user : functional_alias_users(subscription.alias))
+      status.entries.push_back({{}, user, {}, alias_expiry(max_expires_s)});
   }
   const auto now = std::time(nullptr);
   const bool ended = subscription.expires <= now;
@@ -387,7 +547,8 @@ void McServer::alias_status_changed(const std::set<std::string> &users, const st
   // 9A.2.2.3.5), the publisher's with the handled p-id-fa.
   std::vector<std::pair<std::string, std::string>> peers;
   for (const auto &[dialog, subscription] : peer_alias_subscriptions_)
-    if (aliases.contains(subscription.alias) && users.contains(subscription.user))
+    // TS 24.379 clause 9A.2.2.3.8: a resolution subscription (no user) follows every change of its alias.
+    if (aliases.contains(subscription.alias) && (subscription.user.empty() || users.contains(subscription.user)))
       peers.emplace_back(dialog, subscription.user == publisher ? publish_id : std::string{});
   for (const auto &[dialog, pid] : peers) notify_peer_alias(dialog, pid);
 }

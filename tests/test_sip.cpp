@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <optional>
@@ -804,6 +805,12 @@ void run_call_server(const std::string &directory) {
       for (const auto &[id, reinvite] : deferred) {
         mcx::SipResponse later;
         if (reinvite) {
+          // TS 24.379 clause 6.3.2.2.6.3: the client rings on a re-INVITE over its pre-established session (180
+          // (Ringing)) before its final answer.
+          mcx::SipResponse ringing;
+          ringing.status_code = 180;
+          ringing.reason = "Ringing";
+          engine.respond(id, ringing);
           later.status_code = 200;
           later.local_media = call_media(42000);
           later.parts = {{"application/test+xml", "<deferred/>"}};
@@ -872,6 +879,9 @@ void run_call_client(const std::string &directory) {
     ++media_updates;
     updated_priority = remote.floor_priority;
   };
+  // The server's UPDATE answered later (SipResponse::deferred, SipEngine::respond), as a participating function
+  // relays it (TS 24.379 clause 6.3.3.1.8).
+  std::string deferred_update;
   callbacks.on_request = [&](const mcx::SipMessage &request) {
     mcx::SipResponse response;
     response.status_code = 200;
@@ -886,7 +896,8 @@ void run_call_client(const std::string &directory) {
     if (request.method == "UPDATE") {
       // RFC 3311 section 5.2: the answer to the server's UPDATE (TS 24.379 clause 8.3.1.2 step 2).
       check(request.remote_media && request.remote_media->floor_priority == 2, "UPDATE offer reaches the application");
-      response.local_media = call_media(43000);
+      response.deferred = true;
+      deferred_update = request.transaction_id;
       return response;
     }
     if (request.method == "INVITE") {
@@ -1016,6 +1027,7 @@ void run_call_client(const std::string &directory) {
   for (int iteration = 0; iteration < 500 && !offerless; ++iteration) engine.poll(std::chrono::milliseconds(10));
   check(offerless == 200 && disconnected == 0, "a re-INVITE without an offer completes");
   int deferred_message = 0, deferred_info = 0, deferred_change = 0;
+  std::vector<int> deferred_change_statuses;
   auto deferred_reply = [](int &status) {
     return [&status](const mcx::SipResponse &response) {
       status = response.status_code;
@@ -1031,6 +1043,8 @@ void run_call_client(const std::string &directory) {
                            deferred_reply(deferred_info));
   engine.reinvite(dialog, call_media(43000), {{"application/test+xml", "<change/>"}},
                   [&](const mcx::SipResponse &response) {
+                    deferred_change_statuses.push_back(response.status_code);
+                    if (response.status_code < 200) return;
                     deferred_change = response.status_code;
                     check(mcx::get_header(response.headers, "X-Test-Change") == "deferred-accepted" &&
                               response.parts.size() == 2 && response.parts.back().body == "<deferred/>",
@@ -1041,6 +1055,11 @@ void run_call_client(const std::string &directory) {
     engine.poll(std::chrono::milliseconds(10));
   check(deferred_message == 202 && deferred_info == 202 && deferred_change == 200,
         "explicitly routed MESSAGE, INFO and re-INVITE receive deferred responses");
+  // TS 24.379 clause 6.3.2.2.6.3 (FW-1): the 180 (Ringing) to this side's re-INVITE reaches the re-INVITE's handler,
+  // before and apart from its final response, so that a participating function can forward it; the re-INVITE stays
+  // pending until the 200 (OK).
+  check(deferred_change_statuses == std::vector<int>{180, 200},
+        "the re-INVITE's handler gets its 180 (Ringing), then its 200 (OK) (TS 24.379 clause 6.3.2.2.6.3)");
   int answered_while_handled = 0;
   auto now_headers = route;
   now_headers.push_back({"X-Test-Defer", "now"});
@@ -1056,8 +1075,15 @@ void run_call_client(const std::string &directory) {
   int update_request = 0;
   engine.request_in_dialog(dialog, "INFO", "application/test+xml", "<client/>", {{"X-Test-Update", "1"}},
                            [&](const mcx::SipResponse &response) { update_request = response.status_code; });
-  for (int iteration = 0; iteration < 500 && media_updates == media_before; ++iteration)
+  for (int iteration = 0; iteration < 500 && media_updates == media_before; ++iteration) {
     engine.poll(std::chrono::milliseconds(10));
+    if (!deferred_update.empty()) {
+      mcx::SipResponse later;
+      later.status_code = 200;
+      later.local_media = call_media(43000);
+      engine.respond(std::exchange(deferred_update, {}), later);
+    }
+  }
   int update_status = 0;
   for (int attempt = 0; attempt < 50 && update_status != 200; ++attempt) {
     update_status = 0;
@@ -1431,6 +1457,724 @@ void test_sip_message_log() {
 }
 
 //------------------------------------------------------------------------------
+// Two engines over debug TCP in one process: a relay's dialog toward a controlling function. TS 24.379 and TS 24.281
+// clause 6.3.2.2.4.2 step 2: an answer's SipResponse::uas_refresher makes the 200 (OK) to an INVITE without refresher
+// say "refresher=uas" (the configuration says "uac"); the contact_uri of the 200 (OK) given later (SipEngine::answer)
+// is the Contact of that 200 (OK) and of the 200 (OK) to a later re-INVITE (step 3 c), clause 6.3.2.1.4.2). Clause 6.3.2.2.8.1: after answer_bye_later a BYE in the dialog reaches the
+// application with a transaction id and is answered only when the application responds (deferred).
+void test_deferred_bye_and_uas_refresher() {
+  const auto config_for = [](std::uint16_t port, const char *identity) {
+    mcx::SipConfig config;
+    config.listen_address = "127.0.0.1";
+    config.advertise_address = "127.0.0.1";
+    config.listen_port = port;
+    config.core_uri = "sip:127.0.0.1:" + std::to_string(port) + ";transport=tcp";
+    config.identity = identity;
+    config.tls.enabled = false;
+    config.tls.ca_file.clear();
+    config.tls.cert_file.clear();
+    config.tls.key_file.clear();
+    return config;
+  };
+  std::string bye_transaction, uas_dialog;
+  int bye_requests = 0;
+  mcx::SipCallbacks answering;
+  mcx::SipEngine *uas = nullptr;
+  answering.on_request = [&](const mcx::SipMessage &message) {
+    mcx::SipResponse response;
+    response.status_code = 200;
+    if (message.method == "INVITE" && uas_dialog.empty()) {
+      // Answered later (as a relay answers once the other side has), the session Contact given with the 200 (OK).
+      uas_dialog = message.dialog_id;
+      response.status_code = 100;
+      response.deferred = true;
+      response.uas_refresher = true;
+    } else if (message.method == "INVITE") {
+      response.local_media = call_media(43100);
+    } else if (message.method == "BYE") {
+      ++bye_requests;
+      bye_transaction = message.transaction_id;
+      response.deferred = !message.transaction_id.empty();
+    }
+    return response;
+  };
+  mcx::SipEngine callee(config_for(15075, "sip:callee@openmcx.test"), answering);
+  uas = &callee;
+  // The caller answers the callee's re-INVITEs: the first with a session Contact (SipResponse::contact_uri), which
+  // the dialog keeps for the second (RFC 3261 section 12.2; TS 24.281 clause 9.2.2.3.1.4 for a relay's own dialog).
+  int caller_reinvites = 0;
+  mcx::SipCallbacks calling;
+  calling.on_request = [&](const mcx::SipMessage &message) {
+    mcx::SipResponse response;
+    response.status_code = 200;
+    if (message.method == "INVITE") {
+      response.local_media = call_media(43000);
+      if (caller_reinvites++ == 0) response.contact_uri = "sip:caller@openmcx.test;mcptt-session=c1";
+    }
+    return response;
+  };
+  mcx::SipEngine caller(config_for(15074, "sip:caller@openmcx.test"), calling);
+  callee.start();
+  caller.start();
+  const auto poll_both = [&](int rounds, const std::function<bool()> &done) {
+    for (int iteration = 0; iteration < rounds && !done(); ++iteration) {
+      caller.poll(std::chrono::milliseconds(5));
+      callee.poll(std::chrono::milliseconds(5));
+    }
+  };
+  std::string session_expires, contact, reinvite_contact, answer_state;
+  int answer = 0, reinvite_answer = 0, bye_answer = 0;
+  // The caller's own address as the dialog's route at the callee (a relay's INVITE, split_relay.cpp), which its
+  // session Contact needs.
+  const std::vector<mcx::SipHeader> route{{"Route", "<sip:127.0.0.1:15075;transport=tcp;lr>"},
+                                          {"Record-Route", "<" + caller.contact_target() + ";lr>"}};
+  const auto dialog = caller.invite(
+      "sip:callee@127.0.0.1:15075;transport=tcp", call_media(43000), {},
+      [&](const mcx::SipResponse &response) {
+        if (response.status_code < 200) return;
+        answer = response.status_code;
+        session_expires = mcx::get_header(response.headers, "Session-Expires");
+        contact = mcx::get_header(response.headers, "Contact");
+        answer_state = mcx::get_header(response.headers, "P-Answer-State");
+      },
+      route);
+  poll_both(400, [&] { return !uas_dialog.empty(); });
+  // A 183 with P-Answer-State "Unconfirmed" first (TS 24.379 and TS 24.281 clause 6.3.2.2.5.2): the 200 does not
+  // inherit it (RFC 4964: the header field describes the response that carries it).
+  mcx::SipResponse progress;
+  progress.status_code = 183;
+  progress.headers = {{"P-Answer-State", "Unconfirmed"}};
+  if (!uas_dialog.empty()) uas->answer(uas_dialog, progress);
+  mcx::SipResponse later;
+  later.status_code = 200;
+  later.local_media = call_media(43100);
+  later.contact_uri = "sip:relay@openmcx.test;mcptt-session=s1";
+  if (!uas_dialog.empty()) uas->answer(uas_dialog, later);
+  poll_both(400, [&] { return answer != 0; });
+  check(answer == 200, "the INVITE is answered 200");
+  check(answer_state.empty(), "the 200 (OK) has no P-Answer-State of the 183: " + answer_state);
+  check(session_expires.find("refresher=uas") != std::string::npos,
+        "uas_refresher: the 200 (OK) to an INVITE without refresher says refresher=uas: " + session_expires);
+  check(contact.find("<sip:relay@openmcx.test;mcptt-session=s1>") == 0, "the 200 (OK) Contact is the session: " + contact);
+  caller.reinvite(dialog, call_media(43000), {}, [&](const mcx::SipResponse &response) {
+    if (response.status_code < 200) return;
+    reinvite_answer = response.status_code;
+    reinvite_contact = mcx::get_header(response.headers, "Contact");
+  });
+  poll_both(400, [&] { return reinvite_answer != 0; });
+  check(reinvite_answer == 200 && reinvite_contact.find("<sip:relay@openmcx.test;mcptt-session=s1>") == 0,
+        "the 200 (OK) to a re-INVITE keeps the session Contact: " + reinvite_contact);
+  for (int round = 0; round < 2; ++round) {
+    std::string callee_contact;
+    int callee_answer = 0;
+    callee.reinvite(uas_dialog, call_media(43100), {}, [&](const mcx::SipResponse &response) {
+      if (response.status_code < 200) return;
+      callee_answer = response.status_code;
+      callee_contact = mcx::get_header(response.headers, "Contact");
+    });
+    poll_both(400, [&] { return callee_answer != 0; });
+    check(callee_answer == 200 && callee_contact.find("<sip:caller@openmcx.test;mcptt-session=c1>") == 0,
+          "a re-INVITE answer's contact_uri is the dialog's Contact from then on: round " + std::to_string(round) +
+              " status " + std::to_string(callee_answer) + " " + callee_contact);
+  }
+  callee.answer_bye_later(uas_dialog);
+  check(callee.dialog_active(uas_dialog), "the answered dialog is active");
+  check(!callee.dialog_active("no-such-dialog"), "an unknown dialog is not active");
+  caller.bye(dialog, [&](const mcx::SipResponse &response) { bye_answer = response.status_code; });
+  check(!caller.dialog_active(dialog), "a dialog being ended is not active");
+  poll_both(200, [&] { return bye_requests != 0; });
+  check(bye_requests == 1 && !bye_transaction.empty(), "the BYE reaches the application with a transaction id");
+  poll_both(40, [&] { return bye_answer != 0; });
+  check(bye_answer == 0, "the deferred BYE is not answered before the application responds");
+  mcx::SipResponse ok;
+  ok.status_code = 200;
+  ok.reason = "OK";
+  uas->respond(bye_transaction, ok);
+  poll_both(400, [&] { return bye_answer != 0; });
+  check(bye_answer == 200, "the BYE is answered with the application's deferred 200 (OK)");
+  caller.stop();
+  callee.stop();
+}
+
+//------------------------------------------------------------------------------
+// RFC 3262 and RFC 3311 as UAS (TS 24.281 clause 6.3.3.1.7, TS 24.379 clause 6.3.3.1.8: the Resource-Priority
+// correction): a plain TCP peer sends an INVITE that supports 100rel; the engine answers it with a reliable 183 (Require
+// "100rel", RSeq, the SDP answer); the PRACK reaches the application, which sends an UPDATE with a new offer and a
+// Resource-Priority in the early dialog; the UPDATE's 200 then lets it answer the INVITE 200 without SDP. An INVITE
+// without 100rel support is not answered reliably (500), and a reliable 183 to a re-INVITE works the same way.
+void test_reliable_provisional_and_early_update() {
+  const auto listen = [](std::uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int yes = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (fd < 0 || ::bind(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 || ::listen(fd, 4) != 0) {
+      if (fd >= 0) ::close(fd);
+      return -1;
+    }
+    return fd;
+  };
+  const int listener = listen(15076);
+  check(listener >= 0, "peer listener on 127.0.0.1:15076");
+  if (listener < 0) return;
+  mcx::SipConfig config;
+  config.listen_address = "127.0.0.1";
+  config.advertise_address = "127.0.0.1";
+  config.listen_port = 15075;
+  config.core_uri = "sip:127.0.0.1:15076;transport=tcp";
+  config.identity = "sip:uas@openmcx.test";
+  config.tls.enabled = false;
+  config.tls.ca_file.clear();
+  config.tls.cert_file.clear();
+  config.tls.key_file.clear();
+  mcx::SipEngine *engine_pointer = nullptr;
+  std::string dialog;
+  int pracks = 0, update_answers = 0;
+  bool reinvite_phase = false;
+  std::string reinvite_transaction;
+  mcx::SipCallbacks callbacks;
+  callbacks.on_request = [&](const mcx::SipMessage &message) {
+    mcx::SipResponse response;
+    response.status_code = 200;
+    if (message.method != "INVITE") return response;
+    dialog = message.dialog_id;
+    response.status_code = 183;
+    response.reason = "Session Progress";
+    response.reliable = true;
+    response.local_media = call_media(44000);
+    if (reinvite_phase) {
+      // A re-INVITE: answered deferred, its reliable 183 through respond.
+      reinvite_transaction = message.transaction_id;
+      response.deferred = true;
+      return response;
+    }
+    response.on_prack = [&](bool acknowledged) {
+      check(acknowledged, "the PRACK of the reliable 183 reaches the application");
+      ++pracks;
+      mcx::MediaDescription offer = call_media(44000);
+      offer.floor_priority = 5;
+      engine_pointer->update(dialog, offer, [&](const mcx::SipResponse &answer) {
+        if (answer.status_code != 200) return;
+        ++update_answers;
+        mcx::SipResponse ok;
+        ok.status_code = 200;
+        ok.reason = "OK";
+        ok.local_media = call_media(44000);
+        engine_pointer->answer(dialog, ok);
+      }, {{"Resource-Priority", "mcpttp.15"}});
+    };
+    return response;
+  };
+  mcx::SipEngine engine(config, callbacks);
+  engine_pointer = &engine;
+  engine.start();
+  const int connection = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(15075);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connection < 0 || ::connect(connection, reinterpret_cast<sockaddr *>(&to), sizeof(to)) != 0) {
+    check(false, "connect to the engine");
+    ::close(listener);
+    if (connection >= 0) ::close(connection);
+    return;
+  }
+  int incoming = -1; // the engine's own connection for its requests (to the peer's Contact)
+  std::string from_engine, on_incoming;
+  const auto pump = [&](const std::function<bool()> &done) {
+    for (int iteration = 0; iteration < 300 && !done(); ++iteration) {
+      engine.poll(std::chrono::milliseconds(10));
+      if (incoming < 0) {
+        pollfd item{listener, POLLIN, 0};
+        if (::poll(&item, 1, 0) > 0) incoming = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+      }
+      for (auto [fd, text] : {std::pair{connection, &from_engine}, std::pair{incoming, &on_incoming}}) {
+        if (fd < 0) continue;
+        pollfd item{fd, POLLIN, 0};
+        while (::poll(&item, 1, 0) > 0) {
+          char buffer[8192];
+          const auto count = ::recv(fd, buffer, sizeof(buffer), 0);
+          if (count <= 0) break;
+          text->append(buffer, static_cast<std::size_t>(count));
+        }
+      }
+    }
+  };
+  const auto send = [](int fd, const std::string &text) { (void)::send(fd, text.data(), text.size(), MSG_NOSIGNAL); };
+  const auto sdp = mcx::make_sdp(call_media(45000), 7);
+  const auto request = [&](const std::string &method, int cseq, const std::string &to_tag, const std::string &body,
+                           const std::string &extra) {
+    std::string text = method + " sip:uas@127.0.0.1:15075;transport=tcp SIP/2.0\r\n"
+                       "Via: SIP/2.0/TCP 127.0.0.1:15076;branch=z9hG4bK-rel-" + method + std::to_string(cseq) +
+                       ";rport\r\nMax-Forwards: 70\r\nFrom: <sip:peer@openmcx.test>;tag=peer1\r\n"
+                       "To: <sip:uas@openmcx.test>" + (to_tag.empty() ? "" : ";tag=" + to_tag) +
+                       "\r\nCall-ID: reliable-1@openmcx.test\r\nCSeq: " + std::to_string(cseq) + " " + method +
+                       "\r\nContact: <sip:peer@127.0.0.1:15076;transport=tcp>\r\n" + extra;
+    if (!body.empty()) text += "Content-Type: application/sdp\r\n";
+    return text + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  };
+  const auto tag_of = [](const std::string &text) {
+    const auto to = text.find("\r\nTo: ");
+    const auto tag = text.find(";tag=", to);
+    if (to == std::string::npos || tag == std::string::npos) return std::string();
+    return text.substr(tag + 5, text.find_first_of(";\r>", tag + 5) - tag - 5);
+  };
+  send(connection, request("INVITE", 1, "", sdp, "Supported: 100rel, timer\r\n"));
+  pump([&] { return from_engine.find("SIP/2.0 183") != std::string::npos; });
+  const auto provisional = from_engine.substr(from_engine.find("SIP/2.0 183") == std::string::npos
+                                                  ? from_engine.size()
+                                                  : from_engine.find("SIP/2.0 183"));
+  check(provisional.find("Require: 100rel") != std::string::npos && provisional.find("RSeq: 1") != std::string::npos,
+        "the 183 is reliable: Require 100rel and RSeq 1 (RFC 3262 section 3)");
+  check(provisional.find("m=audio 44000") != std::string::npos, "the reliable 183 carries the SDP answer");
+  const auto tag = tag_of(provisional);
+  from_engine.clear();
+  send(connection, request("PRACK", 2, tag, "", "RAck: 1 1 INVITE\r\n"));
+  pump([&] { return on_incoming.find("UPDATE ") != std::string::npos; });
+  check(pracks == 1, "the application heard the PRACK once");
+  check(from_engine.find("SIP/2.0 200") != std::string::npos && from_engine.find("CSeq: 2 PRACK") != std::string::npos,
+        "the PRACK is answered 200");
+  const auto update = on_incoming;
+  check(update.find("UPDATE ") == 0 && update.find("Resource-Priority: mcpttp.15") != std::string::npos &&
+            update.find("m=audio 44000") != std::string::npos,
+        "an UPDATE with the new offer and the Resource-Priority follows in the early dialog (RFC 3311)");
+  // The UPDATE's 200 (OK) with an SDP answer, on the engine's connection.
+  if (incoming >= 0 && update.find("UPDATE ") == 0) {
+    const auto header = [&](const std::string &name) {
+      const auto at = update.find("\r\n" + name + ": ");
+      return at == std::string::npos ? std::string() : update.substr(at + 2, update.find("\r\n", at + 2) - at - 2);
+    };
+    std::string answer = "SIP/2.0 200 OK\r\n";
+    std::size_t at = 0;
+    while ((at = update.find("\r\nVia: ", at)) != std::string::npos && at < update.find("\r\n\r\n")) {
+      answer += update.substr(at + 2, update.find("\r\n", at + 2) - at - 2) + "\r\n";
+      ++at;
+    }
+    answer += header("From") + "\r\n" + header("To") + "\r\n" + header("Call-ID") + "\r\n" +
+              header("CSeq") + "\r\nContact: <sip:peer@127.0.0.1:15076;transport=tcp>\r\n"
+              "Content-Type: application/sdp\r\nContent-Length: " + std::to_string(sdp.size()) + "\r\n\r\n" + sdp;
+    send(incoming, answer);
+  }
+  pump([&] { return from_engine.find("SIP/2.0 200") != std::string::npos &&
+                    from_engine.find("CSeq: 1 INVITE") != std::string::npos; });
+  check(update_answers == 1, "the UPDATE's 200 reaches the application");
+  const auto final_at = from_engine.find("SIP/2.0 200");
+  const auto final_answer = final_at == std::string::npos ? std::string() : from_engine.substr(final_at);
+  check(final_answer.find("CSeq: 1 INVITE") != std::string::npos && final_answer.find("m=audio") == std::string::npos,
+        "the INVITE's 200 carries no SDP (the offer was answered in the reliable 183)");
+  send(connection, request("ACK", 1, tag, "", ""));
+  pump([] { return false; });
+
+  // A re-INVITE with 100rel: its reliable 183 through respond, PRACK, then the final 200 without SDP.
+  reinvite_phase = true;
+  from_engine.clear();
+  send(connection, request("INVITE", 3, tag, sdp, "Supported: 100rel\r\n"));
+  pump([&] { return !reinvite_transaction.empty(); });
+  mcx::SipResponse progress;
+  progress.status_code = 183;
+  progress.reason = "Session Progress";
+  progress.reliable = true;
+  progress.local_media = call_media(44000);
+  bool reinvite_prack = false;
+  progress.on_prack = [&](bool acknowledged) { reinvite_prack = acknowledged; };
+  engine.respond(reinvite_transaction, progress);
+  pump([&] { return from_engine.find("SIP/2.0 183") != std::string::npos; });
+  check(from_engine.find("RSeq: 2") != std::string::npos && from_engine.find("m=audio 44000") != std::string::npos,
+        "the re-INVITE's reliable 183 carries RSeq 2 and the SDP answer");
+  send(connection, request("PRACK", 4, tag, "", "RAck: 2 3 INVITE\r\n"));
+  pump([&] { return reinvite_prack; });
+  check(reinvite_prack, "the re-INVITE's PRACK reaches the application");
+  from_engine.clear();
+  mcx::SipResponse ok;
+  ok.status_code = 200;
+  ok.reason = "OK";
+  engine.respond(reinvite_transaction, ok);
+  pump([&] { return from_engine.find("CSeq: 3 INVITE") != std::string::npos; });
+  check(from_engine.find("SIP/2.0 200") != std::string::npos && from_engine.find("m=audio") == std::string::npos,
+        "the re-INVITE's 200 without SDP is accepted (no 488)");
+  send(connection, request("ACK", 3, tag, "", ""));
+
+  // An INVITE that does not support 100rel gets no reliable 183: the engine refuses the answer (500).
+  reinvite_phase = false;
+  from_engine.clear();
+  std::string plain = request("INVITE", 1, "", sdp, "");
+  plain.replace(plain.find("reliable-1@"), 11, "reliable-2@");
+  plain.replace(plain.find("rel-INVITE1"), 11, "rel-INVITE9"); // a new transaction, not a retransmission
+  send(connection, plain);
+  pump([&] { return from_engine.find("SIP/2.0 500") != std::string::npos; });
+  check(from_engine.find("SIP/2.0 500") != std::string::npos && from_engine.find("RSeq:") == std::string::npos,
+        "a reliable 183 to an INVITE without 100rel support is not sent (500)");
+  ::close(connection);
+  if (incoming >= 0) ::close(incoming);
+  ::close(listener);
+  engine.stop();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.281 (and TS 24.379) clause 6.3.2.2.5.2 p3 2)a) and 2)b), RFC 3262 section 3: an INVITE that requires 100rel
+// gets every provisional answer reliably; the application answers 183 (Session Progress) and at once 200 (OK): the
+// 200 (OK) waits for the 183's PRACK and goes only after the PRACK's 200 (OK). A second INVITE: the PRACK comes
+// before the application's 200 (OK), which then goes at once; a third: a 486 goes at once and drops a held 200.
+void test_reliable_provisional_holds_2xx() {
+  const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  {
+    const int yes = 1;
+    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(15078);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool ok = listener >= 0 && ::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+                    ::listen(listener, 4) == 0;
+    check(ok, "peer listener on 127.0.0.1:15078");
+    if (!ok) {
+      if (listener >= 0) ::close(listener);
+      return;
+    }
+  }
+  mcx::SipConfig config;
+  config.listen_address = "127.0.0.1";
+  config.advertise_address = "127.0.0.1";
+  config.listen_port = 15077;
+  config.core_uri = "sip:127.0.0.1:15078;transport=tcp";
+  config.identity = "sip:uas@openmcx.test";
+  config.tls.enabled = false;
+  config.tls.ca_file.clear();
+  config.tls.cert_file.clear();
+  config.tls.key_file.clear();
+  std::string dialog;
+  mcx::SipCallbacks callbacks;
+  callbacks.on_request = [&](const mcx::SipMessage &message) {
+    mcx::SipResponse response;
+    response.status_code = 200;
+    if (message.method != "INVITE") return response;
+    // As the participating function: 100 (Trying) now, the dialog's answers later (SipEngine::answer).
+    dialog = message.dialog_id;
+    response.status_code = 100;
+    response.reason = "Trying";
+    response.deferred = true;
+    return response;
+  };
+  mcx::SipEngine engine(config, callbacks);
+  engine.start();
+  const int connection = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  sockaddr_in to{};
+  to.sin_family = AF_INET;
+  to.sin_port = htons(15077);
+  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  if (connection < 0 || ::connect(connection, reinterpret_cast<sockaddr *>(&to), sizeof(to)) != 0) {
+    check(false, "connect to the engine");
+    ::close(listener);
+    if (connection >= 0) ::close(connection);
+    return;
+  }
+  std::string from_engine;
+  const auto pump = [&](const std::function<bool()> &done, int iterations = 300) {
+    for (int iteration = 0; iteration < iterations && !done(); ++iteration) {
+      engine.poll(std::chrono::milliseconds(10));
+      pollfd item{connection, POLLIN, 0};
+      while (::poll(&item, 1, 0) > 0) {
+        char buffer[8192];
+        const auto count = ::recv(connection, buffer, sizeof(buffer), 0);
+        if (count <= 0) break;
+        from_engine.append(buffer, static_cast<std::size_t>(count));
+      }
+    }
+  };
+  const auto send = [&](const std::string &text) { (void)::send(connection, text.data(), text.size(), MSG_NOSIGNAL); };
+  const auto sdp = mcx::make_sdp(call_media(45000), 7);
+  const auto request = [&](const std::string &call, const std::string &method, int cseq, const std::string &to_tag,
+                           const std::string &body, const std::string &extra) {
+    std::string text = method + " sip:uas@127.0.0.1:15077;transport=tcp SIP/2.0\r\n"
+                       "Via: SIP/2.0/TCP 127.0.0.1:15078;branch=z9hG4bK-hold-" + call + method + std::to_string(cseq) +
+                       ";rport\r\nMax-Forwards: 70\r\nFrom: <sip:peer@openmcx.test>;tag=peer1\r\n"
+                       "To: <sip:uas@openmcx.test>" + (to_tag.empty() ? "" : ";tag=" + to_tag) +
+                       "\r\nCall-ID: " + call + "@openmcx.test\r\nCSeq: " + std::to_string(cseq) + " " + method +
+                       "\r\nContact: <sip:peer@127.0.0.1:15078;transport=tcp>\r\n" + extra;
+    if (!body.empty()) text += "Content-Type: application/sdp\r\n";
+    return text + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+  };
+  const auto tag_of = [](const std::string &text) {
+    const auto to = text.find("\r\nTo: ");
+    const auto tag = text.find(";tag=", to);
+    if (to == std::string::npos || tag == std::string::npos) return std::string();
+    return text.substr(tag + 5, text.find_first_of(";\r>", tag + 5) - tag - 5);
+  };
+  const auto ok = [] {
+    mcx::SipResponse answer;
+    answer.status_code = 200;
+    answer.reason = "OK";
+    answer.local_media = call_media(44000);
+    return answer;
+  };
+  const auto invite_ok = [&] { return from_engine.find("CSeq: 1 INVITE") != std::string::npos &&
+                                      from_engine.find("SIP/2.0 200") != std::string::npos; };
+  const auto at = [&](const std::string &what) { return from_engine.find(what); };
+  // The 183 (Session Progress) of automatic commencement (TS 24.281 clause 6.3.2.2.5.2 p1 1)a)), once the dialog is.
+  const auto progress = [&] {
+    pump([&] { return !dialog.empty(); });
+    mcx::SipResponse answer;
+    answer.status_code = 183;
+    answer.reason = "Session Progress";
+    answer.headers = {{"P-Answer-State", "Unconfirmed"}};
+    engine.answer(dialog, answer);
+    pump([&] { return at("SIP/2.0 183") != std::string::npos; });
+  };
+
+  // 2)b): the application's 200 (OK) before the PRACK.
+  send(request("hold-1", "INVITE", 1, "", sdp, "Require: 100rel\r\nSupported: timer\r\n"));
+  progress();
+  const auto provisional = from_engine.substr(std::min(at("SIP/2.0 183"), from_engine.size()));
+  check(provisional.find("Require: 100rel") != std::string::npos && provisional.find("RSeq: 1") != std::string::npos,
+        "an INVITE requiring 100rel: the 183 is reliable (Require 100rel, RSeq 1)");
+  const auto tag = tag_of(provisional);
+  engine.answer(dialog, ok());
+  pump(invite_ok, 50);
+  check(!invite_ok(), "the 200 (OK) to the INVITE waits for the PRACK of the reliable 183 (6.3.2.2.5.2 p3 2)b))");
+  from_engine.clear();
+  send(request("hold-1", "PRACK", 2, tag, "", "RAck: 1 1 INVITE\r\n"));
+  pump(invite_ok);
+  const auto prack_ok = at("CSeq: 2 PRACK");
+  const auto final_ok = at("CSeq: 1 INVITE");
+  check(prack_ok != std::string::npos && final_ok != std::string::npos && prack_ok < final_ok,
+        "on the PRACK: its 200 (OK) first, then the held 200 (OK) to the INVITE");
+  check(at("m=audio 44000") != std::string::npos, "the held 200 (OK) carries the SDP answer");
+  send(request("hold-1", "ACK", 1, tag, "", ""));
+  pump([] { return false; }, 10);
+
+  // 2)a): the PRACK before the application's 200 (OK): the 200 (OK) goes at once.
+  from_engine.clear();
+  dialog.clear();
+  send(request("hold-2", "INVITE", 1, "", sdp, "Require: 100rel\r\n"));
+  progress();
+  const auto tag2 = tag_of(from_engine.substr(std::min(at("SIP/2.0 183"), from_engine.size())));
+  send(request("hold-2", "PRACK", 2, tag2, "", "RAck: 1 1 INVITE\r\n"));
+  pump([&] { return at("CSeq: 2 PRACK") != std::string::npos; });
+  from_engine.clear();
+  engine.answer(dialog, ok());
+  pump(invite_ok, 50);
+  check(invite_ok(), "the PRACK already answered: the 200 (OK) to the INVITE goes at once (6.3.2.2.5.2 p3 2)a))");
+  send(request("hold-2", "ACK", 1, tag2, "", ""));
+  pump([] { return false; }, 10);
+
+  // A failure answer is not held, and drops the held 200 (OK).
+  from_engine.clear();
+  dialog.clear();
+  send(request("hold-3", "INVITE", 1, "", sdp, "Require: 100rel\r\n"));
+  progress();
+  const auto dialog3 = dialog;
+  engine.answer(dialog3, ok());
+  mcx::SipResponse busy;
+  busy.status_code = 486;
+  busy.reason = "Busy Here";
+  engine.answer(dialog3, busy);
+  pump([&] { return at("SIP/2.0 486") != std::string::npos; }, 50);
+  check(at("SIP/2.0 486") != std::string::npos && at("SIP/2.0 200") == std::string::npos,
+        "a 486 before the PRACK goes at once, the held 200 (OK) never");
+  ::close(connection);
+  ::close(listener);
+  engine.stop();
+}
+
+//------------------------------------------------------------------------------
+// TBF-9: every provisional response to the initial INVITE reaches the INVITE's handler, in order, not only the first
+// (TS 24.281 and TS 24.379 clause 6.3.2.2.6.2 p3: the terminating participating function forwards each 183 (Session
+// Progress); clause 9.2.1.5.1 p3 2) (TS 24.379 clause 10.1.1.5.1): the non-controlling function caches each;
+// clause 6.3.3.2.3.2 step 7: their Warning header fields reach the 200 (OK)). A plain TCP peer answers the engine's
+// INVITE 180, a reliable 183 with a Warning, that 183 again (a retransmission: RFC 3262 section 4, discarded and not
+// acknowledged again), an unreliable 183 with another Warning, then 200 (OK).
+void test_every_provisional_reaches_handler() {
+  const int listener = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  {
+    const int yes = 1;
+    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_port = htons(15082);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool ok = listener >= 0 && ::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) == 0 &&
+                    ::listen(listener, 4) == 0;
+    check(ok, "peer listener on 127.0.0.1:15082");
+    if (!ok) {
+      if (listener >= 0) ::close(listener);
+      return;
+    }
+  }
+  mcx::SipConfig config;
+  config.listen_address = "127.0.0.1";
+  config.advertise_address = "127.0.0.1";
+  config.listen_port = 15081;
+  config.core_uri = "sip:127.0.0.1:15082;transport=tcp";
+  config.identity = "sip:uac@openmcx.test";
+  config.tls.enabled = false;
+  config.tls.ca_file.clear();
+  config.tls.cert_file.clear();
+  config.tls.key_file.clear();
+  mcx::SipCallbacks callbacks;
+  callbacks.on_request = [](const mcx::SipMessage &) {
+    mcx::SipResponse response;
+    response.status_code = 200;
+    return response;
+  };
+  mcx::SipEngine engine(config, callbacks);
+  engine.start();
+  std::vector<int> statuses;
+  std::vector<std::string> warnings;
+  const auto dialog = engine.invite(
+      "sip:uas@127.0.0.1:15082;transport=tcp", call_media(46000), {},
+      [&](const mcx::SipResponse &response) {
+        statuses.push_back(response.status_code);
+        for (const auto &header : response.headers)
+          if (header.name == "Warning") warnings.push_back(header.value);
+      },
+      {{"Supported", "100rel"}});
+  int connection = -1;
+  std::string from_engine;
+  const auto pump = [&](const std::function<bool()> &done, int iterations = 300) {
+    for (int iteration = 0; iteration < iterations && !done(); ++iteration) {
+      engine.poll(std::chrono::milliseconds(10));
+      if (connection < 0) {
+        pollfd waiting{listener, POLLIN, 0};
+        if (::poll(&waiting, 1, 0) > 0) connection = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+        continue;
+      }
+      pollfd item{connection, POLLIN, 0};
+      while (::poll(&item, 1, 0) > 0) {
+        char buffer[8192];
+        const auto count = ::recv(connection, buffer, sizeof(buffer), 0);
+        if (count <= 0) break;
+        from_engine.append(buffer, static_cast<std::size_t>(count));
+      }
+    }
+  };
+  const auto has = [&](const std::string &what) { return from_engine.find(what) != std::string::npos; };
+  pump([&] { return has("\r\n\r\n") && has("INVITE sip:"); });
+  check(has("INVITE sip:"), "the engine's INVITE reaches the peer");
+  if (!has("INVITE sip:") || connection < 0) {
+    if (connection >= 0) ::close(connection);
+    ::close(listener);
+    engine.stop();
+    return;
+  }
+  const auto invite = from_engine.substr(from_engine.find("INVITE sip:"));
+  // The INVITE's Via, From, To, Call-ID and CSeq lines, copied into each response (RFC 3261 section 8.2.6.2).
+  std::string copied;
+  for (const char *name : {"Via:", "From:", "Call-ID:", "CSeq:"}) {
+    std::size_t at = 0;
+    while ((at = invite.find(std::string("\r\n") + name, at)) != std::string::npos &&
+           at < invite.find("\r\n\r\n")) {
+      const auto end = invite.find("\r\n", at + 2);
+      copied += invite.substr(at + 2, end - at - 2) + "\r\n";
+      at = end;
+    }
+  }
+  std::string to_line;
+  if (const auto at = invite.find("\r\nTo:"); at != std::string::npos)
+    to_line = invite.substr(at + 2, invite.find("\r\n", at + 2) - at - 2) + ";tag=uas1\r\n";
+  const auto send = [&](const std::string &status, const std::string &extra, const std::string &body = {}) {
+    std::string text = "SIP/2.0 " + status + "\r\n" + copied + to_line +
+                       "Contact: <sip:uas@127.0.0.1:15082;transport=tcp>\r\n" + extra;
+    if (!body.empty()) text += "Content-Type: application/sdp\r\n";
+    text += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    (void)::send(connection, text.data(), text.size(), MSG_NOSIGNAL);
+  };
+  const auto reliable = "Require: 100rel\r\nRSeq: 1\r\nWarning: 399 uas \"199 first-183\"\r\n";
+  send("180 Ringing", "");
+  pump([&] { return statuses.size() >= 1; });
+  send("183 Session Progress", reliable);
+  pump([&] { return has("RAck: 1 "); });
+  send("183 Session Progress", reliable); // its retransmission
+  send("183 Session Progress", "Warning: 399 uas \"199 second-183\"\r\n");
+  pump([&] { return statuses.size() >= 3; });
+  pump([] { return false; }, 20);
+  send("200 OK", "", mcx::make_sdp(call_media(47000), 9));
+  pump([&] { return !statuses.empty() && statuses.back() == 200; });
+  const auto prack_count = [&] {
+    std::size_t count = 0;
+    for (std::size_t at = 0; (at = from_engine.find("RAck: 1 ", at)) != std::string::npos; ++at) ++count;
+    return count;
+  }();
+  check(statuses == std::vector<int>{180, 183, 183, 200},
+        "the handler gets 180, the reliable 183, the later 183 and 200, each once: " + std::to_string(statuses.size()));
+  check(warnings.size() == 2 && warnings.front().find("first-183") != std::string::npos &&
+            warnings.back().find("second-183") != std::string::npos,
+        "both Warning header fields reach the handler, in order");
+  check(prack_count == 1, "the reliable 183 is acknowledged once, its retransmission discarded: " +
+                              std::to_string(prack_count));
+  check(engine.dialog_active(dialog), "the dialog is confirmed by the 200 (OK)");
+  ::close(connection);
+  ::close(listener);
+  engine.stop();
+}
+
+//------------------------------------------------------------------------------
+// SipConfig::asserted_identity (TS 24.281 clauses 6.3.2.2.8.1 p1 3), 11.2.2.1 p2 1)a) and the like): a server asserts
+// its PSI on the requests and responses it sends; a P-Asserted-Identity the application names is kept alone; ACK,
+// CANCEL and REGISTER get none; a client (no identity configured) adds none.
+void test_asserted_identity() {
+  mcx::SipConfig rules;
+  rules.asserted_identity = "<sip:mcvideo-psi@openmcx.test>";
+  check(mcx::asserts_identity(rules, "MESSAGE", {}) && mcx::asserts_identity(rules, "BYE", {{"Reason", "x"}}) &&
+            mcx::asserts_identity(rules, "NOTIFY", {}),
+        "a server's MESSAGE, BYE and NOTIFY assert its PSI");
+  check(!mcx::asserts_identity(rules, "ACK", {}) && !mcx::asserts_identity(rules, "CANCEL", {}) &&
+            !mcx::asserts_identity(rules, "REGISTER", {}),
+        "no asserted identity on ACK, CANCEL and REGISTER");
+  check(!mcx::asserts_identity(rules, "MESSAGE", {{"p-asserted-identity", "<sip:user@openmcx.test>"}}),
+        "the application's P-Asserted-Identity is kept");
+  check(!mcx::asserts_identity(mcx::SipConfig{}, "MESSAGE", {}), "a client asserts nothing");
+
+  mcx::SipConfig config;
+  config.listen_address = "127.0.0.1";
+  config.advertise_address = "127.0.0.1";
+  config.listen_port = 15074;
+  config.core_uri = "sip:127.0.0.1:15074;transport=tcp";
+  config.identity = "sip:mcvideo-psi@openmcx.test";
+  config.asserted_identity = "<sip:mcvideo-psi@openmcx.test>";
+  config.tls.enabled = false;
+  config.tls.ca_file.clear();
+  config.tls.cert_file.clear();
+  config.tls.key_file.clear();
+  std::vector<std::vector<mcx::SipHeader>> received;
+  mcx::SipCallbacks callbacks;
+  callbacks.on_request = [&received](const mcx::SipMessage &message) {
+    received.push_back(message.headers);
+    mcx::SipResponse response;
+    response.status_code = 200;
+    return response;
+  };
+  std::vector<std::vector<mcx::SipHeader>> answers;
+  mcx::SipEngine engine(config, callbacks);
+  engine.start();
+  const auto answered = [&answers](const mcx::SipResponse &response) {
+    if (response.status_code >= 200) answers.push_back(response.headers);
+  };
+  engine.request("MESSAGE", "sip:mcvideo-psi@127.0.0.1:15074;transport=tcp", "text/plain", "one", {}, answered);
+  engine.request("MESSAGE", "sip:mcvideo-psi@127.0.0.1:15074;transport=tcp", "text/plain", "two",
+                 {{"P-Asserted-Identity", "<sip:user@openmcx.test>"}}, answered);
+  for (int iteration = 0; iteration < 300 && answers.size() < 2; ++iteration)
+    engine.poll(std::chrono::milliseconds(10));
+  const auto count = [](const std::vector<mcx::SipHeader> &headers) {
+    return std::count_if(headers.begin(), headers.end(),
+                         [](const mcx::SipHeader &header) { return header.name == "P-Asserted-Identity"; });
+  };
+  check(received.size() == 2 && answers.size() == 2, "both MESSAGEs reach the engine and are answered");
+  if (received.size() == 2 && answers.size() == 2) {
+    check(mcx::get_header(received[0], "P-Asserted-Identity") == "<sip:mcvideo-psi@openmcx.test>" &&
+              count(received[0]) == 1,
+          "a server's MESSAGE asserts its PSI");
+    check(mcx::get_header(received[1], "P-Asserted-Identity") == "<sip:user@openmcx.test>" && count(received[1]) == 1,
+          "a MESSAGE naming its own P-Asserted-Identity keeps it alone");
+    check(mcx::get_header(answers[0], "P-Asserted-Identity") == "<sip:mcvideo-psi@openmcx.test>" &&
+              count(answers[0]) == 1,
+          "the 200 (OK) to a MESSAGE asserts the server's PSI");
+  }
+}
+
+//------------------------------------------------------------------------------
 // Runs one role of a multi-process test (OPENMCX_SIP_TEST_ROLE) or the single-process tests.
 int main() {
   // The SIP message log of both processes (src/sip/lifecycle.cpp), for a failing exchange.
@@ -1473,6 +2217,11 @@ int main() {
   test_native_mutual_tls_request_callbacks_when_configured();
   test_request_on_wire_at_return();
   test_sip_message_log();
+  test_reliable_provisional_and_early_update();
+  test_reliable_provisional_holds_2xx();
+  test_every_provisional_reaches_handler();
+  test_deferred_bye_and_uas_refresher();
+  test_asserted_identity();
   if (failures != 0) {
     return 1;
   }

@@ -162,8 +162,10 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   // The pushing client asks to transmit in its offer (TS 24.581 clause 6.2.1), granted once
   // the call is up; for a pull only the server sends video.
   leg->local.implicit_request = push && message.remote_media->implicit_request;
-  // The pulling participant receives once told of the server's transmission (initial_service_state).
-  if (!push && !session->no_media_control) leg->receiving = false;
+  // The request is processed once the leg is active (initial_service_state), as for a call's originator.
+  if (push) accept_implicit_floor_request(*leg, *message.remote_media, true);
+  // The pulling participant receives once told of the server's transmission (initial_service_state, the reception
+  // control of reception.cpp).
   leg->local.direction = push ? "recvonly" : "sendonly";
   response.status_code = 200;
   response.local_media = leg->local;
@@ -200,13 +202,14 @@ void McvideoServer::send_push_url(const std::shared_ptr<Session> &session, const
 // TS 24.281 clause 12.2.3.2.5 step 2: the recording is sent as it was received, paced by its offsets.
 void McvideoServer::stream_tick(const std::shared_ptr<Session> &session, std::uint64_t now) {
   Leg *leg = nullptr;
+  // TS 24.581 6.3.4.6.2 p2 1.: nothing to a leg whose release this server started (eligible, receiving).
   for (auto &candidate : session_legs(*session))
-    if (candidate->active && eligible(*candidate)) leg = candidate.get();
+    if (candidate->active && eligible(*candidate, true)) leg = candidate.get();
   if (!leg || !leg->video || !leg->remote || !leg->remote->video) return;
   // TS 24.581 clauses 6.3.7.3.3 and 6.3.7.3.4: with transmission control, media goes to a participant permitted to
   // receive (automatic reception, or its Receive Media Request accepted); it would discard any sent earlier
   // (clause 6.2.5.1), the first picture with it.
-  if (!session->no_media_control && !leg->receiving) return;
+  if (session->playback.empty() || !forwards_video(*leg, session->playback.front().second.ssrc)) return;
   if (!session->playback_start) session->playback_start = now;
   while (session->playback_next < session->playback.size() &&
          session->playback[session->playback_next].first <= now - session->playback_start) {

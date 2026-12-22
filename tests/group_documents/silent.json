@@ -2,5 +2,6 @@
   "id": "sip:other@mcx.test",
   "members": [],
   "protect_media": true,
-  "protect_floor": true
+  "protect_floor": true,
+  "no_maximum_duration": true
 }

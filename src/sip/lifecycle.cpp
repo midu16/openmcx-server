@@ -393,6 +393,20 @@ void SipEngine::Impl::fire(Timer timer, const std::string &key) {
       end_dialog(key, {}, {}, {});
     }
     break;
+  case Timer::prack_retransmit:
+    if (const auto found = dialogs.find(key); found != dialogs.end() && !found->second->prack_text.empty()) {
+      auto &dialog = *found->second;
+      // RFC 3262 section 3: the reliable provisional response again, the interval doubling.
+      const resip::Data wire(dialog.prack_text);
+      if (std::unique_ptr<resip::SipMessage> again(resip::SipMessage::make(wire, false)); again)
+        stack->send(std::move(again), &user);
+      dialog.prack_interval *= 2;
+      schedule(Timer::prack_retransmit, dialog.prack_interval, key);
+    }
+    break;
+  case Timer::prack_timeout:
+    prack_timed_out(key);
+    break;
   case Timer::session_refresh:
     refresh_session(key);
     break;

@@ -102,7 +102,7 @@ void McpttServer::grant_implicit_in_answer(const std::shared_ptr<Leg> &leg, cons
   leg->implicit_floor = false;
   leg->granted_by_answer = true;
   floor_request(*leg, session, arbitrator, 0, true);
-  if (arbitrator.owner() != leg->user) {
+  if (!arbitrator.is_talker(leg->user)) {
     leg->granted_by_answer = false;
     leg->implicit_floor = true;
     return;

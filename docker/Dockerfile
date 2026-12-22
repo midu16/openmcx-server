@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 #
 # OpenMCS Licence Information : AGPL-3.0-or-later
 #
@@ -21,6 +22,14 @@ ARG UBUNTU=24.04
 #------------------------------------------------------------------------------
 # Build: Go services and tests, C++ programs and unit tests; stripped copies in /install/stripped.
 FROM ${DEV_IMAGE} AS build
+ARG UBUNTU
+# The C++ compile goes through ccache, its cache in a BuildKit cache mount kept between builds (docs/BUILD.md): a
+# change recompiles only the sources it touches. ccache keys on the preprocessed content, so the builds of different
+# trees or branches share the cache safely.
+COPY docker/packages /usr/local/bin/packages
+RUN apt-get update && apt-get install -y --no-install-recommends $(packages "$UBUNTU" build-cache) \
+    && rm -rf /var/lib/apt/lists/*
+ENV CCACHE_DIR=/ccache CCACHE_MAXSIZE=5G CCACHE_COMPILERCHECK=content
 COPY services /services
 RUN cd /services && go test ./... && go build -trimpath -o /install/bin/mcx-common ./cmd/mcx-common \
     && go build -trimpath -o /install/bin/mcx-http-proxy ./cmd/mcx-http-proxy
@@ -29,8 +38,11 @@ COPY dependencies/hostap /src/dependencies/hostap
 COPY include /src/include
 COPY src /src/src
 COPY tests /src/tests
-RUN cmake -S /src -B /build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+RUN --mount=type=cache,id=openmcx-ccache,target=/ccache \
+    cmake -S /src -B /build -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
     && cmake --build /build -j4 \
+    && (ccache --show-stats --verbose | grep -E 'Hits|Misses' || true) \
     && ctest --test-dir /build --output-on-failure -E diameter_sctp \
     && cmake --install /build --prefix /install \
     && mkdir -p /install/stripped \

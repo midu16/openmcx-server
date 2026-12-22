@@ -509,6 +509,20 @@ bool is_protected(std::string_view xml) {
   }
 }
 
+//------------------------------------------------------------------------------
+// TS 24.379 clause 6.6.2.4.1 for named elements: whether each one present has its content confidentiality protected
+// (an <EncryptedData> child).
+std::map<std::string, bool> element_protection(std::string_view xml, const std::set<std::string> &names) {
+  std::map<std::string, bool> out;
+  Doc doc(xml);
+  each_element(xmlDocGetRootElement(doc.doc), [&](xmlNodePtr element) {
+    if (!names.contains(name_of(element))) return false;
+    out[name_of(element)] = child(element, "EncryptedData", xenc) != nullptr;
+    return true;
+  });
+  return out;
+}
+
 // ---- Integrity (TS 33.180 clause 9.3.5; TS 24.379 clause 6.6.3; TS 24.282 clause 6.5.3) ----
 namespace {
 constexpr const char *c14n_10 = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";
@@ -908,6 +922,9 @@ const Profile &signalling_profile(std::string_view info_prefix) {
                               "mcptt-called-party-id", "mcptt-calling-group-id", "mcptt-client-id", "originated-by",
                               "associated-group-id", "location-of-functional-alias-URI", "emergency-ind", "alert-ind",
                               "imminentperil-ind",
+                              // TS 24.379 clause 4.8 lists the functional alias among the sensitive application data
+                              // (clauses 6.6.2.3.2 step 2) and 6.6.2.5 step 2) b)).
+                              "functional-alias-URI", "called-functional-alias-URI",
                               // TS 24.379 annex F.3: the location reported.
                               "CurrentServingEcgi", "NeighbouringEcgi", "MbmsSaId", "MbsfnArea", "CL_5GMbsfsaArea",
                               "CurrentServingNcgi", "CL_NeighbouringNcgi", "CL_BearingAndSpeed", "longitude",
@@ -921,6 +938,7 @@ const Profile &signalling_profile(std::string_view info_prefix) {
     Profile out{{}, mcptt.uri_attributes};
     for (const auto &element : mcptt.elements)
       out.elements.insert(element.starts_with("mcptt-") ? "mcvideo-" + element.substr(6) : element);
+    // TS 24.281 clause 4.8 lists the functional alias too (<functional-alias-URI>, <called-functional-alias-URI>).
     return out;
   }();
   if (info_prefix == "mcptt") return mcptt;

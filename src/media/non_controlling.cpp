@@ -220,16 +220,18 @@ FloorRequestBody parse_transmission_request(std::string_view xml) {
 NonControllingRelay::NonControllingRelay(std::uint32_t (*reference_source)()) : reference_source_(reference_source) {}
 
 //------------------------------------------------------------------------------
-// TS 24.380 clauses 6.5.2.2 step 2 and 6.5.2.3.2 step 3: a temporary identifier not in use, the negotiated
-// queueing, the participant type and privacy, and the participant interface's first state.
+// TS 24.380 clauses 6.5.2.2 step 2 and 6.5.2.3.2 step 3 (TS 24.581 the same): a temporary identifier not in use, the
+// negotiated queueing and priority (step 2c / 3c), the participant type and privacy, and the participant interface's
+// first state.
 void NonControllingRelay::add(const std::string &client, bool queueing, std::string participant_type, bool privacy,
-                              bool permitted, std::uint16_t sequence) {
+                              bool permitted, std::uint16_t sequence, std::optional<std::uint8_t> priority) {
   if (participants_.contains(client)) return;
   Participant participant;
   std::string ignored;
   do participant.reference = reference_source_();
   while (by_reference(participant.reference, ignored));
   participant.queueing = queueing;
+  participant.priority = priority;
   participant.privacy = privacy;
   participant.participant_type = participant_type.empty() ? "unknown" : std::move(participant_type);
   participant.state = permitted ? State::HasPermission : State::NoPermission;
@@ -238,7 +240,24 @@ void NonControllingRelay::add(const std::string &client, bool queueing, std::str
 }
 
 //------------------------------------------------------------------------------
+// Helper: the client's negotiated "mc_priority" (TS 24.380 and TS 24.581 clause 6.5.2.2 step 2c).
+std::optional<std::uint8_t> NonControllingRelay::negotiated_priority(const std::string &client) const {
+  const auto found = participants_.find(client);
+  return found == participants_.end() ? std::nullopt : found->second.priority;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.380 clause 6.5.3: the client's state machine is released, and its request leaves the passive queue.
+void NonControllingRelay::release_step1(const std::string &client) {
+  const auto found = participants_.find(client);
+  if (found == participants_.end()) return;
+  found->second.state = State::Releasing;
+  found->second.expected_acks.clear();
+  found->second.release_expected = false;
+  std::erase(passive_queue_, client);
+}
+
+//------------------------------------------------------------------------------
 void NonControllingRelay::remove(const std::string &client) {
   participants_.erase(client);
   std::erase(passive_queue_, client);
@@ -288,6 +307,9 @@ void NonControllingFloor::sequence(Participant &participant, FloorPacket &packet
 }
 
 //------------------------------------------------------------------------------
+// TS 24.380 clauses 6.5.4.14, 6.5.4.15, 6.5.5.2.1 and 6.5.5.6.2: once a client's session is released nothing more
+// goes to it ('P: Releasing', then 'Start-stop'); clauses 6.5.5.4.4, 6.5.5.4.6 and 6.5.5.4.7: in 'P: has
+// permission' Floor Ack, Floor Taken and Floor Revoke are passed on as in 'P: has no permission'.
 // Helper: a message to a client through its floor participant interface: the expected Floor Ack is recorded
 // (clauses 6.5.5.3.2 step 2 and the like) and the state follows the message (clauses 6.5.5.3.5 step 3, 6.5.5.4.5
 // step 3 and 6.5.5.4.6 step 3).
@@ -296,12 +318,17 @@ void NonControllingFloor::deliver(Output &out, const std::string &client, Partic
   if (participant.state == State::Releasing) return; // clause 6.5.5.5.3 step 1
   sequence(participant, packet);
   if (packet.ack_required && acknowledgeable(packet.type)) participant.expected_acks.insert(static_cast<int>(packet.type));
+  const auto *indicator = field_of(packet, FloorFieldId::FloorIndicator);
+  // TS 24.380 clause 6.3.6 (G-bit, Dual floor): the client sending media keeps doing so while another overrides it
+  // without revoke, and once that override ends (as clauses 6.3.5.5.9 and 6.3.5.5.4 step 1 at the controlling
+  // function).
+  const bool dual = indicator && (read_floor_indicator(*indicator) & 0x0200);
   if (packet.type == FloorType::Granted) participant.state = State::HasPermission;
-  if (packet.type == FloorType::Idle) participant.state = State::NoPermission;
+  if (packet.type == FloorType::Idle && !(dual && participant.state == State::HasPermission))
+    participant.state = State::NoPermission;
   if (packet.type == FloorType::Taken) {
-    const auto *indicator = field_of(packet, FloorFieldId::FloorIndicator);
     const bool multi_talker = indicator && (read_floor_indicator(*indicator) & 0x0080);
-    if (!multi_talker) participant.state = State::NoPermission;
+    if (!multi_talker && !dual) participant.state = State::NoPermission;
   }
   packet.ssrc = 0;
   out.downstream.emplace_back(client, std::move(packet));
@@ -401,7 +428,11 @@ NonControllingFloor::Output NonControllingFloor::from_controlling(const FloorPac
     if (!participant) return out;
     switch (packet.type) {
     case FloorType::Granted: {
-      // Clause 6.5.4.6: Floor Granted to the client, Floor Taken to every other client.
+      // Clause 6.5.4.6: Floor Granted to the client, Floor Taken to every other client (step 2; all of them listen
+      // to the overriding client of a dual floor, step 2c); with the G-bit its SSRC is stored (step 1b).
+      if (const auto *indicator = field_of(packet, FloorFieldId::FloorIndicator);
+          indicator && (read_floor_indicator(*indicator) & 0x0200))
+        if (const auto *ssrc = field_of(packet, FloorFieldId::AudioSsrc)) dual_ssrc_ = read_audio_ssrc(*ssrc);
       deliver(out, client, *participant, packet);
       std::erase(passive_queue_, client);
       FloorPacket taken{FloorType::Taken, false, 0, {}};
@@ -435,19 +466,41 @@ NonControllingFloor::Output NonControllingFloor::from_controlling(const FloorPac
   }
   switch (packet.type) {
   case FloorType::Idle:
-    // Clause 6.5.4.8 step 2: to every client, without acknowledgement; the passive queue is emptied (step 3).
+    // Clause 6.5.4.8 step 2: to every client, without acknowledgement (with the G-bit: to those listening to the
+    // overriding client, all of them, and the stored dual floor SSRC discarded, step 2b ii); the passive queue is
+    // emptied (step 3).
     packet.ack_required = false;
+    if (const auto *indicator = field_of(packet, FloorFieldId::FloorIndicator);
+        indicator && (read_floor_indicator(*indicator) & 0x0200))
+      dual_ssrc_.reset();
     for (auto &[client, participant] : participants_) deliver(out, client, participant, packet);
     floor_ack(out, received);
     passive_queue_.clear();
     last_state_ = packet;
     break;
   case FloorType::Taken:
-    // Clause 6.5.4.9 step 2: to every client, without acknowledgement.
+    // Clause 6.5.4.9 step 2: to every client, without acknowledgement; with the G-bit the SSRC of the granted
+    // participant is stored as the dual floor's (step 2b), and the message goes to those listening to the overriding
+    // client: all of them (step 2d ii).
     packet.ack_required = false;
+    if (const auto *indicator = field_of(packet, FloorFieldId::FloorIndicator);
+        indicator && (read_floor_indicator(*indicator) & 0x0200))
+      if (const auto *ssrc = field_of(packet, FloorFieldId::AudioSsrc)) dual_ssrc_ = read_audio_ssrc(*ssrc);
     for (auto &[client, participant] : participants_) deliver(out, client, participant, packet);
     floor_ack(out, received);
     last_state_ = packet;
+    break;
+  case FloorType::ReleaseMultiTalker:
+    // Clauses 6.5.5.3.12 and 6.5.5.4.9 (a multi-talker talker gone, the message for every client, like the Floor
+    // Taken of clause 6.5.4.9): to every client but the one named, in 'P: has no permission' or 'P: has permission'
+    // alike, the state kept; no acknowledgement.
+    packet.ack_required = false;
+    {
+      const auto *user = field_of(packet, FloorFieldId::UserId);
+      const auto released = user ? read_user_id(*user) : std::string{};
+      for (auto &[client, participant] : participants_)
+        if (client != released) deliver(out, client, participant, packet);
+    }
     break;
   default: break; // no procedure without a Track Info field
   }

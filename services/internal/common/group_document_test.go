@@ -469,3 +469,55 @@ func TestGroupDocumentUnknownElements(test *testing.T) {
 		}
 	}
 }
+
+// ------------------------------------------------------------------------------
+// TS 24.379 and TS 24.281 clause 6.3.3.5.1 with TS 24.481 clauses 7.2.7 and 7.2.8: the GMS writes the maximum
+// duration of a prearranged group (the call_policy's, else one hour) and of a chat group only when its call_policy
+// sets one (without the element the controlling function starts no TNG3); <mcvideo-on-network-maximum-duration> of an
+// MCVideo group likewise from the MCVideo call_policy.
+func TestGroupDocumentMaximumDuration(test *testing.T) {
+	video := func(policy map[string]interface{}) *GroupMCVideo {
+		return &GroupMCVideo{Members: []string{"sip:a.v@mcx.test"}, CallPolicy: policy}
+	}
+	for _, tc := range []struct {
+		name    string
+		group   Group
+		want    []string
+		without []string
+	}{
+		{"prearranged", Group{MCVideo: video(nil)},
+			[]string{">PT3600S</on-network-maximum-duration>", ">PT3600S</mcvideo-on-network-maximum-duration>"}, nil},
+		{"prearranged with durations", Group{CallPolicy: map[string]interface{}{"maximum_duration_ms": 60000.0},
+			MCVideo: video(map[string]interface{}{"maximum_duration_ms": 8000.0})},
+			[]string{">PT60S</on-network-maximum-duration>", ">PT8S</mcvideo-on-network-maximum-duration>"}, nil},
+		{"chat", Group{Type: "chat", MCVideo: video(nil)}, nil,
+			[]string{"on-network-maximum-duration"}},
+		{"chat with durations", Group{Type: "chat", CallPolicy: map[string]interface{}{"maximum_duration_ms": 30000.0},
+			MCVideo: video(map[string]interface{}{"maximum_duration_ms": 20000.0})},
+			[]string{">PT30S</on-network-maximum-duration>", ">PT20S</mcvideo-on-network-maximum-duration>"}, nil},
+		{"MCPTT only", Group{}, []string{">PT3600S</on-network-maximum-duration>"},
+			[]string{"mcvideo-on-network-maximum-duration"}},
+	} {
+		tc.group.ID, tc.group.Members = "sip:ops@mcx.test", []string{"sip:a@mcx.test"}
+		raw, err := (Config{}).groupDocument(tc.group, true)
+		if err != nil {
+			test.Fatal(err)
+		}
+		if err := groupDocumentSchema.validate(raw); err != nil {
+			test.Fatalf("%s: %v\n%s", tc.name, err, raw)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(string(raw), want) {
+				test.Errorf("%s lacks %s:\n%s", tc.name, want, raw)
+			}
+		}
+		for _, absent := range tc.without {
+			if strings.Contains(string(raw), absent) {
+				test.Errorf("%s has %s:\n%s", tc.name, absent, raw)
+			}
+		}
+		if back, err := parseGroupDocument(raw); err != nil || !reflect.DeepEqual(back, tc.group) {
+			test.Errorf("%s round trip %v\n%#v\n%#v", tc.name, err, tc.group, back)
+		}
+	}
+}

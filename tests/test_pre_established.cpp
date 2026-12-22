@@ -313,8 +313,145 @@ static void Clause_8_3_3_10_KeyMgmtText() {
   expect(refused, "text that is not base64 refused");
 }
 
+//------------------------------------------------------------------------------
+// Helper: a server with T55 and T56 of 100 ms, C55 of 3 and C56 of 2. A timer runs when a message is resent on its
+// expiry; a counter counts the transmissions, so "initialised to 1" means exactly C - 1 retransmissions before the
+// expiry with the counter at its limit.
+static mcx::PreEstablishedServer short_timers() {
+  return mcx::PreEstablishedServer(0x55, {.t55_ms = 100, .t56_ms = 100, .c55 = 3, .c56 = 2});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 9.3.2 state by state ('Start-stop', 'G: Pre-established session not in use', 'G: Pre-established
+// session in use', 'G: Call releasing'), each transition with the timers and counters it sets or stops.
+static void Clause_9_3_2_ServerStates() {
+  // 'Start-stop' to 'not in use' on the session's creation, back to 'Start-stop' on its release.
+  {
+    auto server = short_timers();
+    expect(server.state() == PreEstablishedServerState::StartStop, "created in 'Start-stop'");
+    server.started();
+    // TS 24.380 9.3.2.2.2 p1 2.
+    expect(server.state() == PreEstablishedServerState::NotInUse, "'G: Pre-established session not in use'");
+    server.stopped();
+    // TS 24.380 9.3.2.3.4 p1 2.
+    expect(server.state() == PreEstablishedServerState::StartStop && server.tick(100000).empty(),
+           "released while not in use: 'Start-stop', no timer");
+  }
+  // A call while not in use (clause 9.3.2.3.3, the controlling function's INVITE; clause 9.3.2.3.5, the 200 (OK) to
+  // the session's re-INVITE of a manually answered call): the same Connect, T55, C55 = 1.
+  {
+    auto server = short_timers();
+    server.started();
+    const auto sent = server.connect(
+        mcx::make_terminating_connect("sip:c@x", "prearranged", "sip:g@x", "sip:alice@x", false), 1000);
+    expect(sent.type == PreEstablishedMessageType::Connect, "Connect sent");
+    // TS 24.380 9.3.2.3.3 p1 5. TS 24.380 9.3.2.3.5 p1 5.
+    expect(server.state() == PreEstablishedServerState::InUse, "'G: Pre-established session in use'");
+    // TS 24.380 9.3.2.3.3 p1 2. TS 24.380 9.3.2.3.5 p1 2.
+    expect(server.tick(1099).empty() && server.tick(1100).size() == 1, "T55 started with the Connect");
+    // TS 24.380 9.3.2.3.3 p1 3. TS 24.380 9.3.2.3.5 p1 3.
+    expect(server.tick(1200).size() == 1 && server.tick(1300).empty(), "C55 initialised to 1: 3 Connects in all");
+    expect(server.take_events() == std::vector{PreEstablishedServerEvent::ConnectExpired}, "C55 reached");
+    // TS 24.380 9.3.2.4.9 p1 3.
+    expect(server.state() == PreEstablishedServerState::NotInUse, "C55 reached: not in use");
+  }
+  // An originating call: REFER (clause 9.3.2.3.2), then the 200 (OK) Connect (clause 9.3.2.4.10).
+  {
+    auto server = short_timers();
+    server.started();
+    server.refer_received();
+    // TS 24.380 9.3.2.3.2 p1 2.
+    expect(server.state() == PreEstablishedServerState::InUse, "REFER: in use");
+    expect(server.tick(100000).empty(), "no T55 before the 200 (OK)");
+    (void)server.connect(mcx::make_originating_connect("sip:c@x", "prearranged", "", "", ""), 200000);
+    // TS 24.380 9.3.2.4.10 p1 2. (C55 was not counted before the 200 (OK): its increment makes it 1.)
+    expect(server.tick(200099).empty() && server.tick(200100).size() == 1, "T55 started on the 200 (OK)");
+    // TS 24.380 9.3.2.4.8 p1 2. TS 24.380 9.3.2.4.8 p1 3. TS 24.380 9.3.2.4.10 p1 3.
+    expect(server.tick(200199).empty() && server.tick(200200).size() == 1, "T55 restarted, C55 incremented");
+    expect(server.tick(200300).empty() && server.state() == PreEstablishedServerState::NotInUse,
+           "third expiry: C55 at its limit of 3");
+  }
+  // 'in use' → the client leaves keeping the session (clause 9.3.2.4.4): T55 stopped, not in use.
+  {
+    auto server = short_timers();
+    server.started();
+    server.refer_received();
+    (void)server.connect(group_connect(), 0);
+    server.client_released();
+    // TS 24.380 9.3.2.4.4 p1 3. TS 24.380 9.3.2.4.4 p1 4.
+    expect(server.state() == PreEstablishedServerState::NotInUse && server.tick(100000).empty(),
+           "client left: T55 stopped, not in use");
+  }
+  // 'in use' → the client's Acknowledge (clause 9.3.2.4.7): T55 stopped.
+  {
+    auto server = short_timers();
+    server.started();
+    (void)server.connect(group_connect(), 0);
+    PreEstablishedMessage ack;
+    ack.type = PreEstablishedMessageType::Acknowledge;
+    ack.reason_code = PreEstablishedReasonCode::Accepted;
+    (void)server.receive_acknowledge(ack, 50);
+    // TS 24.380 9.3.2.4.7 p1 1.
+    expect(server.tick(100000).empty() && server.state() == PreEstablishedServerState::InUse, "T55 stopped");
+  }
+  // 'in use' → the controlling function releases the call (clause 9.3.2.4.5) while T55 runs.
+  {
+    auto server = short_timers();
+    server.started();
+    (void)server.connect(group_connect(), 0);
+    const auto disconnect = server.disconnect(50);
+    expect(disconnect.type == PreEstablishedMessageType::Disconnect && disconnect.session_identity == "sip:s@x",
+           "Disconnect with the Connect's Session Identity");
+    // TS 24.380 9.3.2.4.5 p1 5.
+    expect(server.state() == PreEstablishedServerState::CallReleasing, "'G: Call releasing'");
+    const auto resent = server.tick(150);
+    // TS 24.380 9.3.2.4.5 p1 1. TS 24.380 9.3.2.4.5 p1 3.
+    expect(resent.size() == 1 && resent[0].type == PreEstablishedMessageType::Disconnect,
+           "T55 stopped (no Connect), T56 started");
+    // TS 24.380 9.3.2.4.5 p1 4. TS 24.380 9.3.2.5.3 p1 2. TS 24.380 9.3.2.5.3 p1 3.
+    expect(server.tick(249).empty() && server.tick(250).empty(), "C56 initialised to 1 and incremented: 2 in all");
+    expect(server.take_events() == std::vector{PreEstablishedServerEvent::DisconnectExpired}, "C56 reached");
+    // TS 24.380 9.3.2.5.4 p1 2.
+    expect(server.state() == PreEstablishedServerState::NotInUse, "C56 reached: not in use");
+  }
+  // 'in use' → a failed call setup (clause 9.3.2.4.11): Disconnect, T56, C56 = 1, 'G: Call releasing'; then the
+  // client's Acknowledge (clause 9.3.2.5.2).
+  {
+    auto server = mcx::PreEstablishedServer(0x55, {.t55_ms = 100, .t56_ms = 100, .c55 = 3, .c56 = 3});
+    server.started();
+    server.refer_received();
+    (void)server.disconnect(0, std::nullopt, "sip:pre-1@x");
+    // TS 24.380 9.3.2.4.11 p1 5.
+    expect(server.state() == PreEstablishedServerState::CallReleasing, "failed setup: 'G: Call releasing'");
+    // TS 24.380 9.3.2.4.11 p1 2. TS 24.380 9.3.2.4.11 p1 3.
+    expect(server.tick(99).empty() && server.tick(100).size() == 1 && server.tick(200).size() == 1 &&
+               server.tick(300).empty(),
+           "T56 started, C56 initialised to 1: 3 Disconnects in all");
+    server.refer_received();
+    (void)server.connect(group_connect(), 1000);
+    (void)server.disconnect(1050);
+    PreEstablishedMessage ack;
+    ack.type = PreEstablishedMessageType::Acknowledge;
+    (void)server.receive_acknowledge(ack, 1060);
+    // TS 24.380 9.3.2.5.2 p1 1. TS 24.380 9.3.2.5.2 p1 2. TS 24.380 9.3.2.5.2 p1 4.
+    expect(server.tick(100000).empty() && server.state() == PreEstablishedServerState::NotInUse,
+           "Acknowledge: T55 and T56 stopped, not in use");
+  }
+  // 'in use' → the client releases the pre-established session (clause 9.3.2.4.6).
+  {
+    auto server = short_timers();
+    server.started();
+    (void)server.connect(group_connect(), 0);
+    server.stopped();
+    // TS 24.380 9.3.2.4.6 p1 3.
+    expect(server.state() == PreEstablishedServerState::StartStop && server.tick(100000).empty(),
+           "session released in use: 'Start-stop', timers released");
+  }
+}
+
 int main() {
   const std::vector<std::pair<const char *, void (*)()>> tests = {
+      {"Clause_9_3_2_ServerStates", Clause_9_3_2_ServerStates},
       {"Clause_8_3_4_ConnectOctets", Clause_8_3_4_ConnectOctets},
       {"Clause_8_3_6_AcknowledgeOctets", Clause_8_3_6_AcknowledgeOctets},
       {"Clause_8_3_5_DisconnectRoundTrip", Clause_8_3_5_DisconnectRoundTrip},

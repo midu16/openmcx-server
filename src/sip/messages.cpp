@@ -185,6 +185,9 @@ SipMessage SipEngine::Impl::message_from(const resip::SipMessage &message) const
           break;
         }
       }
+    } catch (const SdpNotAcceptable &error) {
+      // An offer whose media are not acceptable stays apart from a malformed body: 488, not 400 (receive_request).
+      throw SdpNotAcceptable("unacceptable incoming SDP: " + std::string(error.what()));
     } catch (const std::exception &error) {
       throw std::invalid_argument("invalid incoming SIP body with Content-Type '" + result.content_type +
                                   "': " + error.what());
