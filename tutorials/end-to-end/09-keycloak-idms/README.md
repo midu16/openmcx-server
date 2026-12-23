@@ -12,7 +12,7 @@ What it shows, with the clauses of TS 33.180:
   on the phones, the browser of this computer for the dispatcher. Neither client ever sees the password.
 - **The tokens of another IdMS** (annex B.2): Keycloak's tokens carry the claims of annex B (`mcptt_id`, `mcdata_id`,
   `scope`, `client_id`), and the servers check them against Keycloak's keys (annex B.11.2).
-- **Renewal with the refresh token** (annex B.5): the tokens live 5 minutes here; the clients renew them without any
+- **Renewal with the refresh token** (annex B.5): the tokens live an hour here; the clients renew them without any
   password, and the servers keep them authorised.
 - **Where the client signed in**: the phones' Settings and the dispatcher's page name the IdMS.
 
@@ -176,7 +176,8 @@ certificate → Remove.
   page sends the browser to Keycloak and takes the code back at `/api/login/callback`, checking the state and a
   cookie that binds the sign-in to that browser. Like tutorial 2's dispatcher, it runs on this computer's network and
   reaches the system through `HOST_IP`.
-- **Renewals**: the access tokens live 5 minutes (`token_ttl_seconds` in `setup/lab.json`); the clients renew them
+- **Renewals**: the access tokens live an hour (`token_ttl_seconds` in `setup/lab.json`; a phone that sleeps wakes for
+  the renewal, which Android may delay by several minutes, so do not make them much shorter); the clients renew them
   with the refresh token, and a refreshed token from Keycloak may come without a new ID token or nonce, which TS 33.180
   table B.5.3-1 and OpenID Connect allow.
 
