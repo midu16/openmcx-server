@@ -37,11 +37,41 @@ std::shared_ptr<DataServer::MediaSession> DataServer::originating_leg(const std:
 }
 
 //------------------------------------------------------------------------------
+// Helper: the originator's part in the release of a communication (the limits measured, the indications of clause
+// 13.2.4) goes from the leg `from`, no longer or not alone the originator's, to `to`, or to any other leg of it.
+void DataServer::hand_over_origin(MediaSession &from, std::shared_ptr<MediaSession> to) {
+  if (!to)
+    for (const auto &[dialog, leg] : media_)
+      if (leg->key == from.key && leg.get() != &from) {
+        to = leg;
+        break;
+      }
+  if (!to || to.get() == &from) return;
+  to->originating = true;
+  to->started = from.started;
+  to->relayed_bytes = from.relayed_bytes;
+  to->max_time_ms = from.max_time_ms;
+  if (!from.request_type.empty()) to->request_type = from.request_type;
+  from.originating = false;
+}
+
+//------------------------------------------------------------------------------
 // Helper: the leg of a user in a communication, or null.
 std::shared_ptr<DataServer::MediaSession> DataServer::leg_of(const std::string &key, const std::string &owner) {
   for (auto &[dialog, leg] : media_)
     if (leg->key == key && leg->owner == owner) return leg;
   return nullptr;
+}
+
+//------------------------------------------------------------------------------
+// Helper: a leg out of media_ ends with BYE; one whose client has the file but whose 200 (OK) is still under way ends
+// when that comes (media_deliver): the client accepted, so its INVITE is not cancelled.
+void DataServer::end_leg_answered(const std::string &dialog, const std::shared_ptr<MediaSession> &leg,
+                                  const std::vector<SipHeader> &headers) {
+  if (leg && leg->invited && leg->file_delivered)
+    ending_legs_[dialog] = leg;
+  else
+    pending_.push_back([this, dialog, headers] { end_media_leg(dialog, headers); });
 }
 
 //------------------------------------------------------------------------------
@@ -55,8 +85,9 @@ void DataServer::release_communication(const std::string &key, const std::string
   std::vector<SipHeader> headers;
   if (!reason.empty()) headers.push_back({"Reason", reason_header(reason)});
   for (const auto &dialog : dialogs) {
+    const auto leg = media_session(dialog);
     media_.erase(dialog);
-    pending_.push_back([this, dialog, headers] { end_media_leg(dialog, headers); });
+    end_leg_answered(dialog, leg, headers);
   }
   releases_.erase(key);
   count(counter);
@@ -340,6 +371,31 @@ void DataServer::release_tick(std::uint64_t now) {
     else if (max_bytes && leg->relayed_bytes > max_bytes)
       exceeded.emplace_back(leg->key, "data volume limit");
   }
+  // Clause 13.2.2.2.4.1 step 5, by local policy (mcdata.release.minimum_affiliated, off by default): fewer members are
+  // affiliated to the group than its document asks for ("minimum_affiliated_members" of its call policy).
+  if (config.value("minimum_affiliated", false) && now >= next_affiliation_check_) {
+    next_affiliation_check_ = now + 2000;
+    for (const auto &[dialog, leg] : media_) {
+      if (!leg->originating || leg->key.empty() || leg->group.empty() || leg->adhoc || releases_.contains(leg->key))
+        continue;
+      try {
+        const auto document = group_document(leg->group);
+        if (!document) continue;
+        const auto minimum =
+            document->value("call_policy", Json::object()).value("minimum_affiliated_members", std::size_t{0});
+        const auto members = document->value("mcdata", Json::object()).value("members", Json::array());
+        const auto count = std::count_if(members.begin(), members.end(), [&](const Json &member) {
+          return member.is_string() && affiliated(member.get<std::string>(), leg->group);
+        });
+        if (static_cast<std::size_t>(count) < minimum)
+          exceeded.emplace_back(leg->key, "minimum number of affiliated members not present");
+      } catch (const std::exception &) {
+        // The group document is not to be had: the communication goes on.
+      }
+    }
+  }
+  // TS 24.282 24.4.3.1.1.1 p1, p2 1): an ad hoc group communication too, with the Reason "time limit expiry" or "data
+  // volume limit".
   for (const auto &[key, reason] : exceeded) {
     if (config.value("prior_indication", false))
       release_intent_media(key, {}, reason, true);
@@ -395,15 +451,21 @@ void DataServer::media_released(const std::string &dialog) {
 
   // Step 3 of both policies: only one or no participants are left.
   bool release = remaining <= 1;
-  // TS 24.282 clause 13.2.2.2.4.1 step 4, by local policy: the initiator of a group communication leaves.
-  if (!leaving->group.empty() && leaving->originating && release_config().value("initiator_leave", true))
+  // TS 24.282 clause 13.2.2.2.4.1 step 4, by local policy: the initiator of a group communication leaves. The initiator
+  // of an ad hoc group session that leaves it (clause 24.2.4.1.1), without the Reason of a release (clause 24.2.3.1.1
+  // step 3A), may rejoin (clause 24.2.5.1.1): the session goes on for the others, its limits on one of their legs.
+  const bool requested = bye_reason.find("User requested release") != std::string::npos;
+  const bool may_rejoin =
+      leaving->adhoc && leaving->session && !(requested && leaving->owner == leaving->originator);
+  if (!leaving->group.empty() && leaving->originating && !may_rejoin && release_config().value("initiator_leave", true))
     release = true;
 
   // TS 24.282 clause 13.2.2.2.4.3 step 3A: an authorised user ends an ad hoc group communication for everyone.
-  if (leaving->adhoc && bye_reason.find("User requested release") != std::string::npos &&
+  if (leaving->adhoc && requested &&
       profile(leaving->owner).value("mcdata", Json::object()).value("release_any_user", false))
     release = true;
   if (!release) {
+    if (leaving->originating) hand_over_origin(*leaving);
     event("mcdata_participant_left", {{"key", leaving->key}, {"owner", leaving->owner}, {"remaining", remaining}});
     return;
   }
@@ -417,15 +479,19 @@ void DataServer::media_released(const std::string &dialog) {
       if (other->key == leaving->key && other->pending_file.empty() && !other->file_unanswered) done.push_back(dialog);
     if (done.size() < remaining) {
       for (const auto &dialog : done) {
+        const auto leg = media_session(dialog);
         media_.erase(dialog);
-        pending_.push_back([this, dialog] { end_media_leg(dialog); });
+        end_leg_answered(dialog, leg);
       }
       event("mcdata_file_legs_kept",
             {{"key", leaving->key}, {"released", done.size()}, {"kept", remaining - done.size()}});
       return;
     }
   }
-  release_communication(leaving->key, "", "releases_policy");
+  // TS 24.282 24.4.3.2 p1 3), a): the ad hoc group communication released for the remaining participants, with a reason.
+  std::string why;
+  if (leaving->adhoc) why = remaining <= 1 ? "no other participant left" : "released by the initiator or an authorised user";
+  release_communication(leaving->key, why, "releases_policy");
 }
 
 } // namespace mcx

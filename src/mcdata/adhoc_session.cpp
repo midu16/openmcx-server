@@ -2,7 +2,7 @@
 // OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// Ad hoc group data communication sessions at the collocated participating and controlling MCData functions, beyond
+// Ad hoc group data communication sessions, beyond
 // their setup (media_session.cpp) and determination (sds.cpp):
 //   - the participants or criteria modification of an ad hoc group session (TS 24.282 clause 24.4.5.1.1, with the
 //     participating function's clause 24.3.5.1.1, which forwards the re-INVITE to the collocated controlling
@@ -11,8 +11,9 @@
 //     media;
 //   - an ad hoc group data communication within a pre-established session (clause 24.3.2.2.1 setup, clause 24.3.4.2.1
 //     rejoin, clause 24.3.3.2.1 release and leave by a REFER "BYE"): the REFER's bodies make the INVITE of clause
-//     9.2.5.1.1 handled by the controlling role (media_invite), whose 200 (OK) answers the REFER with its MCData-Info
-//     (the REFER waits for it, clause 24.3.2.2.1 step 10); the communication uses the session's MSRP media (TS 24.582
+//     9.2.5.1.1 handled by the controlling role (media_invite) or passed on to the controlling function
+//     (pre_session_split.cpp), whose 200 (OK), sent when the first invited user accepts (clause 24.4.2.2), answers the
+//     REFER with its MCData-Info (clause 24.3.2.2.1 step 10); the communication uses the session's MSRP media (TS 24.582
 //     clause 12).
 //
 // Where TS 24.282 leaves a point open (SPEC_DEFECTS_24282 D-128 to D-133 of the conformance suite):
@@ -129,6 +130,7 @@ SipResponse DataServer::media_adhoc_modify(const SipMessage &request, const std:
     for (const auto &[dialog, other] : media_)
       if (other->key == key && other->owner == id && dialog != leg->dialog) legs.push_back(dialog);
     for (const auto &dialog : legs) {
+      if (const auto removed = media_.at(dialog); removed->originating) hand_over_origin(*removed);
       media_.erase(dialog);
       pending_.push_back([this, dialog, reason] {
         end_media_leg(dialog, {{"Reason", "SIP;cause=200;text=\"" + reason + "\""},
@@ -136,6 +138,10 @@ SipResponse DataServer::media_adhoc_modify(const SipMessage &request, const std:
       });
     }
   }
+  // Step 4 a) vi): an ongoing emergency alert of the ad hoc group follows its participants (clause 16.2A.3.3).
+  std::vector<std::string> invited;
+  for (const auto *user : invitable) invited.push_back(user->id);
+  adhoc_alert_participants_changed(group, invited, plan.remove);
   count("media_adhoc_modified");
   event("mcdata_adhoc_modified", {{"user_id", owner},
                                   {"group_id", group},
@@ -151,6 +157,78 @@ SipResponse DataServer::media_adhoc_modify(const SipMessage &request, const std:
                       {"P-Asserted-Identity", "<" + service_uri_ + ">"}, // step 9
                       {"P-Asserted-Service", leg->file ? mcdata::fd_icsi : mcdata::sds_icsi}};
   session_contact(response, session_identity(key), leg->file ? "fd" : "sds"); // step 10
+  return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.4.4.1.1: an INVITE to the MCData session identity of an ad hoc group communication: 2) 404 when
+// that communication is not going on; 3) 488 without an acceptable offer; 7) 403 with warning 188 for a user who no
+// longer meets the criteria the participants were determined by (or, with a participant list, is not one of them: it
+// was removed, or never was); 8) and 9) the 200 (OK) naming the communication joined: nobody is invited; 10) and 11)
+// the conference state subscribers are told (conference_tick, the participants changed).
+SipResponse DataServer::media_adhoc_rejoin(const SipMessage &request, const User &user, const mcdata::Info &info,
+                                           const BodyPart &sdp) {
+  const auto key = session_key_of(request.request_uri);
+  std::shared_ptr<MediaSession> ongoing;
+  for (const auto &[dialog, leg] : media_)
+    if (leg->key == key && leg->adhoc) {
+      ongoing = leg;
+      if (leg->originating) break;
+    }
+  if (!ongoing) return reject(404, "", user.id, "media-adhoc-rejoin");
+  if (info.client_id != user.client) return reject(403, "", user.id, "media-adhoc-rejoin");
+  MediaInvite invite;
+  invite.adhoc = invite.group_request = true;
+  invite.group = ongoing->group;
+  invite.session = invite.adhoc_session = ongoing->session;
+  invite.file_request = ongoing->file;
+  MsrpMedia offer;
+  if (auto refused = media_invite_sdp_offer(user, sdp, invite, offer)) return *refused;
+  const auto adhoc = adhoc_groups_.find(ongoing->group);
+  bool allowed = adhoc != adhoc_groups_.end() && adhoc->second.members.contains(user.id);
+  if (allowed && !adhoc->second.criteria.empty() && user.id != adhoc->second.initiator) {
+    auto criteria = info;
+    criteria.participant_criteria = adhoc->second.criteria;
+    std::vector<std::string> meeting;
+    allowed = !adhoc_criteria_members(user, criteria, meeting) &&
+              std::find(meeting.begin(), meeting.end(), user.id) != meeting.end();
+  }
+  if (!allowed)
+    return reject(403, "188 user is not allowed to participate in adhoc group data communication", user.id,
+                  "media-adhoc-rejoin");
+  // The user's earlier leg, if its end was not seen, is replaced.
+  std::vector<std::string> stale;
+  std::shared_ptr<MediaSession> origin; // whose part the new leg takes over: the leg replaced, or the initiator's
+  for (const auto &[dialog, leg] : media_)
+    if (leg->key == key && leg->owner == user.id && dialog != request.dialog_id) {
+      stale.push_back(dialog);
+      if (leg->originating) origin = leg;
+    }
+  if (!origin && user.id == ongoing->originator) origin = originating_leg(key);
+  for (const auto &dialog : stale) {
+    media_.erase(dialog);
+    pending_.push_back([this, dialog] { end_media_leg(dialog); });
+  }
+  MsrpMedia answer;
+  const auto leg = media_invite_leg(request, user, invite, "normal", offer, answer);
+  leg->key = key;
+  leg->originating = false; // a participant again: the communication stays its initiator's (below)
+  leg->originator = ongoing->originator;
+  leg->target = user.id;
+  leg->recipients.clear();
+  leg->request_type = info.request_type;
+  // The initiator back in its own session (it left, media_released): its leg is the originating one again.
+  if (origin) hand_over_origin(*origin, leg);
+  adhoc->second.deadline =
+      monotonic_ms() +
+      cfg_.at("mcdata").value("adhoc", Json::object()).value("lifetime_ms", std::uint64_t{1800000});
+  invite.security_group = adhoc->second.security_group;
+  SipResponse response;
+  media_invite_answer(request, user, info, invite, *leg, "normal", response);
+  session_contact(response, session_identity(key), ongoing->file ? "fd" : "sds");
+  count("media_adhoc");
+  event("mcdata_adhoc_rejoined",
+        {{"user_id", user.id}, {"group_id", leg->group}, {"key", key}, {"dialog", request.dialog_id}});
   return response;
 }
 
@@ -184,7 +262,10 @@ SipResponse DataServer::pre_session_adhoc(const SipMessage &request, const User 
   invite.source_address = core_address_;
   invite.transaction_id = "pre-established";
   invite.headers = {{"P-Asserted-Identity", "<" + pre->sip + ">"},
-                    {"P-Asserted-Service", fd ? mcdata::fd_icsi : mcdata::sds_icsi}};
+                    {"P-Asserted-Service", fd ? mcdata::fd_icsi : mcdata::sds_icsi},
+                    {"Accept-Contact", "*;+g.3gpp.mcdata." + subservice + ";require;explicit"},
+                    {"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(fd ? mcdata::fd_icsi : mcdata::sds_icsi) +
+                                           "\";require;explicit"}};
   if (const auto priority = get_header(request.headers, "Resource-Priority"); !priority.empty())
     invite.headers.push_back({"Resource-Priority", std::string(priority)}); // step 13
   info.calling_user = user.id;                                               // step 14
@@ -197,7 +278,7 @@ SipResponse DataServer::pre_session_adhoc(const SipMessage &request, const User 
   if (fd) invite.parts.push_back({mcdata::signalling_mime, signalling->body}); // clause 24.2.2.2.1 step 13
   if (!refer.criteria && !refer.rejoin && info.adhoc_alert_group != true && !targets.empty())
     invite.parts.push_back({resource_lists_mime, resource_list_xml(targets)});
-  if (refer.rejoin && info.participant_criteria.empty()) {
+  if (!participating_only() && refer.rejoin && info.participant_criteria.empty()) {
     // Clause 24.3.4.2.1: the communication the MCData session identity names; its ad hoc group's other members are
     // the called users (as this server takes an on-demand rejoin, clause 24.4.4.1.1: a communication anew on the same
     // ad hoc group, so no resource list: adhoc_recipients makes a new group of one).
@@ -218,54 +299,100 @@ SipResponse DataServer::pre_session_adhoc(const SipMessage &request, const User 
     invite.parts[1].body = mcdata::info_xml(info);
   }
   pre->communication = "adhoc";
+  // Step 10: the REFER waits for the final response to the INVITE: of the controlling function (pre_session_split.cpp),
+  // or, collocated, upon the first invited user's (clause 24.4.2.2; answer_origin).
+  const auto request_type = info.request_type;
+  const Json details{{"rejoin", refer.rejoin}, {"criteria", refer.criteria}, {"alert_group", info.adhoc_alert_group == true}};
+  pre->answered = [this, dialog = pre->dialog, transaction = request.transaction_id, ok, request_type,
+                   details](const SipResponse &answer) {
+    sip_.respond(transaction, pre_adhoc_answered(dialog, answer, ok, request_type, details));
+  };
+  SipResponse waiting;
+  waiting.status_code = 100;
+  waiting.deferred = true;
+  if (participating_only()) {
+    pre_session_relay(pre, std::move(invite), request_type);
+    return waiting;
+  }
   SipResponse answer;
   try {
     answer = media_invite(invite);
   } catch (const std::exception &error) {
-    media_.erase(pre->dialog);
-    pre->communication.clear();
     event("mcdata_pre_communication_failed", {{"user_id", user.id}, {"reason", error.what()}, {"status", 500}});
-    SipResponse failed;
-    failed.status_code = 500;
-    return failed;
-  }
-  const auto leg = media_session(pre->dialog);
-  if (answer.status_code / 100 != 2 || !leg) {
     media_.erase(pre->dialog);
-    pre->communication.clear();
-    event("mcdata_pre_communication_failed",
-          {{"user_id", user.id},
-           {"status", answer.status_code},
-           {"warning", std::string(get_header(answer.headers, "Warning"))}});
-    SipResponse refused; // the 4xx, 5xx or 6xx steps 1) and 2)
+    answer = SipResponse{};
+    answer.status_code = 500;
+  }
+  if (const auto leg = media_session(pre->dialog); leg && leg->awaiting_answer) {
+    // What the first participants send before the REFER is answered waits at the session's MSRP media.
+    pre_session_attach(*pre, leg);
+    leg->sdp = pre->sdp;
+    return waiting;
+  }
+  pre->answered = {};
+  return pre_adhoc_answered(pre->dialog, answer, std::move(ok), request_type, details);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.3.2.2.1, the responses to the INVITE of an ad hoc group communication within the session: the final
+// response to the REFER. Upon a 200 (OK): 1) the communication takes the session's MSRP media (TS 24.582 clause 12; with
+// a separate controlling function pre_relay_answered has connected them), 2) and 3) `ok` with the MCData-Info received.
+// Upon a 4xx, 5xx or 6xx: that response, with its Warning header fields.
+SipResponse DataServer::pre_adhoc_answered(const std::string &dialog, const SipResponse &answer, SipResponse ok,
+                                           const std::string &request_type, Json details) {
+  const auto found = pre_sessions_.find(dialog);
+  const auto leg = media_session(dialog);
+  if (found == pre_sessions_.end() || answer.status_code / 100 != 2 || (!leg && found->second->relay_dialog.empty())) {
+    media_.erase(dialog);
+    if (found != pre_sessions_.end()) pre_session_idle(*found->second);
+    event("mcdata_pre_communication_failed", {{"dialog", dialog},
+                                              {"adhoc", true},
+                                              {"status", answer.status_code},
+                                              {"warning", std::string(get_header(answer.headers, "Warning"))}});
+    SipResponse refused;
     refused.status_code = answer.status_code / 100 == 2 ? 500 : answer.status_code;
     refused.reason = answer.reason;
     for (const auto &header : answer.headers)
       if (header.name == "Warning") refused.headers.push_back(header);
     return refused;
   }
-  // TS 24.582 clause 12: the communication uses the session's MSRP media; the listener media_invite opened goes.
-  pre_session_attach(*pre, leg);
-  leg->sdp = pre->sdp;
-  pre->identity = answer.contact_uri.empty() ? session_identity(leg->key) : answer.contact_uri;
-  adhoc_session_groups_[leg->key] = leg->group;
+  const auto pre = found->second;
+  if (leg) {
+    // The listener media_invite opened goes.
+    if (leg->endpoint != pre->endpoint) pre_session_attach(*pre, leg);
+    leg->sdp = pre->sdp;
+    pre->identity = answer.contact_uri.empty() ? session_identity(leg->key) : answer.contact_uri;
+    adhoc_session_groups_[leg->key] = leg->group;
+  }
+  const std::string subservice = features::pre_adhoc_subservice(request_type);
   for (const auto &body : answer.parts)
-    if (body.content_type == mcdata::info_mime) ok.parts.push_back(body); // 2xx step 2
+    if (body.content_type == mcdata::info_mime || body.content_type == signed_mime) ok.parts.push_back(body); // step 2)
+  for (const auto &header : answer.headers)
+    if (header.name == "Warning") ok.headers.push_back(header);
   // The MCData session identity in the Contact (see the file header); a response to a request outside an INVITE dialog
   // takes its header fields as given (the engine's focus Contact is an INVITE answer's).
   ok.headers.push_back({"Contact", focus_contact(pre->identity, subservice.c_str())});
   count("pre_session_adhoc");
-  event("mcdata_pre_communication", {{"user_id", pre->owner},
-                                     {"direction", "originating"},
-                                     {"request_type", info.request_type},
-                                     {"adhoc", true},
-                                     {"rejoin", refer.rejoin},
-                                     {"criteria", refer.criteria},
-                                     {"fd", fd},
-                                     {"alert_group", info.adhoc_alert_group == true},
-                                     {"identity", pre->identity},
-                                     {"dialog", pre->dialog}});
+  details.update({{"user_id", pre->owner},
+                  {"direction", "originating"},
+                  {"request_type", request_type},
+                  {"adhoc", true},
+                  {"fd", subservice == "fd"},
+                  {"identity", pre->identity},
+                  {"dialog", dialog}});
+  event("mcdata_pre_communication", details);
   return ok;
+}
+
+//------------------------------------------------------------------------------
+// The session or the communication ends while the REFER still waits: 487 (RFC 3261 section 15.1.2, as the INVITE it stands
+// for would get).
+void DataServer::pre_adhoc_unanswered(PreSession &pre) {
+  if (auto answered = std::exchange(pre.answered, {})) {
+    SipResponse ended;
+    ended.status_code = 487;
+    answered(ended);
+  }
 }
 
 //------------------------------------------------------------------------------
@@ -278,9 +405,13 @@ void DataServer::pre_session_adhoc_leave(const std::string &dialog, const std::s
   const auto found = pre_sessions_.find(dialog);
   if (found == pre_sessions_.end()) return;
   const auto pre = found->second;
+  // Separate controlling function: the BYE to it, asserting this function's PSI (pre_session_split.cpp).
+  pre->relay_reason = reason;
+  pre_relay_release(*pre);
   if (!reason.empty()) bye_reasons_[dialog] = reason;
   media_released(dialog);
   bye_reasons_.erase(dialog);
+  pre_adhoc_unanswered(*pre);
   pre_session_idle(*pre);
   event("mcdata_pre_communication_left", {{"user_id", pre->owner}, {"dialog", dialog}, {"adhoc", true},
                                           {"reason", reason}});

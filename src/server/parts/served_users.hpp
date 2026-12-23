@@ -12,6 +12,7 @@
 // V19.4.0 (Rel-19).
 #pragma once
 
+#include "mcx/key_client.hpp"
 #include "mcx/keying.hpp"
 #include "mcx/protocol.hpp"
 #include "mcx/runtime.hpp"
@@ -77,20 +78,27 @@ struct GroupEntry {
 // MCPTT user information entries the users holding it (TS 24.379 9.2.2.3.2 p2 3)), each with its MCPTT ID `id`
 // (TS 24.379 9.2.2.3.2 p3 1)), its expiration time `expires` (TS 24.379 9.2.2.3.2 p3 3); a peer's user has no end of
 // its own) and its one MCPTT client information entry, the client ID `client` (TS 24.379 9.2.2.3.2 p4 1)).
+// TS 24.282 8.3.2.2 p1, p2 1), p2 2), p3 1), p3 2), p4 1): the MCData user information entry of a served user is this
+// record, `id` its MCData ID, `client` its one MCData client information entry, `groups` that entry's MCData groups.
+// TS 24.282 8.3.3.2 p1, p2 1), p2 2), p3 1), p3 2), p3 3), p4 1): at the server owning an MCData group, likewise.
 struct ServedUser {
   std::string id, client, sip, subscription, auth_etag, affiliation_etag, peer;
   std::set<std::string> groups;
   // TS 24.379 clause 9.2.2.2.2 (TS 24.281 clause 8.2.2.2.2): the MC group information entries of the user's client, by
   // group ID (set_affiliation_entries, affiliation_outcome). `groups` above stays the set of the groups the user is
   // taken as affiliated to (the entries "affiliating" or "affiliated"); an entry "deaffiliating" lives on, out of
-  // `groups`, until the owning server's outcome or its expiration. The MCData server keeps none: its notification lists
-  // `groups` (affiliation_status).
+  // `groups`, until the owning server's outcome or its expiration. TS 24.282 clause 8.3.2.2 p4: the MCData group
+  // information entries likewise (DataServer::set_groups).
   std::map<std::string, GroupEntry> entries;
   std::optional<keying::KeyMessage> csk;
   // The CSK that the upload of a renewed service authorisation replaced, and until when (Unix seconds) it still opens
   // what is received from the client (replace_csk, receiving_csk); set by the MCData server.
   std::optional<keying::KeyMessage> csk_replaced;
   std::int64_t csk_replaced_until = 0;
+  // TS 33.180 clause 9.2.1.4: the CSK-ID a renewal key download was sent for (0: none), and when another may be
+  // sent for it if it has not been replaced by then (monotonic ms): CskRenewals.
+  std::uint32_t csk_renewing = 0;
+  std::uint64_t csk_renewal_retry_ms = 0;
   std::int64_t expires = 0;
   // TS 24.379 clauses 7.3.3 and 7.3.4 step 8 (TS 24.281, TS 24.282 likewise): the service settings the client
   // published, cached until they expire; none before the client published any (an authorisation by REGISTER).
@@ -110,6 +118,54 @@ struct ServedUser {
 // due again at once; past its Expiry time as well.
 bool csk_renewal_due(const std::optional<keying::KeyMessage> &csk, std::uint64_t unix_now, std::uint64_t lead_s,
                      std::uint64_t key_period_s);
+
+//------------------------------------------------------------------------------
+// TS 33.180 clause 9.2.1.2 ("If during the active SIP session an update of the CSK is required, the server generates
+// a CSK and provides it to the client using the mechanism defined in clause 5.8") and clause 9.2.1.4 (an update "due
+// to CSK revocation or expiry"), with annex E.6.10 (past its Expiry time the key "shall no longer be used"): the
+// served users whose CSK is to be renewed by a key download now (TS 24.379, TS 24.281 and TS 24.282 clause 7.3.7),
+// security.csk_renewal_lead_s before its Expiry time (OpenMCS's choice, no specification gives a value), once per CSK;
+// a renewal that is not answered 200 (OK) is due again after retry_interval_ms while that CSK is held. A CSK the client
+// replaces in the meantime (its own upload in a service authorisation, clause 7.2.2 step 3) is renewed in its turn.
+// OpenMCS: the served users' CSKs are checked every check_ms.
+struct CskRenewal {
+  std::string sip, id; // the public user identity and MC service ID
+  std::uint32_t csk_id = 0;
+};
+class CskRenewals {
+public:
+  static constexpr std::uint64_t default_lead_s = 600, retry_interval_ms = 30000, check_ms = 1000;
+
+  template <typename User>
+  std::vector<CskRenewal> due(std::map<std::string, User> &users, KeyClient &keys, const Json &config,
+                              std::uint64_t now) {
+    std::vector<CskRenewal> found;
+    if (now < checked_ms_ + check_ms) return found;
+    checked_ms_ = now;
+    std::uint64_t lead = default_lead_s, period = 0;
+    if (config.contains("security")) lead = config.at("security").value("csk_renewal_lead_s", lead);
+    try {
+      period = keys.key_period_seconds();
+    } catch (const std::exception &) {
+      return found; // no identity keys yet: no key download can be made
+    }
+    const auto unix_now = static_cast<std::uint64_t>(std::time(nullptr));
+    for (auto &[sip, user] : users) {
+      if (!user.peer.empty() || !csk_renewal_due(user.csk, unix_now, lead, period)) continue;
+      if (user.csk_renewing == user.csk->csb_id && now < user.csk_renewal_retry_ms) continue;
+      user.csk_renewing = user.csk->csb_id;
+      user.csk_renewal_retry_ms = now + retry_interval_ms;
+      event("csk_renewal_due", {{"user_id", user.id},
+                                {"csk_id", user.csk->csb_id},
+                                {"expiry", user.csk->properties->expiry_unix_seconds}});
+      found.push_back({sip, user.id, user.csk->csb_id});
+    }
+    return found;
+  }
+
+private:
+  std::uint64_t checked_ms_ = 0;
+};
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 7.3.3 with clause 7.2.2 step 3 and TS 33.180 clause 9.2.1.2: the CSK a service authorisation

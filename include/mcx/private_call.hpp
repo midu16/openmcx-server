@@ -297,6 +297,18 @@ inline bool authorize_mcdata_emergency_private(const nlohmann::json &policy, con
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.2.1 (a one-to-one communication): authorisation for initiating an MCData emergency alert to
+// the target: <allow-activate-emergency-alert> of the user's "mcdata" record ("emergency_alert"), and the <entry> of
+// <One-to-One-EmergencyAlert>: the target "UsePreConfigured" ("private_alert_recipients"), or any user
+// ("LocallyDetermined": no list).
+inline bool authorize_mcdata_private_alert(const nlohmann::json &policy, const std::string &target) {
+  if (!private_policy_flag(policy, "emergency_alert")) return false;
+  if (!policy.contains("private_alert_recipients")) return true;
+  const auto ids = policy.at("private_alert_recipients").get<std::vector<std::string>>();
+  return ids.empty() || std::find(ids.begin(), ids.end(), target) != ids.end();
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.3.3.1.13.1: authorisation for initiating an MCPTT emergency alert to the target.
 inline bool authorize_private_alert(const nlohmann::json &policy, const std::string &target) {
   return private_recipient_allowed(policy, "alert", "alert_recipients", "alert_any", target);

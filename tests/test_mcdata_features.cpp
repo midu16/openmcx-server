@@ -45,6 +45,7 @@ static void AdhocAlertRights() {
 //------------------------------------------------------------------------------
 // TS 24.282 clause 11.3.3.2: a FILE DOWNLOAD DEFERRED stores the communication once; another disposition removes it;
 // a transfer no longer available is not listed; a one-to-one FD has no group ID.
+// TS 24.282 10.2.4.3.2 p2 5): a file no longer available leaves the stored list.
 static void DeferredList() {
   std::vector<Deferral> list;
   record_deferral(list, {"m1", "sip:g@x", "fd1"}, true);
@@ -80,6 +81,10 @@ static void AdhocAlertRecipients() {
   assert(told == (std::vector<std::string>{"b", "c", "d"}));
   assert(ended.empty());
   assert(adhoc_alert_recipients({"b", "c"}, {"c"}).second == (std::vector<std::string>{"b"}));
+  // clause 6.3.7.2.10
+  assert(may_receive_adhoc_alert_participants({{"mcdata", {{"adhoc_alert_participants", true}}}}));
+  assert(!may_receive_adhoc_alert_participants({{"mcdata", Json::object()}}));
+  assert(!may_receive_adhoc_alert_participants(Json::object()));
 }
 
 //------------------------------------------------------------------------------

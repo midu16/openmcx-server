@@ -9,6 +9,9 @@
 
 #include "data_server.hpp"
 
+#include <algorithm>
+#include <tuple>
+
 namespace mcx {
 
 //------------------------------------------------------------------------------
@@ -101,6 +104,15 @@ std::optional<xmlsec::Key> DataServer::xml_key(const std::string &sip) const {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 6.5.2.4.2: the key that opens the protected XML of a client: the CSK it uploaded, also while this
+// server does not protect XML itself (<confidentiality-protection> "false" since the client read its configuration).
+std::optional<xmlsec::Key> DataServer::receiving_xml_key(const std::string &sip) const {
+  const auto found = users_.find(sip);
+  if (found == users_.end() || !found->second.csk) return std::nullopt;
+  return xml_key_of(*found->second.csk, found->second.id);
+}
+
+//------------------------------------------------------------------------------
 // TS 33.180 clause 9.3.2 and TS 24.282 clause 6.5.1.1: the elements and the URI attributes of the XML bodies that
 // are confidentiality protected.
 const xmlsec::Profile &DataServer::xml_profile() {
@@ -126,6 +138,7 @@ bool DataServer::xml_part(std::string_view type) {
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 6.5.2.3.2 and 6.5.2.3.3 (TS 33.180 clause 9.3.4.2): the XML bodies sent are encrypted with the
 // key given, if any.
+// TS 24.282 6.5.1.2 p2; 6.5.2.5 p2 1), 2) b) i), ii), 2) c), 3) b) i), ii), 3) c): re-encrypted, or clear.
 std::vector<BodyPart> DataServer::encrypt_xml(const std::optional<xmlsec::Key> &key, std::vector<BodyPart> parts) {
   if (!key) return parts;
   for (auto &part : parts)
@@ -141,6 +154,7 @@ std::vector<BodyPart> DataServer::encrypt_xml(const std::optional<xmlsec::Key> &
 // TS 24.282 clauses 6.5.2.4.1 and 6.5.2.4.2: the protected XML bodies received are decrypted; protected XML without
 // a key is refused. Content that names the CSK a renewed service authorisation of the client replaced (its XPK-ID)
 // is opened with that one within its grace period (receiving_csk).
+// TS 24.282 6.5.2.5 p2 2) a), 3) a): decrypted before the content goes into another request.
 std::vector<BodyPart> DataServer::decrypt_xml(const std::optional<xmlsec::Key> &key, std::vector<BodyPart> parts,
                                               const User *from) {
   for (auto &part : parts) {
@@ -315,14 +329,24 @@ std::optional<SipResponse> DataServer::verify_signatures(std::vector<BodyPart> &
 
 //------------------------------------------------------------------------------
 // TS 33.180 clause 9.5.3 over the media plane: the signalling bodies of MSRP SEND requests are
-// opened as they arrive on a client's leg and sealed for the client of each leg.
+// opened as they arrive on a client's leg and sealed for the client of each leg; for a user of a separate participating
+// function (TS 24.582 clause 10.3.4) for that function, under the SPK.
 std::vector<std::pair<std::string, std::string>>
 DataServer::seal_msrp(const std::string &owner, std::vector<std::pair<std::string, std::string>> bodies) {
   const auto *user = by_id(owner);
-  if (!user || !signalling_key(user->sip)) return bodies;
+  const bool peer = user && !user->peer.empty() && peers_.contains(user->peer);
+  if (!user || (!peer && !signalling_key(user->sip))) return bodies;
   std::vector<BodyPart> parts;
   for (auto &[type, value] : bodies) parts.push_back({type, value});
-  parts = seal_for(user->sip, std::move(parts));
+  if (peer)
+    try {
+      parts = protect_for_peer(std::move(parts), peers_.at(user->peer), service_uri_, between_servers_protection(),
+                               peer_protection_rules(), peer_protection_counts_);
+    } catch (const std::exception &error) {
+      throw CskExpired(error.what()); // no SPK to protect it with: not sent to this leg, as with an expired CSK
+    }
+  else
+    parts = seal_for(user->sip, std::move(parts));
   bodies.clear();
   for (auto &part : parts) bodies.emplace_back(part.content_type, part.body);
   return bodies;
@@ -385,6 +409,67 @@ std::vector<BodyPart> DataServer::open_from(const User &user, std::vector<BodyPa
     ++signalling_opened_;
   }
   return parts;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 7.3.7: "If confidentiality protection is enabled as specified in clause 6.5.2.3.1, and if the
+// participating MCData function received a Client Server Key (CSK) within a SIP REGISTER request for service
+// authorisation or SIP PUBLISH request for service authorisation, the participating MCData function may decide to
+// update the CSK": a SIP MESSAGE to the public user identity (step 2) with the Accept-Contact (step 3), the
+// P-Asserted-Service (step 4) and the new CSK in a MIKEY-SAKKE I_MESSAGE (step 5) from this function to the user's
+// MCData ID (TS 33.180 clause 5.8.1). TS 33.180 clause 5.8.2 step 2: the new CSK is used once the client answers 200
+// (OK), the one replaced still opening for a while what the client had sent under it (replace_csk); until then, and
+// after any other answer, the CSK held stays. The signalling algorithm of step 5 has no coding in the I_MESSAGE (TS
+// 33.180 clause 8.5.4.1; spec defect): it stays DP_AES_128_GCM.
+void DataServer::send_csk_download(const std::string &user_id, bool renewal) {
+  const auto found = std::find_if(users_.begin(), users_.end(), [&user_id](const auto &entry) {
+    return entry.second.id == user_id && entry.second.peer.empty();
+  });
+  if (!keys_ || !protects_xml() || found == users_.end() || !found->second.csk) {
+    event("csk_download_refused", {{"user_id", user_id}});
+    return;
+  }
+  keying::KeyMessage csk;
+  std::string mikey;
+  try {
+    // A renewal outlives the CSK it replaces (KeyClient::make_csk).
+    const auto &held = found->second.csk->properties;
+    std::tie(csk, mikey) = keys_->make_csk(user_id, renewal && held ? held->expiry_unix_seconds : 0);
+  } catch (const std::exception &error) {
+    event("csk_download_refused", {{"user_id", user_id}, {"reason", error.what()}});
+    return;
+  }
+  const auto sip = found->first;
+  sip_.request("MESSAGE", sip, "application/mikey", mikey,
+               {{"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::icsi) + "\";require;explicit"},
+                {"P-Asserted-Service", std::string(mcdata::icsi)}},
+               [this, sip, user_id, csk](const SipResponse &response) {
+                 if (response.status_code < 200) return;
+                 const auto user = users_.find(sip);
+                 if (response.status_code != 200 || user == users_.end() || user->second.id != user_id) {
+                   event("csk_download_failed", {{"user_id", user_id}, {"status", response.status_code}});
+                   return;
+                 }
+                 replace_csk(user->second, csk, true, std::time(nullptr));
+                 event("csk_downloaded", {{"user_id", user_id}, {"csk_id", csk.csb_id}});
+               });
+  event("csk_download_sent", {{"user_id", user_id},
+                              {"csk_id", csk.csb_id},
+                              {"expiry", csk.properties ? csk.properties->expiry_unix_seconds : 0},
+                              {"renewal", renewal}});
+}
+
+//------------------------------------------------------------------------------
+// TS 33.180 clauses 9.2.1.2 and 9.2.1.4: a served user's CSK is renewed by a key download before its Expiry time
+// (CskRenewals), one the client replaced in the meantime excepted.
+void DataServer::csk_renewal_tick(std::uint64_t now) {
+  if (!keys_ || !protects_xml()) return;
+  for (const auto &renewal : csk_renewals_.due(users_, *keys_, cfg_, now))
+    pending_.push_back([this, renewal] {
+      const auto user = users_.find(renewal.sip);
+      if (user == users_.end() || !user->second.csk || user->second.csk->csb_id != renewal.csk_id) return;
+      send_csk_download(renewal.id, true);
+    });
 }
 
 } // namespace mcx

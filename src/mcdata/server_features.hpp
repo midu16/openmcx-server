@@ -75,6 +75,14 @@ inline bool may_activate_adhoc_alert(const Json &profile) { return may_adhoc_ale
 inline bool may_cancel_adhoc_alert(const Json &profile) { return may_adhoc_alert(profile, true); }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.2.10: <allow-to-recv-adhoc-group-emergency-alert-participants-info> of the MCData user profile
+// (the "mcdata" object's "adhoc_alert_participants"); in all other cases not authorised.
+inline bool may_receive_adhoc_alert_participants(const Json &profile) {
+  const auto data = profile.is_object() ? profile.value("mcdata", Json::object()) : Json::object();
+  return data.is_object() && data.value("adhoc_alert_participants", false);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 16.2A.3.2 step 4 d): the members told of the cancellation of an ad hoc group emergency alert: the
 // members of the ad hoc group and the alert's originator, except the sender of the cancellation, which the receipt of
 // step 4 g) answers.

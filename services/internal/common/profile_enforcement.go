@@ -160,6 +160,7 @@ func applyProfile(user User, doc profileXML) User {
 		policy.Adhoc = data["allow-adhoc-group-data-comn"]
 		policy.AdhocParticipation = data["allow-adhoc-group-data-comn-participation"]
 		policy.FunctionalAliasTakeover = data["allow-takeover-functional-alias-other-user"]
+		policy.FunctionalAliasQuery = data["allow-query-functional-alias-other-user"]
 		policy.EmergencyAlert = data["allow-activate-emergency-alert"]
 		policy.AlertCancel = data["allow-cancel-emergency-alert"]
 		policy.AlertCancelAnyUser = data["allow-cancel-emergency-alert-any-user"]
@@ -268,6 +269,9 @@ func (svc *service) effectiveUserWith(user User, selected map[string]*int) User 
 			user.MCData = &MCDataPolicy{}
 		} else {
 			user.MCData = applyMCDataProfile(configured.MCData, doc, svc.cfg.Endpoints.KMS)
+			if limit := profileLimit(doc.OnNetwork.MaxAffiliationsN2); limit != user.MaxAffiliations {
+				user.MCData.MaxAffiliations = &limit
+			}
 		}
 	}
 	if record, ok := svc.storedLocationDocument(configured); ok {
@@ -338,6 +342,7 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 	policy.StoreComms = rights["allow-store-comms-in-msgstore"]
 	policy.StorePrivateComms = rights["allow-store-private-comms-in-msgstore"]
 	policy.FunctionalAliasTakeover = rights["allow-takeover-functional-alias-other-user"]
+	policy.FunctionalAliasQuery = rights["allow-query-functional-alias-other-user"]
 	policy.FunctionalAliasBinding = rights["allow-functional-alias-binding-with-group"]
 	policy.IncomingAny = rights["allow-one-to-one-communication-from-any-user"]
 	policy.EmergencyGroup = rights["allow-emergency-group-call"]
@@ -352,6 +357,7 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 	policy.RecommendAffiliation = rights["allow-recommend-to-affiliate-other-users"]
 	policy.AdhocAlert = rights["allow-activate-adhoc-group-emergency-alert"]
 	policy.AdhocAlertCancel = rights["allow-cancel-adhoc-group-emergency-alert"]
+	policy.AdhocAlertParticipants = rights["allow-to-recv-adhoc-group-emergency-alert-participants-info"]
 
 	policy.Organization = doc.Common.Organization
 	policy.MaxData1To1 = 0 // no limit
@@ -368,6 +374,12 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 		policy.AlertGroups = nil
 	} else if len(policy.AlertGroups) == 0 || policy.AlertGroups[0] != alert.URI {
 		policy.AlertGroups = []string{alert.URI}
+	}
+
+	if alert := doc.OnNetwork.OneToOneAlert.Entry; alert.EntryInfo == "UsePreConfigured" && alert.URI != "" {
+		policy.PrivateAlertRecipients = []string{alert.URI}
+	} else if len(policy.PrivateAlertRecipients) < 2 {
+		policy.PrivateAlertRecipients = nil
 	}
 
 	policy.Targets, policy.TargetKMS, policy.IncomingFrom = nil, nil, nil
@@ -399,6 +411,7 @@ func applyMCDataProfile(configured *MCDataPolicy, doc mcdataProfileXML, kms stri
 			policy.IncomingFrom = append(policy.IncomingFrom, entry.ID.URI)
 		}
 	}
+	policy.MaxAffiliations = nil // the user's own limit, unless the document has another (the caller)
 	policy.ImplicitAffiliations, policy.StoreGroupComms = nil, nil
 	if list := doc.OnNetwork.ImplicitAffiliations; list != nil {
 		for _, entry := range list.Entries {

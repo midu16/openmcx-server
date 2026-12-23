@@ -229,6 +229,16 @@ void SipEngine::Impl::respond_deferred(const std::string &transaction_id, const 
   if (request->method() == resip::SUBSCRIBE && !request->header(resip::h_To).exists(resip::p_tag) &&
       response.status_code / 100 == 2)
     return accept_subscription(*request, response);
+  // RFC 6665 section 4.2.1: the 2xx to a deferred SUBSCRIBE refresh carries the notifier's Contact, as one answered at
+  // once (receive_in_dialog).
+  if (request->method() == resip::SUBSCRIBE && response.status_code / 100 == 2 &&
+      get_header(response.headers, "Contact").empty())
+    if (const auto dialog = dialogs.find(request->header(resip::h_CallId).value().c_str()); dialog != dialogs.end()) {
+      auto refreshed = response;
+      refreshed.headers.insert(refreshed.headers.begin(), {"Contact", dialog->second->contact});
+      send_response(*request, refreshed);
+      return;
+    }
   send_response(*request, response);
   // RFC 6665 section 4.1.3: a NOTIFY with Subscription-State "terminated", accepted, ends the subscription, as for one
   // answered at once (receive_in_dialog).

@@ -144,7 +144,7 @@ flowchart LR
 | `src/mcptt/` | `McpttServer`: the MCPTT service hooks of `McServer` and the floor control server interface | `mcptt_server.hpp`, `floor_control.cpp` |
 | `src/mcvideo/` | `McvideoServer`: transmission and reception control, video relay, video push and pull with the server, recording | `transmission_control.cpp`, `video_media.cpp`, `video_push_pull.cpp`, `recording.cpp` |
 | `src/mcdata/` | `DataServer`: the MCData server, one topic per file | `sip_dispatch.cpp`, `message.cpp`, `sds.cpp`, `delivery.cpp`, `file_distribution.cpp`, `media_session.cpp`, `media_delivery.cpp`, `release.cpp`, `ipconn.cpp`, `emergency_alert.cpp`, `protection.cpp`, `split.cpp` |
-| `src/media/` | Media plane codecs: floor control and its arbitrator, transmission control coding, AMR-WB and RTP, H.264, MSRP, GRE | `floor.cpp`, `transmission.cpp`, `media.cpp`, `video.cpp`, `msrp.cpp`, `ipconn.cpp` |
+| `src/media/` | Media plane codecs: floor control and its arbitrator, transmission control coding, AMR-WB and RTP, H.264, MSRP, ICE over TCP under it, GRE | `floor.cpp`, `transmission.cpp`, `media.cpp`, `video.cpp`, `msrp.cpp`, `ice_tcp.cpp`, `ipconn.cpp` |
 | `src/protocol/` | XML and SDP documents of the MC services (libxml2) | `service_info.cpp` (mcptt-info, mcvideo-info), `sdp.cpp`, `mcdata.cpp` (mcdata-info and the binary messages of TS 24.282 clause 15), `affiliation.cpp`, `resource_lists.cpp`, `conference.cpp` |
 | `src/security/` | Keys and protection: MIKEY-SAKKE, ECCSI, SRTP/SRTCP, XML protection, the KMS client, HTTPS/OIDC client | `keying.cpp`, `security.cpp`, `xml_security.cpp`, `key_client.cpp`, `key_documents.cpp`, `http.cpp` |
 | `src/location/` | Location documents (TS 24.379 annex F.3 and siblings) and SEAL location documents (TS 24.545) | `location.cpp`, `seal_location.cpp` |
@@ -295,7 +295,9 @@ server's peers), `mcdata.controller` (required on a participating server, a conf
 that peer, then `message_from` or `media_invite_from` as for a served user) or `peer_terminating` (the participating
 function: sent on to the user's client, the answer passed back). A participating server passes its users' requests on
 once its own checks are done (`relay_message`, `relay_invite`, with its PSI asserted) and keeps the two dialogs of a
-media plane communication paired (`DialogRelay`; the MSRP media go between the client and the controlling server).
+media plane communication paired (`DialogRelay`). It also carries the MSRP: `relay_media_offer` and `relay_media_answer`
+(`src/mcdata/split_media.cpp`) put its address and MSRP URI into the SDP, and `MediaRelay` (`src/mcdata/media_relay.cpp`) passes
+the SENDs and their responses on between its two endpoints.
 The controlling server sends to a user served by a peer at the peer's PSI (`request_target`, `request_headers`).
 
 ## 4. Walkthroughs
@@ -646,16 +648,15 @@ OpenMCS applies TS 33.180 in four layers. Where each applies in the request pipe
   canonicalises SignedInfo in its document by its CanonicalizationMethod (Canonical XML 1.0 or 1.1, Exclusive XML
   Canonicalization, with or without comments), refuses a SignedInfo without one and an HMACOutputLength below 128
   bits, and %-decodes the cid URLs (`xmlsec::sign`, `verify`).
-- **CSK key download.** `csk-download <MC service ID>` on the control FIFO of the MCPTT or MCVideo server
-  (`McServer::send_csk_download`, TS 24.379 clause 7.3.7); the server uses the new CSK after the client's 200 (OK).
+- **CSK key download.** `csk-download <MC service ID>` on the control FIFO of the MCPTT, MCVideo or MCData
+  server (`McServer::send_csk_download`, `DataServer::send_csk_download`, clause 7.3.7); the server uses the new CSK after the client's 200 (OK).
 - **CSK renewal.** A served user's CSK with an Expiry time is renewed by a key download `security.csk_renewal_lead_s`
-  (default 600, at most half the key period) before that time (`McServer::csk_renewal_tick`, TS 33.180 clauses 9.2.1.2
+  (default 600, at most half the key period) before that time (`CskRenewals` in `src/server/parts/served_users.hpp`, TS 33.180 clauses 9.2.1.2
   and 9.2.1.4), with confidentiality protection enabled (clause 7.3.7); the new CSK lasts to the end of the key period
   that contains the old one's Expiry time (`KeyClient::make_csk`). The Linux client uploads a new CSK with each service
   authorisation (TS 24.379 clause 7.2.2 step 3) and renews its authorisation itself 30 s before the Expiry time of a CSK
-  the server has not renewed. The MCData server sends no key download: the client's MCData authorisation carries a new
-  CSK each time (TS 24.282 clause 7.2.2 step 3), which replaces the one held (`DataServer::authorise`, `replace_csk` in
-  `src/server/parts/served_users.cpp`); the CSK replaced by a renewal still opens what the client sent under it for
+  the server has not renewed. At the MCData server the CSK of a key download or of a renewed authorisation replaces the
+  one held (`replace_csk` in `src/server/parts/served_users.cpp`), which still opens what the client sent under it for
   `csk_replaced_grace_s` (30 s, `receiving_csk`). The labs `csk-renewal` and `csk-renewal-integrity` run with a
   two-minute key period (the KMS's `security.kms_key_period_seconds`, fixture flag `--kms-key-period`) and cover the
   three services.
@@ -874,6 +875,8 @@ affiliations, functional aliases, document subscriptions, XML protection counter
 ports in use, regroups, group priorities, the policy clients (`pcf`, `rx`), and the calls (`sessions`).
 `openmcx-mcptt-server --config FILE --status` prints it; `--command TEXT` writes a command to the control FIFO. There is
 no HTTP status endpoint on the C++ servers.
+A write that fails does not end the server: it logs the event `status_write_failed` once, keeps the last file and tries
+again at the next interval (`status_write_recovered`).
 
 ### 8.3 Health checks
 

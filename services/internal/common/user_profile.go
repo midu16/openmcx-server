@@ -565,6 +565,7 @@ func profileRights(user User) []profileRight {
 		mcdata(mcdataPolicy.Adhoc, "allow-adhoc-group-data-comn")
 		mcdata(mcdataPolicy.AdhocParticipation, "allow-adhoc-group-data-comn-participation")
 		mcdata(mcdataPolicy.FunctionalAliasTakeover, "allow-takeover-functional-alias-other-user")
+		mcdata(mcdataPolicy.FunctionalAliasQuery, "allow-query-functional-alias-other-user")
 		mcdata(mcdataPolicy.EmergencyAlert, "allow-activate-emergency-alert")
 		mcdata(mcdataPolicy.AlertCancel, "allow-cancel-emergency-alert")
 		mcdata(mcdataPolicy.AlertCancelAnyUser, "allow-cancel-emergency-alert-any-user")

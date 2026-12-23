@@ -819,7 +819,7 @@ def main():
         '116': 403,
         '206': 403,
         '207': 488,
-        '163': 404,
+        '113': 404,
         '145': 403,
         '238': 403,
         '240': 403,
@@ -842,13 +842,12 @@ def main():
     # <max-data-size-sds-bytes> has its MSRP SEND answered 403 by the server (warning 218 cannot occur over the
     # signalling plane: the lab's limit is above the signalling plane limit, whose 203 applies first). The MSRP
     # connections use ephemeral ports, so every stream is read; an MSRP over TLS connection is not readable.
-    from verify_mcdata_media import msrp_frames  # noqa: E402, PLC0415 (verify_mcdata_media imports this module)
+    from verify_mcdata_media import msrp_frames, msrp_stream  # noqa: E402, PLC0415 (verify_mcdata_media imports this module)
 
     msrp_statuses = [
         frame['kind']
         for _, stream in tcp_streams(args.capture, port=None)
-        if stream.startswith(b'MSRP ') or b'\r\nMSRP ' in stream[:4096]
-        for frame in msrp_frames(stream)
+        for frame in msrp_frames(msrp_stream(stream) or b'')
     ]
     if results.get('media_one_to_one_refused') and msrp_statuses:
         check(

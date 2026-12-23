@@ -1,7 +1,7 @@
 # QoS for call media: N5 and Rx
 
-The MCPTT and MCVideo servers can ask the network's policy control for the QoS of a call's media, as the AF
-(application function) of the access the user is on (TS 24.379 clause 4.13):
+The MCPTT, MCVideo and MCData servers can ask the network's policy control for the QoS of a call's media, as the AF
+(application function) of the access the user is on (TS 24.379 clause 4.13, TS 24.282 clause 4.13):
 
 | Access | Interface | Policy control | Configuration block | Specification |
 |---|---|---|---|---|
@@ -36,6 +36,17 @@ operator policy (TS 29.213, TS 29.513). TS 23.379 clause 5.7.3 asks for QCI 65 f
 
 On Rx, the server offers the MCPTT (or MCVideo) feature in Supported-Features (TS 29.214 clause 5.4.1). It sends
 MCPTT-Identifier in a later request only when the PCRF accepted that feature.
+
+### MCData
+
+The MCData server asks for the media of each client of a communication over the media plane: MSRP over TCP (media type
+MESSAGE), and the tunnel of an IP connectivity session over UDP (APPLICATION), one component with one flow. A client
+that connects to the server does so from a port of its own, so its port is left out of the flow descriptions. The
+bandwidth is `data_bw_kbps` (1024 by default). Neither interface has an identifier of MCData: `mcpttId`, `mcVideoId`,
+MCPTT-Identifier and MCVideo-Identifier are not sent as such; on Rx the namespace of the communication's Resource-Priority
+goes into MCPTT-Identifier. `af_app_id` and `dnn` of the `pcf` block are `mcdata` by default. The `rx` block needs its own
+`diameter_config`. With separate servers the participating server asks for the MSRP of its clients, except for the media
+of a pre-established session, and the controlling server for the tunnels of IP connectivity.
 
 ## The `rx` block
 
@@ -85,4 +96,6 @@ features the PCRF accepted, and counters. The events are `rx_enabled`, `rx_sessi
 - The `rx` lab (`tools/regress.py --select rx`): `tests/integration/rx_scenario.py` with a recording mock PCRF
   (`tests/integration/mock_pcrf.py`). It checks each request field by field: group and private calls, emergency
   upgrade and cancel, Re-Auth, abort, a refusal, and a client on WLAN with no Rx session.
+- The MCData probe case MD.gaps.16 (`tests/integration/mcd_conformance.py`): the N5 requests for an SDS session and an IP
+  connectivity session, with `mock_pcf.go`. Rx has unit tests only for MCData.
 - The `pcf-n5` lab does the same for N5 with `tests/integration/mock_pcf.go`.

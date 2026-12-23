@@ -87,6 +87,9 @@ bool is_protected(std::string_view xml);
 // TS 24.379 clause 6.6.2.4.1 for the named elements (local names) of a document: for each one present, whether its
 // content is confidentiality protected. Throws when the document is not well-formed.
 std::map<std::string, bool> element_protection(std::string_view xml, const std::set<std::string> &names);
+// TS 24.379, TS 24.281 and TS 24.282 clause 7.3.1A step 3) a): only one of the two elements of a protected pair of a
+// service authorisation or settings info body (element names with the prefix, "mcptt") is encrypted.
+bool partly_protected_pair(std::string_view info_xml, std::string_view prefix);
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 6.6.2.4.1: the XPK-ID (KeyName, or the key-id of an encrypted URI) of protected content, which

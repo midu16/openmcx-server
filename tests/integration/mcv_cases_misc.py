@@ -1017,6 +1017,31 @@ def _(t):
             f'{r.status("alert")}', f'one controlling function in the lab ({list((ctrl.get("mcvideo") or {}).get("servers", {}))})')
 
 
+@lab_case('split', 'MV.misc.41', 'Split lab: the subscription to the affiliations of a user of the other participating '
+                                 'server, refreshed and ended within its dialog')
+def _(t):
+    b = mid(t, 'probe-b')
+    vf = f'sip:video-field@{D}'
+    presence = {'Event': 'presence'}
+    r = t.run(uas={'A': X.U('probe-a'), 'B': X.U('probe-b')}, steps=[
+        *split_aff({'A': [vf], 'B': [vf]}),
+        S.subscribe('other', 'presence', f'sip:mcvideo@{D}', parts=[[VIDEO_INFO, minfo(b)]], expires='4294967295'),
+        S.wait(1),
+        S.request('refresh', 'SUBSCRIBE', dialog='other', headers={**presence, 'Expires': '4294967295'}),
+        S.wait(0.7),
+        S.request('end', 'SUBSCRIBE', dialog='other', headers={**presence, 'Expires': '0'}),
+        S.wait(1.2),
+    ])
+    last = [header(m, 'Subscription-State') or '' for m in r.incoming(ua='A', method='NOTIFY')]
+    t.check('probe-a (mcvideo-part-1) subscribes to the affiliations of probe-b (mcvideo-part-2)', 'passed on: 200',
+            R('8.2.2.2.10/p3'), r.status('other') == 200, '200', f'{r.status("other")} {X.show(r.final("other"))}')
+    for step, text in (('refresh', 'refreshes it'), ('end', 'ends it (Expires 0)')):
+        t.check(f'probe-a {text} within the dialog', 'passed on, the answer of the other server passed back: 200',
+                R('8.2.2.2.10/p3'), r.status(step) == 200, '200', f'{r.status(step)} {X.show(r.final(step))}')
+    t.check('the ended subscription', 'a last NOTIFY with Subscription-State terminated', R('8.2.2.2.10/p3'),
+            bool(last) and last[-1].startswith('terminated'), 'terminated', str(last[-3:]))
+
+
 @lab_case('split', 'MV.misc.23', 'Split lab: functional alias and affiliation entries after expiry: a new activation '
                                  'or affiliation published again to the controlling function', slow=True)
 def _(t):

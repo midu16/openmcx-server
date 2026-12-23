@@ -153,9 +153,14 @@ std::string Uri::text() const {
 }
 
 //------------------------------------------------------------------------------
-// RFC 4975 section 6: parses an msrp or msrps URI (host, optional port and session, transport).
+// RFC 4975 section 6: parses an msrp or msrps URI (host, optional port and session, transport); of several (an "a=path"
+// through a relay, section 8.2) the first, with the others in `beyond`.
 Uri parse_uri(std::string_view text) {
   Uri uri;
+  if (const auto space = text.find(' '); space != std::string_view::npos) {
+    if (const auto rest = trim(text.substr(space)); !rest.empty()) uri.beyond = parse_path(rest);
+    text = text.substr(0, space);
+  }
   if (text.starts_with("msrps://")) {
     uri.secure = true;
     text.remove_prefix(8);
@@ -457,14 +462,136 @@ struct Endpoint::State {
         SSL_CTX_check_private_key(tls) != 1 || SSL_CTX_load_verify_locations(tls, config.ca_file.c_str(), nullptr) != 1)
       throw std::runtime_error("MSRP TLS configuration failed");
     SSL_CTX_set_verify(tls, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+    // No session is resumed: every connection has a full handshake, the peer's certificate checked against its SDP (RFC
+    // 4975 section 14.4). A client that offers a session of its last connection to this listener is not refused for it.
+    SSL_CTX_set_session_cache_mode(tls, SSL_SESS_CACHE_OFF);
+    SSL_CTX_set_options(tls, SSL_OP_NO_TICKET);
+    SSL_CTX_set_num_tickets(tls, 0);
     server_peer = config.server_peer;
     expected_name = config.expected_name;
     expected_fingerprint = config.expected_fingerprint;
   }
 
+  // RFC 6544: ICE under the connection (use_ice). TLS then runs over memory, its bytes going through the ICE frames.
+  std::optional<IceTcpConfig> ice_config;
+  std::function<void()> ice_selected;
+  std::function<void(const std::string &)> candidate_checked; // check_candidate: this connection only evaluates
+  std::unique_ptr<IceTcp> ice;
+  bool ice_told = false;
+  std::string plain; // what arrived for MSRP over TCP, through the ICE frames
+
+  void start_ice(const std::string &address, std::uint16_t port) {
+    if (!ice_config) return;
+    ice = std::make_unique<IceTcp>(*ice_config, address, port);
+    ice_told = false;
+    plain.clear();
+  }
+
+  // Helper: the bytes of an ICE connection both ways: reads what arrived, then sends what ICE and TLS have. Returns why
+  // the connection ended, empty while it stands; throws what ICE refuses.
+  std::string exchange() {
+    std::string ended;
+    char buffer[8192];
+    for (;;) {
+      const auto received = ::recv(connection, buffer, sizeof(buffer), 0);
+      if (received > 0) {
+        const auto application = ice->received(std::string_view(buffer, static_cast<std::size_t>(received)));
+        if (session)
+          BIO_write(SSL_get_rbio(session), application.data(), static_cast<int>(application.size()));
+        else
+          plain += application;
+        if (plain.size() > max_message) throw std::runtime_error("MSRP message exceeds the accepted size");
+        continue;
+      }
+      if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOTCONN || errno == EINPROGRESS)) break;
+      ended = received == 0 ? "MSRP connection closed by the peer" : "MSRP connection lost while reading";
+      if (session) BIO_set_mem_eof_return(SSL_get_rbio(session), 0);
+      break;
+    }
+    send_frames();
+    return ended;
+  }
+
+  void send_frames() {
+    if (session && ice->selected()) {
+      char buffer[8192];
+      for (int size; (size = BIO_read(SSL_get_wbio(session), buffer, sizeof(buffer))) > 0;)
+        ice->send(std::string_view(buffer, static_cast<std::size_t>(size)));
+    }
+    auto &out = ice->outgoing();
+    while (!out.empty()) {
+      const auto sent = ::send(connection, out.data(), out.size(), MSG_NOSIGNAL);
+      if (sent <= 0) break; // not yet connected or full: the next poll; a lost connection shows when read
+      out.erase(0, static_cast<std::size_t>(sent));
+    }
+  }
+
+  // Helper: moves an ICE connection on; false while its pair is not selected, or when it ended or failed.
+  bool ice_ready() {
+    std::string ended;
+    try {
+      ended = exchange();
+      if (ended.empty() && ice->expired()) ended = "ICE checks without a result";
+    } catch (const std::exception &error) {
+      if (connection >= 0) send_frames(); // the STUN error response
+      ended = error.what();
+    }
+    if (ice->selected() && !ice_told) {
+      ice_told = true;
+      if (candidate_checked) {
+        shutdown();
+        std::exchange(candidate_checked, {})({});
+        return false;
+      }
+      if (ice_selected) ice_selected();
+    }
+    // A listener's connection that ends before its peer named itself (RFC 6135) was only the evaluation of a candidate,
+    // or refused: no communication's connection, so nothing is told and the next one is awaited.
+    if (!ended.empty() && persistent && listener >= 0 && peer.host.empty() && !handshaken && plain.empty()) {
+      drop_connection();
+      return false;
+    }
+    // What arrived before the end is still read by read().
+    if (!ended.empty() && (!ice->selected() || (!session && plain.empty()))) {
+      if (candidate_checked) {
+        shutdown();
+        std::exchange(candidate_checked, {})(ended);
+      } else {
+        fail(ended);
+      }
+      return false;
+    }
+    return ice->selected();
+  }
+
+  // The connection to the peer's address, with ICE when the endpoint uses it.
+  void open(const std::string &name, std::uint16_t port) {
+    connection = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (connection < 0) throw std::runtime_error("MSRP socket failure");
+    int flag = 1;
+    setsockopt(connection, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
+    sockaddr_in remote{};
+    remote.sin_family = AF_INET;
+    remote.sin_port = htons(port);
+    const auto host = resolve(name);
+    if (inet_pton(AF_INET, host.c_str(), &remote.sin_addr) != 1) throw std::runtime_error("MSRP peer address");
+    if (::connect(connection, reinterpret_cast<sockaddr *>(&remote), sizeof(remote)) < 0 && errno != EINPROGRESS)
+      throw std::runtime_error("MSRP connect: " + std::string(std::strerror(errno)));
+    start_ice(host, port);
+  }
+
   void start_tls(bool server) {
     session = SSL_new(tls);
-    if (!session || SSL_set_fd(session, connection) != 1) throw std::runtime_error("MSRP TLS session failed");
+    if (!session) throw std::runtime_error("MSRP TLS session failed");
+    if (ice) {
+      auto *in = BIO_new(BIO_s_mem()), *out = BIO_new(BIO_s_mem());
+      if (!in || !out) throw std::runtime_error("MSRP TLS session failed");
+      BIO_set_mem_eof_return(in, -1);
+      BIO_set_mem_eof_return(out, -1);
+      SSL_set_bio(session, in, out);
+    } else if (SSL_set_fd(session, connection) != 1) {
+      throw std::runtime_error("MSRP TLS session failed");
+    }
     if (server)
       SSL_set_accept_state(session);
     else {
@@ -539,11 +666,29 @@ struct Endpoint::State {
   std::string incoming, outgoing;
   // Reassembly of a chunked message (RFC 4975 section 5.1), by Message-ID.
   std::map<std::string, Message> partial;
-  std::map<std::string, std::string> outstanding; // SENDs of ours that are not answered yet: transaction -> Message-ID
+  // SENDs of ours that are not answered yet, by transaction: the Message-ID and, of one passed on for another endpoint,
+  // who is told the answer.
+  struct Sent {
+    std::string message_id;
+    Answered answered;
+  };
+  std::map<std::string, Sent> outstanding;
   std::string binding;                            // the transaction of our binding SEND while it is unanswered
   // TS 24.582 clauses 6.1.1.2.1 p4 2. and 7.1.2.1 (RFC 4975 section 5.1): the further chunks of a message wait for the
   // 200 (OK) response to the chunk before; one SEND chunk of ours is in flight at a time.
-  std::deque<Message> waiting;
+  struct Waiting {
+    Message chunk;
+    Answered answered;
+  };
+  std::deque<Waiting> waiting;
+
+  // RFC 4975 section 7.1: the To-Path of a SEND: the peer and the hops after it. The From-Path: this endpoint and the
+  // hops before it.
+  static std::vector<Uri> path_of(const Uri &first) {
+    std::vector<Uri> path{first};
+    path.insert(path.end(), first.beyond.begin(), first.beyond.end());
+    return path;
+  }
 
   ~State() {
     shutdown();
@@ -554,6 +699,7 @@ struct Endpoint::State {
   // close_notify alert, once, without waiting for the peer's (the connection is closed right after).
   void close_notify() {
     if (handshaken && connection >= 0) without_sigpipe([&] { return SSL_shutdown(session); });
+    if (ice && connection >= 0) send_frames();
     ERR_clear_error();
   }
 
@@ -564,6 +710,7 @@ struct Endpoint::State {
       session = nullptr;
     }
     handshaken = false;
+    ice.reset();
     if (connection >= 0) ::close(connection);
     if (listener >= 0) ::close(listener);
     connection = listener = -1;
@@ -586,6 +733,7 @@ struct Endpoint::State {
       session = nullptr;
     }
     handshaken = false;
+    ice.reset();
     if (connection >= 0) ::close(connection);
     connection = -1;
     peer = Uri{};
@@ -612,20 +760,30 @@ struct Endpoint::State {
   // "shall wait for a 200 (OK) response to each MSRP SEND request sent").
   void advance() {
     if (!outstanding.empty() || waiting.empty()) return;
-    const auto next = std::move(waiting.front());
+    auto next = std::move(waiting.front());
     waiting.pop_front();
-    outstanding.emplace(next.transaction, next.message_id);
-    queue(next);
+    outstanding.emplace(next.chunk.transaction, Sent{next.chunk.message_id, std::move(next.answered)});
+    queue(next.chunk);
   }
 
   void flush() {
-    if (session && !handshake()) return;
+    if (ice && !ice->selected()) return;
+    if (session && !handshake()) {
+      if (ice && connection >= 0) send_frames();
+      return;
+    }
+    if (ice && !session && connection >= 0) {
+      ice->send(std::exchange(outgoing, {}));
+      send_frames();
+      return;
+    }
     while (connection >= 0 && !outgoing.empty()) {
       if (session) {
         const auto sent =
             without_sigpipe([&] { return SSL_write(session, outgoing.data(), static_cast<int>(outgoing.size())); });
         if (sent > 0) {
           outgoing.erase(0, static_cast<std::size_t>(sent));
+          if (ice) send_frames();
           continue;
         }
         const auto error = SSL_get_error(session, sent);
@@ -644,14 +802,15 @@ struct Endpoint::State {
     }
   }
 
-  // RFC 4975 section 7.1.2: the response to one SEND chunk, unless its sender declined reports (Failure-Report "no").
+  // RFC 4975 section 7.1.2: the response to one SEND chunk, unless its sender declined it: Failure-Report "no", or
+  // "partial" for a 200. Section 7.2: to the previous hop only, the first URI of the From-Path.
   void respond(const Message &chunk, unsigned status, const std::string &comment) {
-    if (chunk.failure_report == "no") return;
+    if (chunk.failure_report == "no" || (chunk.failure_report == "partial" && status == 200)) return;
     Message response;
     response.transaction = chunk.transaction;
     response.status = status;
     response.comment = comment;
-    response.to_path = chunk.from_path;
+    response.to_path = {chunk.from_path.front()};
     response.from_path = std::vector<Uri>{local};
     queue(response);
   }
@@ -687,23 +846,66 @@ struct Endpoint::State {
         callbacks.accept ? callbacks.accept(message) : std::pair<unsigned, std::string>{200, "OK"};
     respond(chunk, status, comment);
     if (status != 200) return;
-    // RFC 4975 section 7.1.2: a sender that asked for a success report ("Success-Report: yes") gets a REPORT for the
-    // whole message once it is received (Status 000 200, the octets received in Byte-Range; TS 24.582 clause
-    // 6.1.1.3.1 step 1).
-    if (message.success_report == "yes") {
-      Message report;
-      report.transaction = random_ident();
-      report.method = "REPORT";
-      report.to_path = message.from_path;
-      report.from_path = std::vector<Uri>{local};
-      report.message_id = message.message_id;
-      report.range_start = 1;
-      report.range_end = message.body.size();
-      report.total = message.body.size();
-      report.report_status = "000 200 OK";
-      queue(report);
-    }
+    report_success(message, message.body.size());
     if (callbacks.message) callbacks.message(message);
+  }
+
+  // RFC 4975 section 7.1.2: a sender that asked for a success report ("Success-Report: yes") gets a REPORT for the
+  // whole message once it is received (Status 000 200, the octets received in Byte-Range; TS 24.582 clause
+  // 6.1.1.3.1 step 1).
+  void report_success(const Message &message, std::uint64_t size) {
+    if (message.success_report != "yes") return;
+    Message report;
+    report.transaction = random_ident();
+    report.method = "REPORT";
+    report.to_path = message.from_path;
+    report.from_path = std::vector<Uri>{local};
+    report.message_id = message.message_id;
+    report.range_start = 1;
+    report.range_end = size;
+    report.total = size;
+    report.report_status = "000 200 OK";
+    queue(report);
+  }
+
+  // RFC 4975 section 5.1: a message in SEND chunks of chunk_size octets with Byte-Range, queued.
+  void queue_chunks(const Message &message, const Answered &answered) {
+    const auto total = message.body.size();
+    for (std::size_t at = 0; at < total || at == 0; at += chunk_size) {
+      Message chunk;
+      chunk.transaction = random_ident();
+      chunk.method = "SEND";
+      chunk.message_id = message.message_id;
+      chunk.to_path = path_of(peer);
+      chunk.from_path = message.from_path;
+      chunk.content_type = message.content_type;
+      chunk.body = message.body.substr(at, chunk_size);
+      chunk.range_start = at + 1;
+      chunk.range_end = at + chunk.body.size();
+      chunk.total = total;
+      chunk.complete = at + chunk_size >= total;
+      chunk.success_report = message.success_report; // RFC 4975 section 7.1.2
+      waiting.push_back({std::move(chunk), answered});
+      if (total == 0) break;
+    }
+    advance();
+    flush();
+  }
+
+  // The response to a chunk passed on for another endpoint: told to it; after another status than 200 the further
+  // chunks of the message are not sent (RFC 4975 section 7.1.1) and are answered the same.
+  void answer_passed(std::map<std::string, Sent>::iterator answered, unsigned status, const std::string &comment) {
+    const auto sent = std::move(answered->second);
+    outstanding.erase(answered);
+    std::vector<Answered> told{sent.answered};
+    if (status != 200) {
+      for (const auto &entry : waiting)
+        if (entry.chunk.message_id == sent.message_id && entry.answered) told.push_back(entry.answered);
+      std::erase_if(waiting, [&sent](const Waiting &entry) { return entry.chunk.message_id == sent.message_id; });
+    }
+    advance();
+    flush();
+    for (const auto &tell : told) tell(status, comment);
   }
 
   void read() {
@@ -735,7 +937,8 @@ struct Endpoint::State {
       ended = closed ? "MSRP connection closed by the peer" : "MSRP TLS connection lost while reading";
       break;
     }
-    while (connection >= 0 && !session) {
+    if (ice && !session) incoming += std::exchange(plain, {});
+    while (connection >= 0 && !session && !ice) {
       const auto received = ::recv(connection, buffer, sizeof(buffer), 0);
       if (received == 0) {
         ended = "MSRP connection closed by the peer";
@@ -787,14 +990,18 @@ struct Endpoint::State {
           flush();
           continue;
         }
+        if (answered->second.answered) {
+          answer_passed(answered, message.status, message.comment);
+          continue;
+        }
         if (message.status != 200 && callbacks.refused) {
           // RFC 4975 section 7.1.1 with TS 24.582 clauses 6.1.1.2.1 p5, 6.1.2.5.1 p3, 7.1.2.1 p4: a non-200 response
           // fails the message: its other chunks are no longer waited for and its further chunks are not sent
           // (6.1.1.2.1 p5 1., 6.1.2.5.1 p3 1.: "shall abort transmission of these further MSRP chunks"), and the
           // transfer is not complete
-          const auto id = answered->second;
-          std::erase_if(outstanding, [&id](const auto &entry) { return entry.second == id; });
-          std::erase_if(waiting, [&id](const Message &chunk) { return chunk.message_id == id; });
+          const auto id = answered->second.message_id;
+          std::erase_if(outstanding, [&id](const auto &entry) { return entry.second.message_id == id; });
+          std::erase_if(waiting, [&id](const Waiting &entry) { return entry.chunk.message_id == id; });
           callbacks.refused(message.status, message.comment);
           advance();
           flush();
@@ -825,13 +1032,22 @@ struct Endpoint::State {
         bound = true;
       }
       // A listening endpoint learns the peer from the path of the first request,
-      // which for an active peer is the empty SEND that binds the connection.
-      if (peer.host.empty() && !message.from_path.empty()) peer = message.from_path.front();
+      // which for an active peer is the empty SEND that binds the connection; the hops after it are those of its
+      // SDP (expect_peer) or, without it, of that From-Path.
+      if (peer.host.empty() && !message.from_path.empty()) {
+        peer = message.from_path.front();
+        peer.beyond = expected ? expected->beyond
+                               : std::vector<Uri>(message.from_path.begin() + 1, message.from_path.end());
+      }
       // RFC 4975 section 7.1.2: a REPORT is never answered; it reports on a SEND of ours and is no message for the
       // application.
       if (message.method == "REPORT") continue;
       // RFC 6135: the empty SEND that binds the connection carries nothing to deliver; it is answered (RFC 4975
       // section 7.1.2) like any other SEND.
+      if (callbacks.chunk && (!message.body.empty() || message.aborted)) {
+        callbacks.chunk(message);
+        continue;
+      }
       if (message.body.empty()) {
         respond(message, 200, "OK");
         continue;
@@ -889,17 +1105,7 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
     ::close(state_->listener); // the active endpoint does not accept
     state_->listener = -1;
   }
-  state_->connection = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  if (state_->connection < 0) throw std::runtime_error("MSRP socket failure");
-  int flag = 1;
-  setsockopt(state_->connection, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-  sockaddr_in remote{};
-  remote.sin_family = AF_INET;
-  remote.sin_port = htons(peer.port);
-  const auto host = resolve(peer.host);
-  if (inet_pton(AF_INET, host.c_str(), &remote.sin_addr) != 1) throw std::runtime_error("MSRP peer address");
-  if (::connect(state_->connection, reinterpret_cast<sockaddr *>(&remote), sizeof(remote)) < 0 && errno != EINPROGRESS)
-    throw std::runtime_error("MSRP connect: " + std::string(std::strerror(errno)));
+  state_->open(peer.host, peer.port);
   if (peer.secure) {
     state_->local.secure = true;
     state_->start_tls(false);
@@ -913,9 +1119,9 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
   bind.transaction = random_ident();
   bind.method = "SEND";
   bind.message_id = random_ident();
-  bind.to_path = std::vector<Uri>{peer};
-  bind.from_path = std::vector<Uri>{state_->local};
-  state_->outstanding.emplace(bind.transaction, bind.message_id);
+  bind.to_path = State::path_of(peer);
+  bind.from_path = State::path_of(state_->local);
+  state_->outstanding.emplace(bind.transaction, State::Sent{bind.message_id, {}});
   state_->binding = bind.transaction;
   state_->queue(bind);
 }
@@ -926,33 +1132,74 @@ void Endpoint::connect(const Uri &peer, const Uri &local, Callbacks callbacks, c
 // chunk before it is answered 200 (OK) (State::advance).
 void Endpoint::send(const std::string &content_type, const std::string &body, const SendForm &form) {
   if (state_->peer.host.empty()) throw std::runtime_error("MSRP peer is not known yet");
-  const auto id = random_ident();
-  const auto total = body.size();
-  for (std::size_t at = 0; at < total || at == 0; at += chunk_size) {
-    Message message;
-    message.transaction = random_ident();
-    message.method = "SEND";
-    message.message_id = id;
-    message.to_path = std::vector<Uri>{state_->peer};
-    message.from_path = std::vector<Uri>{state_->local};
-    message.content_type = content_type;
-    message.body = body.substr(at, chunk_size);
-    message.range_start = at + 1;
-    message.range_end = at + message.body.size();
-    message.total = total;
-    message.complete = at + chunk_size >= total;
-    if (form.success_report) message.success_report = "yes"; // RFC 4975 section 7.1.2
-    state_->waiting.push_back(std::move(message));
-    if (total == 0) break;
-  }
+  Message message;
+  message.message_id = random_ident();
+  message.from_path = State::path_of(state_->local);
+  message.content_type = content_type;
+  message.body = body;
+  if (form.success_report) message.success_report = "yes"; // RFC 4975 section 7.1.2
+  state_->queue_chunks(message, {});
+}
+
+//------------------------------------------------------------------------------
+// RFC 4975 section 7.2: the answer to a chunk passed on, once the other side has given it.
+void Endpoint::respond(const Message &chunk, unsigned status, const std::string &comment) {
+  if (state_->connection < 0) return;
+  state_->respond(chunk, status, comment);
+  state_->flush();
+}
+
+//------------------------------------------------------------------------------
+// RFC 4975 section 7.1.2: the REPORT for a message this function passed on and the next hop took.
+void Endpoint::report_success(const Message &message, std::uint64_t size) {
+  if (state_->connection < 0) return;
+  state_->report_success(message, size);
+  state_->flush();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.582 clauses 6.2.1.4.3 to 7.2.5.3 ("forward the received MSRP SEND request ... according to the rules and
+// procedures of IETF RFC 4975"): the next hop is always asked for a response, whatever the sender's Failure-Report; its
+// REPORT, when the sender asked for one, ends here (report_success gives the sender this function's).
+void Endpoint::pass_chunk(const Message &chunk, Answered answered) {
+  if (state_->peer.host.empty()) throw std::runtime_error("MSRP peer is not known yet");
+  auto passed = chunk;
+  passed.transaction = random_ident();
+  passed.to_path = State::path_of(state_->peer);
+  passed.from_path.insert(passed.from_path.begin(), state_->local);
+  passed.failure_report.clear();
+  state_->waiting.push_back({std::move(passed), std::move(answered)});
   state_->advance();
   state_->flush();
 }
 
 //------------------------------------------------------------------------------
-// TS 24.582 clause 6.4.1: several MCData bodies travel in one multipart/mixed body.
-void Endpoint::send_parts(const std::vector<std::pair<std::string, std::string>> &parts, const SendForm &form) {
-  if (parts.size() == 1) return send(parts.front().first, parts.front().second, form);
+// The same for a whole message whose content this function changed (TS 24.582 clause 10.3.3: protected anew).
+void Endpoint::pass_message(const Message &message, Answered answered) {
+  if (state_->peer.host.empty()) throw std::runtime_error("MSRP peer is not known yet");
+  auto passed = message;
+  passed.from_path.insert(passed.from_path.begin(), state_->local);
+  const auto chunks = std::max<std::size_t>(1, (passed.body.size() + chunk_size - 1) / chunk_size);
+  auto left = std::make_shared<std::size_t>(chunks);
+  state_->queue_chunks(passed, [left, answered = std::move(answered)](unsigned status, const std::string &comment) {
+    if (*left == 0) return;
+    if (status != 200)
+      *left = 0;
+    else if (--*left)
+      return;
+    if (answered) answered(status, comment);
+  });
+}
+
+//------------------------------------------------------------------------------
+// Helper: the SEND chunks of this endpoint without a response, sent or waiting.
+std::size_t Endpoint::queued() const { return state_->outstanding.size() + state_->waiting.size(); }
+
+//------------------------------------------------------------------------------
+// TS 24.582 clause 6.4.1: several MCData bodies in one multipart/mixed body.
+std::pair<std::string, std::string> encode_parts(const std::vector<std::pair<std::string, std::string>> &parts,
+                                                 const SendForm &form) {
+  if (parts.size() == 1) return parts.front();
   const auto boundary = "msrp-" + random_ident();
   std::string body;
   auto ordered = parts;
@@ -960,7 +1207,14 @@ void Endpoint::send_parts(const std::vector<std::pair<std::string, std::string>>
   for (const auto &[type, content] : ordered)
     body += "--" + boundary + "\r\nContent-Type: " + type + "\r\n\r\n" + content + "\r\n";
   body += "--" + boundary + "--\r\n";
-  send("multipart/mixed; boundary=" + (form.quoted_boundary ? "\"" + boundary + "\"" : boundary), body, form);
+  return {"multipart/mixed; boundary=" + (form.quoted_boundary ? "\"" + boundary + "\"" : boundary), body};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.582 clause 6.4.1: several MCData bodies travel in one multipart/mixed body.
+void Endpoint::send_parts(const std::vector<std::pair<std::string, std::string>> &parts, const SendForm &form) {
+  const auto [content_type, body] = encode_parts(parts, form);
+  send(content_type, body, form);
 }
 
 //------------------------------------------------------------------------------
@@ -974,9 +1228,18 @@ void Endpoint::poll() {
       state.connection = accepted;
       int flag = 1;
       setsockopt(state.connection, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag));
-      if (state.tls) {
+      if (state.tls || state.ice_config) {
         try {
-          state.start_tls(true);
+          if (state.ice_config) {
+            sockaddr_in remote{};
+            socklen_t length = sizeof(remote);
+            char text[INET_ADDRSTRLEN] = {};
+            if (getpeername(accepted, reinterpret_cast<sockaddr *>(&remote), &length) < 0 ||
+                !inet_ntop(AF_INET, &remote.sin_addr, text, sizeof(text)))
+              throw std::runtime_error("MSRP peer address");
+            state.start_ice(text, ntohs(remote.sin_port));
+          }
+          if (state.tls) state.start_tls(true);
         } catch (const std::exception &error) {
           state.fail(error.what());
           return;
@@ -988,6 +1251,7 @@ void Endpoint::poll() {
     }
   }
   if (state.connection < 0) return;
+  if (state.ice && !state.ice_ready()) return;
   state.flush();
   state.read();
 }
@@ -1004,6 +1268,22 @@ void Endpoint::keep_listening() { state_->persistent = true; }
 //------------------------------------------------------------------------------
 // Helper: the callbacks of the communication now using the endpoint.
 void Endpoint::set_callbacks(Callbacks callbacks) { state_->callbacks = std::move(callbacks); }
+
+//------------------------------------------------------------------------------
+// RFC 6544 sections 7 and 10: ICE under the connections of this endpoint.
+void Endpoint::use_ice(IceTcpConfig config, std::function<void()> selected) {
+  state_->ice_config = std::move(config);
+  state_->ice_selected = std::move(selected);
+}
+
+//------------------------------------------------------------------------------
+// RFC 6544 section 7.1: the evaluation of one candidate of the peer, on a connection of its own.
+void Endpoint::check_candidate(const std::string &address, std::uint16_t port, const IceTcpConfig &config,
+                               std::function<void(const std::string &)> done) {
+  state_->ice_config = config;
+  state_->candidate_checked = std::move(done);
+  state_->open(address, port);
+}
 
 //------------------------------------------------------------------------------
 // RFC 4975 sections 5.4 and 7.3, RFC 6135 section 4: the peer (from the SDP) whose first SEND binds an accepted
@@ -1031,7 +1311,8 @@ void Endpoint::disconnect() {
 // A passive endpoint learns its peer from the binding SEND (RFC 6135), which can arrive after the connection is
 // accepted.
 bool Endpoint::connected() const {
-  return state_->connection >= 0 && (!state_->session || state_->handshaken) && !state_->peer.host.empty();
+  return state_->connection >= 0 && (!state_->ice || state_->ice->selected()) &&
+         (!state_->session || state_->handshaken) && !state_->peer.host.empty();
 }
 
 //------------------------------------------------------------------------------

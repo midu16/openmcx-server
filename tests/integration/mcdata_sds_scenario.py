@@ -593,7 +593,7 @@ def main():
         # then checked with the same request sent raw.
         own_refusals = {'nosds': 'mcdata-allow-short-data-service'}
         for suffix, code, warning, label in [
-            ('nosuch', 404, '163', 'SD-10 unknown group rejected with 404/163'),
+            ('nosuch', 404, '113', 'SD-10 unknown group rejected with 404/113'),
             ('parallel', 403, '116', 'SD-10 group without the sender as MCData member rejected with 116'),
             ('nosds', 403, '206', 'SD-10 group with SDS not allowed rejected with 206'),
             ('nosupport', 488, '207', 'SD-10 group without the SDS enabler rejected with 488/207'),

@@ -15,6 +15,7 @@ namespace mcx {
 // legs of the recipients, which were opened when the transfer was accepted. As for SDS (TS 24.582 clause 6.1.1.3.2,
 // TS 24.282 clause 9.2.3.4.3), the bodies received from the sender are offered to the recipient on a second media
 // plane leg.
+// TS 24.582 7.3.2.2 p1 2.: the SEND requests to the recipients.
 void DataServer::media_file_received(const std::shared_ptr<MediaSession> &session, const msrp::Message &message) {
   const auto declared = session->declared_bytes;
   if (declared && message.body.size() != declared) {
@@ -51,15 +52,20 @@ void DataServer::media_file_received(const std::shared_ptr<MediaSession> &sessio
 // TS 24.582 clauses 6.3.1.3 and 6.3.2.3: an MSRP SEND request received on a leg: its signalling is opened
 // (TS 24.282 clause 6.6.3.3), then it is relayed to the other legs of an SDS session or delivered to
 // each recipient of a standalone SDS.
+// TS 24.582 10.3.3 p1, 10.3.4 p1: a protected payload is passed on as received.
+// TS 24.582 6.3.1.2.2 p1 2.; TS 24.582 6.3.2.2.2 p1 2.: the SEND requests to the recipients.
 void DataServer::media_received(const std::shared_ptr<MediaSession> &session, const msrp::Message &message) {
   if (message.content_type == mcdata::file_mime) return media_file_received(session, message);
   auto bodies = message.parts();
+  // TS 24.582 clause 10.3.4: from the participating function serving the user, under the SPK.
   if (const auto *owner = by_id(session->owner))
-    if (signalling_key(owner->sip)) {
+    if (const bool peer = !owner->peer.empty() && peers_.contains(owner->peer); peer || signalling_key(owner->sip)) {
       std::vector<BodyPart> parts;
       for (const auto &[type, value] : bodies) parts.push_back({type, value});
       try {
-        parts = open_from(*owner, std::move(parts));
+        parts = peer ? unprotect_from_peer(std::move(parts), peers_.at(owner->peer), peer_protection_rules(),
+                                           peer_protection_counts_)
+                     : open_from(*owner, std::move(parts));
       } catch (const std::exception &error) {
         ++signalling_refused_;
         event("mcdata_signalling_refused", {{"user_id", owner->id}, {"media", true}, {"reason", error.what()}});
@@ -220,12 +226,10 @@ const char *DataServer::group_level(const std::string &group) const {
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 6.3.7.1.9: the valid combinations of the priority indications. <alert-ind> is
-// accepted but optional here, since this implementation has no group alert on a
-// session; every other combination is rejected with warning 150.
+// TS 24.282 clause 6.3.7.1.9: the valid combinations of the priority indications (valid_priority_indications); every
+// other combination is rejected with warning 150.
 bool DataServer::valid_priority_combination(const mcdata::Info &info) {
-  if (info.imminent_peril.has_value()) return !info.emergency.has_value() && info.alert != true;
-  return true;
+  return valid_priority_indications(info.emergency, info.imminent_peril, info.alert);
 }
 
 //------------------------------------------------------------------------------
@@ -263,21 +267,118 @@ SipResponse DataServer::reject_priority(const std::string &user, bool emergency,
 }
 
 //------------------------------------------------------------------------------
-// TS 24.282 clause 6.3.7.1.10: an imminent peril request on a group that is already in an
-// in-progress emergency state is answered 200 with warning 149, and the client is
-// told by a SIP INFO request that it participates at the emergency level instead.
-void DataServer::send_priority_info(const std::string &dialog, const std::string &user, const std::string &group,
-                                    std::optional<bool> imminent, std::optional<bool> emergency,
-                                    std::optional<bool> alert) {
+// Helper: whether `other` is another participant's leg of the communication of `leg`, told of its priority: an SDS
+// session's (TS 24.282 clauses 9.2.4.4.5 to 9.2.4.4.8) or a file's (clauses 10.2.5.4.5 to 10.2.5.4.8).
+bool DataServer::priority_peer_leg(const MediaSession &leg, const MediaSession &other) {
+  return !leg.key.empty() && other.key == leg.key && other.dialog != leg.dialog && (other.session || other.file);
+}
+
+//------------------------------------------------------------------------------
+// Helper: the <request-type> of the communication of an established leg (TS 24.282 annex D.1).
+std::string DataServer::leg_request_type(const MediaSession &leg) {
+  if (leg.adhoc) return leg.file ? "adhoc-group-fd-session" : "adhoc-group-sds-session";
+  if (leg.file) return leg.group.empty() ? "one-to-one-fd" : "group-fd";
+  return leg.group.empty() ? "one-to-one-sds-session" : "group-sds-session";
+}
+
+//------------------------------------------------------------------------------
+// Helper: the ICSI of the subservice of a leg (TS 24.282 clause 6.3.7.1.23).
+std::string_view DataServer::leg_icsi(const MediaSession &leg) {
+  return leg.file ? std::string_view(mcdata::fd_icsi) : std::string_view(mcdata::sds_icsi);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 6.3.7.1.1 step 3) a) and 4) a), 6.3.7.1.8 step 1), 6.3.7.1.21 and 6.3.7.1.22 step 4): the header
+// fields of a priority re-INVITE to a participant: the session identity with g.3gpp.mcdata and isfocus, and the
+// Resource-Priority of the level, the normal one upon a cancellation.
+std::vector<SipHeader> DataServer::leg_reinvite_headers(const MediaSession &leg, const char *level) const {
+  std::vector<SipHeader> headers{{"P-Asserted-Service", std::string(leg_icsi(leg))},
+                                 {"Contact", "<" + session_identity(leg.key) + ">;+g.3gpp.mcdata;isfocus"}};
+  for (const auto &header : media_priority_headers(level)) headers.push_back(header);
+  return headers;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.1.12, first list: 1) a SIP 183 (Session Progress), 2) with Require "100rel" and 3) the SDP
+// answer of the final answer (Contact: its session identity with isfocus and the feature tags of MCData, not of the
+// subservice, clause 5.3.1A steps 3) and 4)); its PRACK leads to the UPDATE (priority_update). The
+// 200 (OK) to the PRACK (second list 1)) is the SIP layer's. The final answer is protected here, as it is sent past
+// the protection of the answers in sip_dispatch.cpp (clause 6.5.2.4.1, TS 33.180 annex E.6.10).
+SipResponse DataServer::start_priority_correction(const User &user, const std::shared_ptr<MediaSession> &leg,
+                                                  SipResponse final_answer, const std::string &value) {
+  require_csk_in_use(user.sip, final_answer.parts);
+  final_answer.parts = encrypt_xml(xml_key(user.sip), std::move(final_answer.parts));
+  SipResponse progress;
+  progress.status_code = 183;
+  progress.reason = "Session Progress";
+  progress.reliable = true;
+  progress.local_sdp = final_answer.local_sdp;
+  progress.contact_uri = final_answer.contact_uri;
+  progress.focus = final_answer.focus;
+  progress.on_prack = [this, dialog = leg->dialog, value, final_answer](bool acknowledged) {
+    if (!acknowledged) // the SIP layer refused the INVITE with 500 (RFC 3262 section 3); its dialog ends
+      return event("mcdata_priority_correction_failed", {{"dialog", dialog}, {"reason", "no PRACK"}});
+    pending_.push_back([this, dialog, value, final_answer] { priority_update(dialog, value, final_answer); });
+  };
+  count("media_priority_corrections");
+  event("mcdata_priority_correction", {{"dialog", leg->dialog}, {"user_id", leg->owner}, {"value", value}});
+  return progress;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.1.12, second list 2) to 5): the UPDATE with an SDP offer of this server's media for the
+// client (clauses 9.2.4.4.1 and 10.2.5.4.1: "a=setup:actpass") and the Resource-Priority of the group's state; upon
+// its final response the INVITE gets its final answer. A failed UPDATE does not hold the communication.
+void DataServer::priority_update(const std::string &dialog, const std::string &value,
+                                 const SipResponse &final_answer) {
+  const auto leg = media_session(dialog);
+  if (!leg || !leg->correcting) return;
+  auto offer = leg->sdp;
+  for (const std::string setup : {"a=setup:passive", "a=setup:active"})
+    if (const auto at = offer.find(setup); at != std::string::npos) offer.replace(at, setup.size(), "a=setup:actpass");
+  try {
+    sip_.update_sdp(dialog, offer,
+                    [this, dialog, final_answer](const SipResponse &answer) {
+                      if (answer.status_code < 200) return;
+                      pending_.push_back([this, dialog, final_answer, status = answer.status_code] {
+                        priority_corrected(dialog, final_answer, status);
+                      });
+                    },
+                    {{"Resource-Priority", value}});
+  } catch (const std::exception &error) {
+    event("mcdata_priority_correction_failed", {{"dialog", dialog}, {"reason", error.what()}});
+    priority_corrected(dialog, final_answer, 500);
+  }
+}
+
+//------------------------------------------------------------------------------
+// Helper: the final answer after the correction, and what follows it (the SIP INFO of clause 6.3.7.1.10).
+void DataServer::priority_corrected(const std::string &dialog, const SipResponse &final_answer, int status) {
+  const auto leg = media_session(dialog);
+  if (!leg || !leg->correcting) return;
+  leg->correcting = false;
+  event("mcdata_priority_corrected", {{"dialog", dialog}, {"user_id", leg->owner}, {"status", status}});
+  sip_.answer(dialog, final_answer);
+  if (auto after = std::exchange(leg->after_answer, {})) after();
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.1.10: after a 200 (OK) with warning 149, the client is told by a SIP INFO request what became
+// of its request: step 3 a) a refused emergency alert (<emergency-ind> "true", <alert-ind> "false"), b) a refused alert
+// cancellation (<alert-ind> "true"), c) an imminent peril request on a group in the in-progress emergency state
+// (<imminentperil-ind> "false", <emergency-ind> "true").
+void DataServer::send_priority_info(const MediaSession &leg, std::optional<bool> imminent,
+                                    std::optional<bool> emergency, std::optional<bool> alert) {
+  const auto dialog = leg.dialog, user = leg.owner;
   mcdata::Info info;
-  info.request_type = "group-sds-session";
+  info.request_type = leg_request_type(leg);
   info.request_uri = user;
   info.calling_user = user;
-  info.calling_group = group;
+  info.calling_group = leg.group;
   info.imminent_peril = imminent;
   info.emergency = emergency;
   info.alert = alert;
-  pending_.push_back([this, dialog, user, body = mcdata::info_xml(info)] {
+  pending_.push_back([this, dialog, user, body = mcdata::info_xml(info), icsi = std::string(leg_icsi(leg))] {
     try {
       // TS 24.282 clause 6.3.7.1.2 steps 5 and 6: the controlling function asserts its own identity.
       sip_.request_in_dialog(dialog, "INFO", mcdata::info_mime,
@@ -285,7 +386,7 @@ void DataServer::send_priority_info(const std::string &dialog, const std::string
                              {{"Info-Package", "g.3gpp.mcdata-info"},
                               {"Content-Disposition", "Info-Package"},
                               {"P-Asserted-Identity", "<" + service_uri_ + ">"},
-                              {"P-Asserted-Service", std::string(mcdata::sds_icsi)}});
+                              {"P-Asserted-Service", icsi}});
     } catch (const std::exception &error) {
       event("mcdata_media_failed", {{"reason", error.what()}, {"dialog", dialog}});
     }
@@ -298,12 +399,17 @@ void DataServer::send_priority_info(const std::string &dialog, const std::string
 // the communication are told of the in-progress state with a SIP MESSAGE.
 void DataServer::notify_in_progress_state(const std::string &group, const std::string &originator,
                                           const std::vector<std::string> &participants, bool emergency, bool imminent,
-                                          const std::string &location, std::optional<bool> alert) {
+                                          const std::string &location, std::optional<bool> alert,
+                                          const std::string &originated_by) {
   const auto document = group_document(group);
   if (!document) return;
   const auto settings = document->value("mcdata", Json());
   if (!settings.is_object()) return;
   const std::set<std::string> participating(participants.begin(), participants.end());
+  // TS 24.282 clause 6.3.7.1.3 steps 2) and 3): the alert's <mc-org>.
+  const bool alerted = !location.empty() || alert == true;
+  const auto organization =
+      alerted ? profile(originator).value("mcdata", Json::object()).value("organization", std::string{}) : std::string{};
   unsigned notified = 0;
   for (const auto &member : settings.value("members", Json::array())) {
     if (!member.is_string()) continue;
@@ -316,10 +422,12 @@ void DataServer::notify_in_progress_state(const std::string &group, const std::s
     notice.calling_user = originator;
     notice.emergency = emergency;
     if (!emergency) notice.imminent_peril = imminent;
-    if (!location.empty())
+    if (alerted)
       notice.alert = true;
     else if (alert)
-      notice.alert = alert; // the alert state the caller names (lab group-state, lab_hooks.cpp)
+      notice.alert = alert;
+    notice.organization = organization;
+    if (notice.alert == false) notice.originated_by = originated_by; // clause 16.2.3.2 step 2d-iv-C
     alert_message(*target, notice, location);
     ++notified;
   }
@@ -340,10 +448,7 @@ bool DataServer::group_alert(const SipMessage &request, User &user, const std::s
   const auto policy = profile(user.id).value("mcdata", Json::object());
   EmergencyAlert alert;
   alert.organization = policy.value("organization", std::string{});
-  if (const auto *body = part(request, mcdata::location_mime)) {
-    (void)parse_emergency_location(body->body); // bounded, well-formed Emergency report
-    alert.location = body->body;
-  }
+  alert.location = alert_report(request);
   emergency_alerts_[group][user.id] = alert;
   location = alert.location;
   mcdata::Info receipt; // TS 24.282 clause 6.3.7.1.5, as for an alert of its own
@@ -356,6 +461,43 @@ bool DataServer::group_alert(const SipMessage &request, User &user, const std::s
 
   event("mcdata_emergency_alert", {{"user_id", user.id}, {"group_id", group}, {"with", "priority communication"}});
   return true;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 17.2.5 with clause 6.3.7.1.3 step 4): the location body of an emergency alert that is passed on: the
+// user's location report; a location configuration or request goes to no other user (without_requests), and a body
+// that is no bounded, well-formed Emergency report is left out, the alert going on without it.
+std::string DataServer::alert_report(const SipMessage &request) {
+  for (const auto &body : location_.without_requests(request.parts)) {
+    if (body.content_type != mcdata::location_mime) continue;
+    try {
+      (void)parse_emergency_location(body.body);
+      return body.body;
+    } catch (const std::exception &error) {
+      event("mcdata_alert_location_dropped", {{"reason", error.what()}});
+    }
+  }
+  return {};
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.2.1 (a one-to-one communication): <allow-activate-emergency-alert>, and the <entry> of the
+// profile's <One-to-One-EmergencyAlert>: the targeted user ("UsePreConfigured"), or any ("LocallyDetermined").
+bool DataServer::private_alert_authorised(const std::string &user, const std::string &target) {
+  return authorize_mcdata_private_alert(profile(user).value("mcdata", Json::object()), target);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.7.1.19 step 5) b) (clauses 9.2.4.4.4 and 10.2.5.4.4 for an initial INVITE): the authorised
+// emergency alert of a one-to-one communication is cached; its location goes to the targeted user.
+void DataServer::private_alert(const SipMessage &request, const std::string &user, const std::string &target,
+                               std::string &location) {
+  EmergencyAlert alert;
+  alert.organization = profile(user).value("mcdata", Json::object()).value("organization", std::string{});
+  alert.location = location = alert_report(request);
+  private_alerts_[user][target] = alert;
+  count("media_alerts");
+  event("mcdata_emergency_alert", {{"user_id", user}, {"target", target}, {"with", "priority communication"}});
 }
 
 //------------------------------------------------------------------------------
@@ -376,54 +518,63 @@ bool DataServer::alert_authorised(const std::string &user, const std::string &gr
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 6.3.7.1.1, 6.3.7.1.8 and 6.3.7.1.14: every other leg of the session is told the
 // new in-progress state of the group with a re-INVITE of its own.
+// TS 24.282 10.2.5.4.5 p1 (FD); TS 24.282 9.2.5.2.3.3 p1 (within a pre-established session).
 void DataServer::media_group_notify(const std::shared_ptr<MediaSession> &leg, bool emergency, bool imminent,
                                     const GroupEmergencyRelay &relay, const std::string &organization,
                                     const std::string &originated_by, const std::string &location) {
   for (auto &[dialog, other] : media_) {
-    if (other->key != leg->key || dialog == leg->dialog || !other->session) continue;
+    if (!priority_peer_leg(*leg, *other)) continue;
     other->emergency = emergency;
     other->imminent = imminent;
-    mcdata::Info notice;
-    notice.request_type = "group-sds-session";
-    notice.request_uri = other->owner;
-    notice.calling_user = leg->owner;
-    notice.calling_group = leg->group;
-    notice.emergency = emergency;
-    if (!emergency) notice.imminent_peril = imminent;
-    // TS 24.282 clause 6.3.7.1.1 steps 3 c), 3 d) and 4 b): the emergency alert passed on (clause 6.3.7.1.3: <alert-ind>
-    // "true", <mc-org>, the location body) or <alert-ind> "false", <imminentperil-ind> "false" on an upgrade, the
-    // cancelled alert's <originated-by>.
-    if (relay.emergency) notice.emergency = relay.emergency;
-    if (relay.imminent_peril) notice.imminent_peril = relay.imminent_peril;
-    if (relay.alert) notice.alert = relay.alert;
-    if (relay.alert_details) notice.organization = organization;
-    if (relay.originated_by) notice.originated_by = originated_by;
-    std::vector<BodyPart> bodies{{mcdata::info_mime, mcdata::info_xml(notice)}};
-    if (relay.alert_details && !location.empty()) bodies.push_back({mcdata::location_mime, location});
-    // TS 24.282 clause 6.3.7.1.8 step 1: the session identity with g.3gpp.mcdata and isfocus.
-    auto headers = std::vector<SipHeader>{{"P-Asserted-Service", mcdata::sds_icsi},
-                                          {"Contact", "<" + session_identity(leg->key) + ">;+g.3gpp.mcdata;isfocus"}};
-    for (const auto &header : media_priority_headers(group_level(leg->group))) headers.push_back(header);
-    pending_.push_back([this, dialog, bodies, headers, sdp = other->sdp, owner = notice.request_uri] {
-      try {
-        reinvite_leg(dialog, sdp, seal_for_id(owner, bodies), headers);
-      } catch (const std::exception &error) {
-        event("mcdata_media_failed", {{"reason", error.what()}, {"dialog", dialog}});
-      }
-    });
+    priority_reinvite(dialog, *other, leg->owner, emergency, imminent, relay, organization, originated_by, location);
   }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 6.3.7.1.1, 6.3.7.1.8 and 6.3.7.1.14: the re-INVITE to one participant of a group communication.
+void DataServer::priority_reinvite(const std::string &dialog, const MediaSession &leg, const std::string &originator,
+                                   bool emergency, bool imminent, const GroupEmergencyRelay &relay,
+                                   const std::string &organization, const std::string &originated_by,
+                                   const std::string &location) {
+  mcdata::Info notice;
+  notice.request_type = leg_request_type(leg);
+  notice.request_uri = leg.owner;
+  notice.calling_user = originator;
+  notice.calling_group = leg.group;
+  notice.emergency = emergency;
+  if (!emergency) notice.imminent_peril = imminent;
+  // TS 24.282 clause 6.3.7.1.1 steps 3 c), 3 d) and 4 b): the emergency alert passed on (clause 6.3.7.1.3: <alert-ind>
+  // "true", <mc-org>, the location body) or <alert-ind> "false", <imminentperil-ind> "false" on an upgrade, the
+  // cancelled alert's <originated-by>.
+  if (relay.emergency) notice.emergency = relay.emergency;
+  if (relay.imminent_peril) notice.imminent_peril = relay.imminent_peril;
+  if (relay.alert) notice.alert = relay.alert;
+  if (relay.alert_details) notice.organization = organization;
+  if (relay.originated_by) notice.originated_by = originated_by;
+  std::vector<BodyPart> bodies{{mcdata::info_mime, mcdata::info_xml(notice)}};
+  if (relay.alert_details && !location.empty()) bodies.push_back({mcdata::location_mime, location});
+  const auto headers = leg_reinvite_headers(leg, group_level(leg.group));
+  // TS 24.282 6.3.7.1.13 p3 1), 2): the re-INVITE, its SDP offer as established with that client.
+  pending_.push_back([this, dialog, bodies, headers, sdp = leg.sdp, owner = notice.request_uri] {
+    try {
+      reinvite_leg(dialog, sdp, seal_for_id(owner, bodies), headers);
+    } catch (const std::exception &error) {
+      event("mcdata_media_failed", {{"reason", error.what()}, {"dialog", dialog}});
+    }
+  });
 }
 
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 9.2.3.4.3, 9.2.4.4.3 and 10.2.5.4.4: the controlling function invites one recipient with an
 // MSRP offer of its own and the mcdata-info (and FD signalling) of the communication; returns the new dialog.
+// TS 24.282 9.2.5.2.3.1 p1: also the recipients of a session set up over a pre-established session.
 std::string DataServer::media_deliver(const std::string &originator, const std::string &target,
                                       const std::string &group, const std::string &message_id,
                                       const std::vector<std::pair<std::string, std::string>> &bodies,
                                       const std::string &key, const std::string &level, const FileOffer *file,
                                       const std::string &alert_location, bool alert, const std::string &called_alias,
                                       bool session, SipResponseHandler answered,
-                                      std::optional<unsigned> used_priority) {
+                                      std::optional<unsigned> used_priority, bool imminent_was) {
   const bool emergency = level == "emergency", imminent = level == "imminent_peril";
   const auto *recipient = by_id(target);
   if (!recipient) return {};
@@ -493,9 +644,17 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
 
   // TS 24.282 clause 6.3.7.1.11 steps 6 and 7: the recipient learns the in-progress state, and
   // step 6c the emergency alert that came with the request (clause 6.3.7.1.3).
-  if (emergency) info.emergency = true;
+  // Step 6 c): without an (authorised) alert <alert-ind> "false" (clauses 9.2.4.4.3 and 10.2.5.4.3 step 1A c)); step 6
+  // d): <imminentperil-ind> "false" when the emergency ends the group's in-progress imminent peril state.
+  if (emergency) {
+    info.emergency = true;
+    info.alert = alert;
+    if (imminent_was) info.imminent_peril = false;
+  }
   if (imminent) info.imminent_peril = true;
-  if (alert) info.alert = true;
+  // TS 24.282 clause 6.3.7.1.3 steps 2) and 3): the originator's organisation with its alert.
+  if (alert)
+    info.organization = profile(originator).value("mcdata", Json::object()).value("organization", std::string{});
   // TS 24.282 clause 9.2.5.2.2.2 step 3 ii a: the MCData-Info with <mcdata-communication-state> "establish-request".
   if (pre) info.communication_state = "establish-request";
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
@@ -518,6 +677,7 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
     pre->communication = "terminating";
     pre->identity = session_identity(key);
     leg->dialog = pre->dialog;
+    leg->remote_address = pre->client.address;
     media_[pre->dialog] = leg;
     std::vector<SipHeader> headers{
         {"Accept-Contact", "*;+g.3gpp.mcdata.sds;require;explicit"},
@@ -564,10 +724,23 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
                                "establish-request");
     return pre->dialog;
   }
+  leg->invited = true;
   const auto dialog = sip_.invite_sdp(
       request_target(*recipient), leg->sdp, parts,
-      [this, message_id, target, answered, weak = std::weak_ptr<MediaSession>(leg)](const SipResponse &response) {
+      [this, message_id, target, answered, originator, group, signalling = file ? file->signalling : std::string{},
+       served = recipient->peer.empty(), weak = std::weak_ptr<MediaSession>(leg)](const SipResponse &response) {
         if (response.status_code < 200) return;
+        if (const auto held = weak.lock()) {
+          held->invited = false;
+          if (ending_legs_.erase(held->dialog) && response.status_code < 300)
+            pending_.push_back([this, dialog = held->dialog] { end_media_leg(dialog); });
+        }
+        // TS 24.282 clauses 10.2.5.3.4 and 24.3.2.1.2 (2xx step 11, other responses step 4) at the terminating
+        // participating function: this server for a user it serves.
+        if (served && !signalling.empty())
+          pending_.push_back([this, target, originator, group, signalling, type = file_answer_type(response)] {
+            participant_fd_notification(target, originator, group, signalling, type);
+          });
         if (response.status_code / 100 == 2)
           if (const auto held = weak.lock()) media_connect_if_passive(held, response);
         if (response.status_code >= 300)
@@ -596,9 +769,10 @@ std::string DataServer::media_deliver(const std::string &originator, const std::
           headers.push_back({"Session-Expires", interval->front()});
           event("mcdata_lab_reaction", {{"reaction", "session-expires"}, {"user_id", target}});
         }
-        // TS 24.282 clause 24.4.2.1.1 step 6: the public user identity of the inviting client.
-        if (adhoc)
-          if (const auto *inviting = by_id(originator)) headers.push_back({"Referred-By", "<" + inviting->sip + ">"});
+        // TS 24.282 clauses 9.2.3.4.3, 9.2.4.4.3, 10.2.5.4.3 and 24.4.2.1.1 step 6: the public user identity of the
+        // inviting client.
+        if (const auto *inviting = by_id(originator); inviting && !inviting->sip.empty())
+          headers.push_back({"Referred-By", "<" + inviting->sip + ">"});
         return request_headers(*recipient, std::move(headers));
       }());
   leg->dialog = dialog;

@@ -32,8 +32,6 @@ void DataServer::lab_command(const std::string &text) {
     lab_cancel_leg(args.front());
   else if (parsed.verb == "file-unavailable")
     lab_file_unavailable(args.front(), args.back() == "deleted");
-  else if (parsed.verb == "csk-download")
-    send_csk_download(args.front());
 }
 
 //------------------------------------------------------------------------------
@@ -188,44 +186,6 @@ void DataServer::lab_file_unavailable(const std::string &which, bool deleted) {
   }
   file_expired(id, found->second,
                deleted ? mcdata::FdNetworkNotificationType::Deleted : mcdata::FdNetworkNotificationType::Expired);
-}
-
-//------------------------------------------------------------------------------
-// TS 24.282 clause 7.2.5 at the client and TS 33.180 clause 5.8 (as TS 24.379 clause 7.3.7 for MCPTT, McServer::
-// send_csk_download): a SIP MESSAGE to the user's public user identity with the MCData ICSI in Accept-Contact and
-// P-Asserted-Service and the new CSK in a MIKEY-SAKKE I_MESSAGE from this function to the user's MCData ID. TS 33.180
-// clause 5.8.2 step 2: the new CSK is used once the client answers 200 (OK); until then, or after another answer, the
-// CSK held stays.
-void DataServer::send_csk_download(const std::string &user_id) {
-  const auto found =
-      std::find_if(users_.begin(), users_.end(), [&user_id](const auto &entry) { return entry.second.id == user_id; });
-  if (!keys_ || found == users_.end() || !found->second.csk) {
-    event("csk_download_refused", {{"user_id", user_id}});
-    return;
-  }
-  keying::KeyMessage csk;
-  std::string mikey;
-  try {
-    std::tie(csk, mikey) = keys_->make_csk(user_id);
-  } catch (const std::exception &error) {
-    event("csk_download_refused", {{"user_id", user_id}, {"reason", error.what()}});
-    return;
-  }
-  const auto sip = found->first;
-  sip_.request("MESSAGE", sip, "application/mikey", mikey,
-               {{"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::icsi) + "\";require;explicit"},
-                {"P-Asserted-Service", std::string(mcdata::icsi)}},
-               [this, sip, user_id, csk](const SipResponse &response) {
-                 if (response.status_code < 200) return;
-                 const auto user = users_.find(sip);
-                 if (response.status_code != 200 || user == users_.end() || user->second.id != user_id) {
-                   event("csk_download_failed", {{"user_id", user_id}, {"status", response.status_code}});
-                   return;
-                 }
-                 user->second.csk = csk;
-                 event("csk_downloaded", {{"user_id", user_id}, {"csk_id", csk.csb_id}});
-               });
-  event("csk_download_sent", {{"user_id", user_id}, {"csk_id", csk.csb_id}});
 }
 
 } // namespace mcx

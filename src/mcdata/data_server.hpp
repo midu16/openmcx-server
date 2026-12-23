@@ -21,6 +21,9 @@
 // TS 24.379 V19.7.0 (Rel-19), RFC 4975.
 #pragma once
 
+#include "media_relay.hpp"
+#include "mcx/af.hpp"
+#include "mcx/diameter.hpp"
 #include "mcx/http.hpp"
 #include "mcx/ipconn.hpp"
 #include "mcx/key_client.hpp"
@@ -39,6 +42,7 @@
 #include "lab_hooks.hpp"
 #include "mcx/group_dynamic_data.hpp"
 #include "media_rules.hpp"
+#include "priority_rules.hpp"
 #include "parts/affiliation_subscriptions.hpp"
 #include "parts/alias_registry.hpp"
 #include "parts/common_services.hpp"
@@ -66,6 +70,19 @@
 #include <sstream>
 
 namespace mcx {
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.3 step 3): the group document could not be retrieved, for another reason than its absence: the
+// request gets the failure status with warning 114 (group_document_failure_status).
+struct GroupDocumentUnavailable : std::runtime_error {
+  GroupDocumentUnavailable(long http_status, const std::string &reason) : std::runtime_error(reason), status(http_status) {}
+  long status; // of the GMS; 0: no answer
+};
+
+//------------------------------------------------------------------------------
+// TS 24.282 annex D.1: the <request-type> of a subscription to a user's functional aliases, and to an alias's users.
+inline constexpr std::string_view alias_status_request = "functional-alias-status-determination";
+inline constexpr std::string_view alias_users_request = "fa-user-status-determination";
+
 //------------------------------------------------------------------------------
 // TS 33.180 annex E.6.10: "The 'Expiry time' element shall define the time in UTC at which the associated key shall
 // no longer be used". A client's CSK that is past its Expiry time (or revoked, annex E.6.9) and would be needed to
@@ -134,11 +151,17 @@ class DataServer {
 
   // The requirements alone (TS 24.282 clause 6.5.2.3.2): without the client's CSK a message they apply to is not sent
   // (sign_outgoing), never in the clear. False until the service configuration document has been read.
+  // TS 24.282 clause 7.3.7, TS 33.180 clause 9.2.1.4: a new CSK to a served user by a key download, by the operator's
+  // command "csk-download <MCData ID>" or as a renewal before the CSK's Expiry time (protection.cpp).
+  CskRenewals csk_renewals_;
+  void send_csk_download(const std::string &user_id, bool renewal = false);
+  void csk_renewal_tick(std::uint64_t now);
   bool protects_xml() const { return signalling_protection_ && signalling_protection_->confidentiality; }
 
   static xmlsec::Key xml_key_of(const keying::KeyMessage &csk, const std::string &id);
 
   std::optional<xmlsec::Key> xml_key(const std::string &sip) const;
+  std::optional<xmlsec::Key> receiving_xml_key(const std::string &sip) const;
 
   static const xmlsec::Profile &xml_profile();
 
@@ -227,6 +250,9 @@ class DataServer {
     std::set<std::string> members;
     std::uint64_t deadline = 0;
     std::string security_group;
+    // <comn-participants-criteria> its participants were determined by, and the user who asked (TS 24.282 clause
+    // 24.4.4.1.1 step 7: a rejoining user must still meet them); empty for a participant list.
+    std::string criteria, initiator;
   };
 
   std::map<std::string, AdhocGroup> adhoc_groups_;
@@ -236,9 +262,24 @@ class DataServer {
   // Functional alias activations (TS 24.282 clause 22.2.2.3.2), as both the server serving the
   // user and the server owning the alias: alias -> MCData IDs in activation order.
   AliasRegistry functional_aliases_;
-  // TS 24.282 clause 22.2.2.2.4: the functional alias status subscriptions (dialog -> MCData ID), and the aliases
-  // each user was last offered for take-over (TS 24.282 clause 3.1).
-  std::map<std::string, std::string> alias_subscriptions_;
+  // The functional alias subscriptions of users, by dialog: to the aliases of a user served here (clause 22.2.2.2.4:
+  // `user`), or, at the server owning it, to the users of an alias (clauses 22.2.2.2.10 and 22.2.2.3.7: `alias`). `peer`:
+  // the server that passed it on (clause 22.2.2.2.9), empty for a client of this server.
+  struct AliasSubscription {
+    std::string subscriber, user, alias, peer;
+  };
+
+  std::map<std::string, AliasSubscription> alias_subscriptions_;
+
+  // TS 24.282 clause 22.2.2.2.8: the questions to the server owning an alias who has activated it, by dialog.
+  struct AliasQuery {
+    std::string alias;
+    std::function<void(const std::vector<std::string> &)> then;
+    std::int64_t sent = 0;
+  };
+
+  std::map<std::string, AliasQuery> alias_queries_;
+  // The aliases each user was last offered for take-over (TS 24.282 clause 3.1).
   std::map<std::string, std::set<std::string>> alias_takeover_possible_;
   // Separate participating and controlling functions. At the server serving the users (TS 24.282 clause 22.2.2.2.2):
   // each served MCData ID's functional alias information entries (alias -> entry), and the subscriptions to a served
@@ -247,12 +288,14 @@ class DataServer {
 
   struct AliasUpstream {
     std::string user, alias;
+    bool ending = false; // de-subscribed: the owning server's last NOTIFY is awaited
   };
 
   std::map<std::string, AliasUpstream> alias_upstream_;
 
   // At the server owning the aliases (TS 24.282 clause 22.2.2.3.4): the serving servers' subscriptions to one user's
-  // status for one alias, by dialog; `ended`: its final NOTIFY is due.
+  // status for one alias, by dialog, or to every user of the alias (clause 22.2.2.3.7: `user` empty); `ended`: its final
+  // NOTIFY is due.
   struct PeerAliasSubscription {
     std::string alias, user;
     bool ended = false;
@@ -268,6 +311,9 @@ class DataServer {
   };
 
   std::map<std::string, std::map<std::string, EmergencyAlert>> emergency_alerts_;
+  // The same for the alerts of emergency one-to-one communications (TS 24.282 clauses 6.3.7.1.19 step 5) b) and
+  // 6.3.7.1.20 step 5) b)): originator -> targeted user -> the alert.
+  std::map<std::string, std::map<std::string, EmergencyAlert>> private_alerts_;
 
   //------------------------------------------------------------------------------
   // SDS messages delivered to each recipient, kept by the participating function
@@ -292,6 +338,7 @@ class DataServer {
     std::set<std::string> recipients, downloaded, rejected;
     std::uint64_t expires = 0;
     std::optional<std::uint8_t> application_id;
+    std::optional<std::string> extended_application_id;
     // Aggregation of the group's FD notifications (TS 24.282 clause 12.2.3 step 15c, TDC1).
     std::vector<BodyPart> collected;
     std::set<std::string> finished; // recipients that reported a final disposition
@@ -325,6 +372,12 @@ class DataServer {
     // its FD SIGNALLING PAYLOAD, for the copies kept in the message store (TS 24.282 clause 21.3.1).
     std::string request_type, file_selector, file_signalling;
     std::string sdp;                     // this leg's own media, repeated in a re-INVITE or its answer
+    // Policy control (policy.cpp): the address of the client's MSRP media, its port when it listens (0: it connects),
+    // and whether policy control was asked for the leg.
+    std::string remote_address;
+    std::uint16_t remote_port = 0;
+    bool policy_asked = false;
+    bool connects = false;               // this server connected to the client's MSRP URI (answer_setup)
     bool originating = false;            // the leg from the sender
     std::vector<std::string> recipients; // the affiliated members of a group request
     std::uint64_t max_bytes = 0;         // a standalone SDS's size limit, checked on arrival (media_accept)
@@ -355,9 +408,20 @@ class DataServer {
     // A file sent on this leg that its recipient has not answered yet: closing
     // the connection before the answer can lose the file in flight.
     bool file_unanswered = false;
+    // The leg's INVITE awaits its final response, and the file went over it: a recipient's MSRP answer may overtake its
+    // 200 (OK), and the leg then ends once that has come (end_leg_answered), not with a CANCEL.
+    bool invited = false, file_delivered = false;
     // The originating leg of a one-to-one FD whose INVITE waits for the invited client's final response (TS 24.282
     // clause 10.2.5.4.4): the invited leg ending does not release the communication (release_waits_for_answer).
+    // Likewise the initiator's leg of an ad hoc group communication until the first invited user's 200 (OK) (clause
+    // 24.4.2.2), with the invited users yet to answer, those who accepted, and the setup time limit.
     bool awaiting_answer = false;
+    std::size_t unanswered = 0, accepted = 0;
+    std::uint64_t answer_deadline = 0;
+    // The originating leg of a group communication whose Resource-Priority is being corrected (TS 24.282 clause
+    // 6.3.7.1.12): what follows the final answer, once it has been sent.
+    bool correcting = false;
+    std::function<void()> after_answer;
     std::uint64_t deadline = 0;
   };
 
@@ -374,6 +438,7 @@ class DataServer {
     ipconn::TunnelMedia origin_peer, target_peer; // each client's end of the tunnel
     std::string origin_sdp, target_sdp;           // this server's end on each leg
     bool established = false;
+    bool policy_asked = false;        // policy control was asked for both ends (policy.cpp)
     std::uint64_t established_at = 0; // for the transmission time limit (TS 24.282 clause 13.2.3.2)
     std::uint64_t deadline = 0;       // the setup timeout, then the idle timeout
     std::uint64_t to_target = 0, to_origin = 0, bytes = 0, dropped = 0;
@@ -389,6 +454,17 @@ class DataServer {
   };
 
   std::map<std::string, std::shared_ptr<MediaSession>> media_;
+
+  // ---- QoS of the media from policy control, N5 or Rx (policy.cpp): TS 24.282 clause 4.13 ----
+  std::shared_ptr<DiameterCore> diameter_core_;
+  std::vector<std::unique_ptr<af::PolicyClient>> policy_clients_;
+  std::uint64_t policy_checked_ = 0;
+  void policy_start();
+  af::PolicyClient *policy_client_for(const std::string &address) const;
+  std::optional<af::SessionRequest> policy_request(const std::string &dialog);
+  void policy_event(af::PolicyClient &client, const af::Event &result);
+  void policy_tick(std::uint64_t now);
+  void policy_stop();
 
   //------------------------------------------------------------------------------
   // Pre-established sessions (TS 24.282 clause 18.3, pre_established.cpp): the participating function's end of a
@@ -418,18 +494,23 @@ class DataServer {
     MsrpMedia client;
     // Separate participating and controlling functions (pre_session_split.cpp, TS 24.282 clause 9.2.5.2.2.1 steps 11
     // to 14): the dialog of the INVITE that carries the communication to the controlling function; this function's
-    // MSRP end towards it (TS 24.582 clause 12: the client's MSRP media stay with the session); the controlling
-    // function's messages waiting for the client's connection; whether every SEND passed on has been answered, and
-    // a leave of the client waiting for that (until relay_leave_deadline); a 2xx with warning 149 waiting for its SIP
+    // MSRP end towards it (TS 24.582 clause 12: the client's MSRP media stay with the session) and the relay between
+    // the two; a leave of the client waiting until every SEND passed on has been answered (until
+    // relay_leave_deadline); a 2xx with warning 149 waiting for its SIP
     // INFO (clause 9.2.5.2.2.1, 2xx step 3), with the MCData-Info and header fields of the 2xx.
     std::string relay_dialog;
     std::shared_ptr<msrp::Endpoint> relay_endpoint;
-    std::deque<std::pair<std::string, std::string>> relay_to_client;
-    bool relay_drained = true, relay_leaving = false, relay_info_pending = false;
+    std::shared_ptr<MediaRelay> relay_media;
+    std::string relay_request; // its <request-type>
+    bool relay_leaving = false, relay_client_gone = false, relay_info_pending = false;
     std::uint64_t relay_leave_deadline = 0;
     mcdata::Info relay_info;
     std::vector<SipHeader> relay_headers;
     std::optional<mcdata::Info> relay_correction; // a SIP INFO that came before its 2xx was handled
+    std::string relay_reason;                     // the Reason of the BYE to the controlling function (clause 24.2.3.2.1 8A)
+    // TS 24.282 clause 24.3.2.2.1 step 10: the REFER of an ad hoc group communication waits for the final response to
+    // its INVITE, which this takes; empty otherwise (adhoc_session.cpp).
+    SipResponseHandler answered;
   };
 
   std::map<std::string, std::shared_ptr<PreSession>> pre_sessions_; // by dialog
@@ -438,7 +519,8 @@ class DataServer {
   // ---- Pre-established sessions with separate participating and controlling functions (pre_session_split.cpp) ----
   void pre_session_relay(const std::shared_ptr<PreSession> &pre, SipMessage invite, const std::string &request_type);
   void pre_relay_answered(const std::string &dialog, const SipResponse &response);
-  void pre_relay_established(const std::shared_ptr<PreSession> &pre);
+  void pre_relay_failed(const std::shared_ptr<PreSession> &pre, const std::string &reason, const SipResponse &response);
+  void pre_relay_established(const std::shared_ptr<PreSession> &pre, bool corrected = false);
   void pre_relay_corrected(const std::shared_ptr<PreSession> &pre, const mcdata::Info &info);
   std::optional<SipResponse> pre_relay_in_dialog(const SipMessage &request);
   std::optional<SipResponse> pre_relay_client_reinvite(const SipMessage &request,
@@ -467,6 +549,9 @@ class DataServer {
   // data communication within the session; clause 24.3.3.2.1: its release or leave by a REFER "BYE".
   SipResponse pre_session_adhoc(const SipMessage &request, const User &user, const std::shared_ptr<PreSession> &pre,
                                 const PreEstablishedReferRequest &refer, mcdata::Info info, SipResponse ok);
+  SipResponse pre_adhoc_answered(const std::string &dialog, const SipResponse &answer, SipResponse ok,
+                                 const std::string &request_type, Json details);
+  void pre_adhoc_unanswered(PreSession &pre);
   void pre_session_adhoc_leave(const std::string &dialog, const std::string &reason);
   void pre_session_reinvite(const std::shared_ptr<PreSession> &pre, const std::string &state, mcdata::Info info,
                             const std::string &contact, std::vector<SipHeader> headers = {}, std::string sdp = {},
@@ -490,6 +575,7 @@ class DataServer {
   void pre_sessions_end(const std::string &owner, const std::string &reason,
                         const std::optional<std::string> &keep_registration = std::nullopt);
   void pre_session_tick();
+  void pre_session_connect(PreSession &pre, msrp::Endpoint::Callbacks callbacks);
   void pre_session_command(const std::string &command);
   Json pre_session_status() const;
 
@@ -595,6 +681,8 @@ class DataServer {
 
   void group_document_changed(const std::string &group, bool removed);
 
+  void pre_session_ice(const std::shared_ptr<PreSession> &pre);
+
   // ---- Functional aliases (functional_alias.cpp): TS 24.282 clause 22.2.2 ----
   Json profile(const std::string &mcdata_id);
 
@@ -604,8 +692,8 @@ class DataServer {
   // the served user's entry the owning server confirmed (TS 24.282 clause 22.2.2.2.7 step 1).
   [[nodiscard]] bool alias_active(const std::string &alias, const std::string &id) const;
 
-  // TS 24.282 clause 22.2.2.2.8: the MCData IDs that have activated an alias, other than the sender; at a
-  // participating server, those of its own users (the server owning the alias resolves the communications to it).
+  // The MCData IDs that have activated an alias, other than the sender; at a participating server, those of its own
+  // users (the server owning the alias resolves the communications to it; ask_alias_users asks that server).
   [[nodiscard]] std::vector<std::string> alias_users(const std::string &alias, const std::string &sender) const;
 
   // TS 24.282 clause 22.2.2.3.6: the functional aliases of a user who logs off or whose authorisation expires are
@@ -614,7 +702,14 @@ class DataServer {
 
   SipResponse functional_alias_publish(const SipMessage &received, User &user, const BodyPart &pidf);
 
-  SipResponse alias_status_subscribe(const SipMessage &request, User &subscriber);
+  // Subscriptions to functional alias status (functional_alias_users.cpp): TS 24.282 clauses 22.2.2.2.4 and 22.2.2.2.8 to
+  // 22.2.2.2.10, 22.2.2.3.7 and 22.2.2.3.8. `peer`: the server that passed the request on.
+  SipResponse alias_status_subscribe(const SipMessage &request, const std::string &subscriber, const std::string &peer);
+  bool alias_query_allowed(const std::string &id);
+  SipResponse alias_resolution_answer(const std::string &alias, std::string_view expires);
+  void notify_alias_users(const std::set<std::string> &aliases);
+  void ask_alias_users(const std::string &alias, std::function<void(const std::vector<std::string> &)> then);
+  SipResponse alias_query_notified(const SipMessage &request);
 
   void notify_alias_status(const std::string &id, const std::string &publish_id);
 
@@ -664,6 +759,7 @@ class DataServer {
   static const BodyPart *part(const SipMessage &request, const char *type);
 
   static bool accepts(const SipMessage &request, std::string_view icsi);
+  static bool accepts_subservice(const SipMessage &request, bool file);
 
   SipResponse reject(int status, const std::string &warning, const std::string &user, const char *what);
 
@@ -741,9 +837,11 @@ class DataServer {
     struct Held {
       std::string state, transaction;
       std::vector<BodyPart> parts;
+      std::vector<SipHeader> headers;
     };
 
     std::string downstream_dialog, upstream_dialog, peer, originator, target, client;
+    std::string event = "presence", accept = "application/pidf+xml";
     bool accepted = false;
     std::vector<Held> pending;
   };
@@ -764,7 +862,12 @@ class DataServer {
   // Clause 8.3.2.10: the SUBSCRIBE forwarded, and the requests in the two dialogs of a forwarded subscription.
   SipResponse relay_affiliation_subscribe(const SipMessage &request, const std::string &originator,
                                           const std::string &target, const std::string &peer, std::uint64_t expires,
-                                          const std::string &client);
+                                          const std::string &client, const std::string &event_package = "presence",
+                                          const std::string &request_type = {});
+  // Clauses 8.3.3.8 (group dynamic data) and 25.3 (the conference event package): a served user's subscription passed on
+  // to the controlling function; and at that function, the one a participating function passed on.
+  SipResponse relay_group_subscribe(const SipMessage &request, const User &user, const std::string &event_package);
+  std::optional<SipResponse> peer_group_subscribe(const SipMessage &request, const std::string &peer);
   SipResponse relayed_affiliation_notify(const SipMessage &request, const std::shared_ptr<SubscriptionRelay> &relay);
   SipResponse relayed_affiliation_resubscribe(const SipMessage &request,
                                               const std::shared_ptr<SubscriptionRelay> &relay);
@@ -800,6 +903,14 @@ class DataServer {
   SipResponse negotiated_affiliation(const SipMessage &request, const std::string &from_peer = {});
 
   void implicit_affiliations(User &user);
+  // The groups the user is affiliated to from now on, with their MCData group information entries (clause 8.3.2.2), and
+  // what follows for the groups joined.
+  void set_groups(User &user, const std::set<std::string> &groups, const std::string &publication);
+  void group_joined(const std::string &id, const std::string &group);
+  [[nodiscard]] unsigned affiliation_limit(const std::string &id);
+  // Clauses 8.3.2.12 to 8.3.2.14: the implicit affiliation of an emergency alert passed on to the controlling function.
+  bool begin_alert_affiliation(User &user, const std::string &group, std::optional<SipResponse> &refused);
+  void end_alert_affiliation(const std::string &id, const std::string &group, bool accepted);
 
   bool affiliated(const std::string &id, const std::string &group);
 
@@ -831,7 +942,12 @@ class DataServer {
   struct AdhocAlert {
     std::string originator, criteria, organization, text, location;
     std::set<std::string> initiators; // the users with an outstanding alert on the group (16.2A.3.1 3) b) iii))
-    std::set<std::string> members;    // the users meeting the criteria (16.2A.3.3 3))
+    std::set<std::string> members;    // the users the alert stands at (16.2A.3.3 3))
+    std::set<std::string> matching;   // the users who met the criteria at the last determination
+    std::set<std::string> acknowledged; // the members whose client answered the alert with a 2xx (16.2A.3.3 1))
+    std::set<std::string> informed;     // the users sent the participant lists (16.2A.3.3 3))
+    std::string asked_by;               // the user of the last request, not one of its participants
+    std::uint64_t checked = 0;          // the time of the last determination
   };
 
   std::map<std::string, AdhocAlert> adhoc_alerts_; // by ad hoc group identity
@@ -842,26 +958,43 @@ class DataServer {
   void adhoc_alert_notify(const std::string &group, const std::string &initiator,
                           const std::pair<std::vector<std::string>, std::vector<std::string>> &changes);
   std::string new_adhoc_group() const;
+  void supervise_adhoc_alerts(std::uint64_t now);
+  void adhoc_alert_participants_changed(const std::string &group, const std::vector<std::string> &invited,
+                                        const std::vector<std::string> &removed);
+  void adhoc_alert_acknowledged(const std::string &group, const std::string &id);
+  std::optional<std::vector<std::string>> criteria_members(const std::string &criteria);
 
   // ---- Regroup using a preconfigured group (regroup.cpp): TS 24.282 clauses 23.2 and 23.3 ----
   struct RegroupState {
     std::string preconfigured, creator;
     std::vector<std::string> groups;           // the constituent groups of a group regroup
     std::set<std::string> members, affiliated; // its members; those told of it (affiliated with it)
+    // The creation request's header fields and MCData-Info and the regroup document, for a copy of the notifying SIP
+    // MESSAGE (TS 24.282 clause 9.2.2.4.2 step 6 i) ii)).
+    SipMessage request;
+    std::string document;
   };
 
   std::map<std::string, RegroupState> regroups_; // by temporary group identity
+  std::set<std::string> ended_regroups_;         // identities of regroups that ended (unknown_group)
+  [[nodiscard]] const char *unknown_group(const std::string &group) const;
   SipResponse regroup_message(const SipMessage &request, const User &user, const BodyPart &body);
   SipResponse regroup_remove(const SipMessage &request, const User &user, const std::string &tgi);
   void regroup_notify(const SipMessage &request, const std::set<std::string> &ids, const std::string &action,
                       const std::string &document);
   std::optional<Json> regroup_document(const std::string &tgi, const RegroupState &state);
+  void regroup_member_added(const std::string &id, const std::string &group);
+  SipResponse peer_regroup_notice(const SipMessage &request, const std::string &peer, const BodyPart &body);
+  // At a participating function: the controlling server that manages a regroup, by the regroup's identity.
+  std::map<std::string, std::string> regroup_controllers_;
+  [[nodiscard]] std::string controller_for(const std::string &group) const;
 
   // ---- Conference event package (conference_event.cpp): TS 24.282 clauses 25.3 and 25.4 ----
   struct ConferenceSubscription {
     std::string key, group, user;
     std::uint32_t version = 0;
     std::vector<std::string> last; // the participants of the last NOTIFY
+    std::int64_t expires = 0;      // the end of the subscription (Unix seconds)
   };
 
   std::map<std::string, ConferenceSubscription> conference_subscriptions_; // by dialog
@@ -924,13 +1057,13 @@ class DataServer {
   void send_aggregate(const std::string &message, Dispatched &sent);
 
   // ---- File distribution over HTTP (file_distribution.cpp): TS 24.282 clause 10.2.4 ----
-  bool file_available(const std::string &url);
+  std::optional<std::uint64_t> stored_file_size(const std::string &url);
 
   void delete_file(const std::string &url);
 
   std::uint64_t file_availability(const mcdata::FdSignalling &fd);
 
-  SipResponse media_storage_discovery(const User &user, const mcdata::Info &info);
+  SipResponse media_storage_discovery(const SipMessage &request, const User &user, const mcdata::Info &info);
 
   SipResponse fd(const SipMessage &received, const User &sender, mcdata::Info info, const BodyPart &signalling);
 
@@ -948,6 +1081,12 @@ class DataServer {
                               const BodyPart &signalling);
 
   void send_file_aggregate(const std::string &message, FileTransfer &transfer);
+
+  // Clauses 6.3.8.1 and 12.2.2.3: the participating function's FD NOTIFICATION for a served user (file_distribution.cpp).
+  static mcdata::FdNotificationType file_answer_type(const SipResponse &response);
+  void participant_fd_notification(const std::string &recipient, const std::string &originator,
+                                   const std::string &group, const std::string &signalling,
+                                   mcdata::FdNotificationType type);
 
   void file_expired(const std::string &message_id, FileTransfer &transfer,
                     mcdata::FdNetworkNotificationType reason = mcdata::FdNetworkNotificationType::Expired);
@@ -971,7 +1110,8 @@ class DataServer {
                       const std::string &reason = "file availability is about to expire");
 
   // ---- Emergency alerts (emergency_alert.cpp): TS 24.282 clause 16.2 ----
-  void alert_message(const User &target, mcdata::Info info, const std::string &location);
+  void alert_message(const User &target, mcdata::Info info, const std::string &location,
+                     std::function<void(const SipResponse &)> answered = {});
 
   void late_in_progress_state(const User &user, const std::string &group);
 
@@ -980,8 +1120,10 @@ class DataServer {
   SipResponse emergency_alert(const SipMessage &request, User &user, mcdata::Info info);
 
   // emergency_alert: the cancellation of an emergency alert: state, notices to the members and the receipt.
+  void emergency_cancelled_by_message(const User &user, const mcdata::Info &info, const std::string &group,
+                                      const AlertCancelDecision &decision);
   void emergency_alert_cancelled(const User &user, const mcdata::Info &info, const std::string &group,
-                                 const Json &settings);
+                                 const Json &settings, const AlertCancelDecision &decision);
 
   void schedule_receipt(const User &user, mcdata::Info receipt);
 
@@ -1020,6 +1162,9 @@ class DataServer {
 
   SipResponse media_invite(const SipMessage &request);
   SipResponse media_invite_from(const SipMessage &request, User &user);
+  // An INVITE to an MCData session identity: the rejoin of an ad hoc group communication (adhoc_session.cpp).
+  SipResponse media_adhoc_rejoin(const SipMessage &request, const User &user, const mcdata::Info &info,
+                                 const BodyPart &sdp);
 
   // The state of an initial media-plane INVITE (media_invite) as its steps determine it.
   struct MediaInvite {
@@ -1028,6 +1173,8 @@ class DataServer {
     std::string target, group;
     std::vector<std::string> recipients;
     std::uint64_t group_limit = 0;
+    // A file: <mcdata-max-data-in-single-request>, and the size up to which it is a mandatory download (0: none).
+    std::uint64_t request_limit = 0, automatic_limit = 0;
     // TS 24.282 clause 24.4.2.2 step 14: the preconfigured group of an end-to-end protected ad hoc group communication.
     std::string security_group;
     std::map<std::string, std::string> called_aliases;
@@ -1035,6 +1182,7 @@ class DataServer {
     mcdata::FdSignalling file_signalling;
     std::uint64_t file_bytes = 0;
     bool corrected = false, alert = false, alert_refused = false;
+    bool imminent_was = false; // the group was in the in-progress imminent peril state (clause 6.3.7.1.11 step 6 d))
     std::string alert_location;
     // TS 24.282 clauses 9.2.3.4.3 step c and 9.2.4.4.3 step d: the <user-requested-priority> of the request.
     std::optional<unsigned> requested_priority;
@@ -1074,15 +1222,19 @@ class DataServer {
 
   // media_invite: the queued invitation of every recipient of a session or file transfer.
   void media_invite_recipients(const User &user, const MediaInvite &invite, const MediaSession &leg,
-                               const std::string &level);
+                               const std::string &level, const SipResponseHandler &answered = {});
+  void adhoc_member_answered(const std::string &origin, const SipResponse &prepared, const SipResponse &response);
+  void adhoc_setup_failed(const std::string &origin, const SipResponse &response);
+  void adhoc_answer_tick(std::uint64_t now);
   void media_invite_file_recipient(const User &user, const MediaInvite &invite, const MediaSession &leg,
                                    const std::string &level, const std::string &origin,
                                    const SipResponse &final_answer);
   void media_file_answered(const std::string &origin, const SipResponse &prepared, const SipResponse &response);
+  void answer_origin(const std::string &origin, const SipResponse &response);
 
   // media_invite: the 200 (OK) response, a SIP INFO correction and the in-progress state notifications.
   void media_invite_answer(const SipMessage &request, const User &user, const mcdata::Info &info,
-                           const MediaInvite &invite, const MediaSession &leg, const std::string &level,
+                           const MediaInvite &invite, MediaSession &leg, const std::string &level,
                            SipResponse &response);
 
   // media_invite: the file transfer record that disposition notifications are correlated with.
@@ -1172,13 +1324,38 @@ class DataServer {
   SipResponse reject_priority(const std::string &user, bool emergency,
                               const std::string &request_type = "group-sds-session");
 
-  void send_priority_info(const std::string &dialog, const std::string &user, const std::string &group,
-                          std::optional<bool> imminent = false, std::optional<bool> emergency = true,
-                          std::optional<bool> alert = std::nullopt);
+  void send_priority_info(const MediaSession &leg, std::optional<bool> imminent, std::optional<bool> emergency,
+                          std::optional<bool> alert);
+
+  // The other participants' legs of a communication, an SDS session's or a file's (TS 24.282 clauses 9.2.4.4.5 to
+  // 9.2.4.4.8 and 10.2.5.4.5 to 10.2.5.4.8), and the <request-type> and ICSI of a leg's communication.
+  static bool priority_peer_leg(const MediaSession &leg, const MediaSession &other);
+  static std::string leg_request_type(const MediaSession &leg);
+  static std::string_view leg_icsi(const MediaSession &leg);
+  // The emergency alert's location body of a request (TS 24.282 clause 17.2.5: only a report is passed on).
+  std::string alert_report(const SipMessage &request);
+  // TS 24.282 clause 6.3.7.2.1 for the alert of a one-to-one communication, and its record.
+  bool private_alert_authorised(const std::string &user, const std::string &target);
+  void private_alert(const SipMessage &request, const std::string &user, const std::string &target,
+                     std::string &location);
+  std::optional<SipResponse> reinvite_refused(const SipMessage &request, const std::string &owner);
+  // TS 24.282 clause 6.3.7.1.12: the correction of the Resource-Priority of a group communication's INVITE.
+  SipResponse start_priority_correction(const User &user, const std::shared_ptr<MediaSession> &leg,
+                                        SipResponse final_answer, const std::string &value);
+  void priority_update(const std::string &dialog, const std::string &value, const SipResponse &final_answer);
+  void priority_corrected(const std::string &dialog, const SipResponse &final_answer, int status);
+  std::vector<SipHeader> leg_reinvite_headers(const MediaSession &leg, const char *level) const;
 
   void notify_in_progress_state(const std::string &group, const std::string &originator,
                                 const std::vector<std::string> &participants, bool emergency, bool imminent,
-                                const std::string &location = {}, std::optional<bool> alert = std::nullopt);
+                                const std::string &location = {}, std::optional<bool> alert = std::nullopt,
+                                const std::string &originated_by = {});
+
+  // One such re-INVITE, to the leg of `dialog`, for the state `originator` changed.
+  void priority_reinvite(const std::string &dialog, const MediaSession &leg, const std::string &originator,
+                         bool emergency, bool imminent, const GroupEmergencyRelay &relay,
+                         const std::string &organization, const std::string &originated_by,
+                         const std::string &location);
 
   bool group_alert(const SipMessage &request, User &user, const std::string &group, std::string &location);
   bool alert_authorised(const std::string &user, const std::string &group);
@@ -1195,7 +1372,8 @@ class DataServer {
                             const std::string &level = "normal", const FileOffer *file = nullptr,
                             const std::string &alert_location = {}, bool alert = false,
                             const std::string &called_alias = {}, bool session = false,
-                            SipResponseHandler answered = {}, std::optional<unsigned> used_priority = std::nullopt);
+                            SipResponseHandler answered = {}, std::optional<unsigned> used_priority = std::nullopt,
+                            bool imminent_was = false);
 
   // ---- Release of communications over the media plane (release.cpp): TS 24.282 clause 13.2 ----
   //------------------------------------------------------------------------------
@@ -1221,6 +1399,10 @@ class DataServer {
   static std::string reason_text(const std::string &header);
 
   std::shared_ptr<MediaSession> originating_leg(const std::string &key);
+  std::map<std::string, std::shared_ptr<MediaSession>> ending_legs_; // by dialog: end_leg_answered
+  void end_leg_answered(const std::string &dialog, const std::shared_ptr<MediaSession> &leg,
+                        const std::vector<SipHeader> &headers = {});
+  void hand_over_origin(MediaSession &from, std::shared_ptr<MediaSession> to = nullptr);
 
   std::shared_ptr<MediaSession> leg_of(const std::string &key, const std::string &owner);
 
@@ -1251,6 +1433,7 @@ class DataServer {
   std::optional<SipResponse> com_release_extension_request(const MediaSession &leg, const std::string &key,
                                                            const BodyPart &signalling);
 
+  std::uint64_t next_affiliation_check_ = 0; // release_tick: the minimum of affiliated members
   void release_tick(std::uint64_t now);
 
   void media_released(const std::string &dialog);
@@ -1260,6 +1443,9 @@ class DataServer {
   void media_tick() try {
     const auto now = monotonic_ms();
     release_tick(now);
+    adhoc_answer_tick(now);
+    answer_overdue_byes(now);
+    relay_media_tick(now);
     for (auto it = media_.begin(); it != media_.end();) {
       auto &session = it->second;
       if (session->endpoint) session->endpoint->poll();
@@ -1285,8 +1471,13 @@ class DataServer {
       if (session->deadline && session->deadline <= now) {
         const auto dialog = session->dialog;
         event("mcdata_media_session_released", {{"dialog", dialog}, {"message_id", session->message_id}});
+        const auto leg = session;
         it = media_.erase(it);
-        if (!dialog.empty()) end_media_leg(dialog); // a leg over a pre-established session keeps the session
+        if (dialog.empty()) continue;
+        if (leg->invited && leg->file_delivered)
+          end_leg_answered(dialog, leg);
+        else
+          end_media_leg(dialog); // a leg over a pre-established session keeps the session
         continue;
       }
       ++it;
@@ -1384,9 +1575,10 @@ class DataServer {
   SipResponse peer_request(const SipMessage &request, const std::string &peer);
   SipResponse peer_originating(const SipMessage &request, const std::string &peer);
   SipResponse peer_terminating(const SipMessage &request, const std::string &peer);
-  std::vector<BodyPart> relayed_parts(const SipMessage &request, const User &user) const;
+  std::vector<BodyPart> relayed_parts(const SipMessage &request, const User &user);
   std::optional<SipResponse> relay_message(const SipMessage &request, const User &user, const mcdata::Info &info,
-                                           mcdata::MessageType type);
+                                           mcdata::MessageType type,
+                                           const std::set<std::string> &tried = {});
   static SipResponse relayed_answer(const SipResponse &response);
   void store_relayed(const SipMessage &request, const User &user, const mcdata::Info &info);
 
@@ -1398,14 +1590,60 @@ class DataServer {
     std::string client_dialog, peer_dialog, peer, user;
     std::string sent_dialog; // the dialog of the INVITE this server sent, until relay_answer has its final response
     bool answered = false, ended = false;
+    // The controlling function's Resource-Priority correction passed on (TS 24.282 clause 6.3.7.1.12): the client got
+    // the reliable 183 with the SDP answer, has acknowledged it, and an UPDATE that waits for that.
+    std::string early_sdp;
+    bool client_pracked = false;
+    std::function<void()> pending_update;
+    mcdata::Info info;      // terminating side: the MCData-Info of the controlling function's INVITE
+    std::string signalling; // and the FD SIGNALLING PAYLOAD of a file distribution
+    // The MSRP media of the communication (split_media.cpp), none for a tunnel of IP connectivity: this function's ends
+    // and the relay between them; what the client's and the controlling function's SDP said; for policy control
+    // (policy.cpp) the priority level.
+    std::shared_ptr<msrp::Endpoint> client_endpoint, controller_endpoint;
+    std::shared_ptr<MediaRelay> media;
+    MsrpMedia client_media, controller_media;
+    std::string request_type, level = "normal";
+    bool policy_asked = false;
   };
+
+  // ---- The MSRP media at the participating function (split_media.cpp) ----
+  std::string relay_media_offer(const std::shared_ptr<DialogRelay> &relay, const std::string &sdp, bool from_client);
+  std::string relay_media_answer(const std::shared_ptr<DialogRelay> &relay, const std::string &sdp, bool from_client);
+  static std::string relay_media_again(const DialogRelay &relay, const std::string &sdp, bool from_client);
+  std::shared_ptr<MediaRelay> media_relay(const std::string &user, const std::string &peer,
+                                          const std::string &request_type, std::shared_ptr<msrp::Endpoint> client,
+                                          std::shared_ptr<msrp::Endpoint> controller, bool client_stays);
+  MediaRelay::Status media_relay_pass(const std::string &user, const std::string &peer, const std::string &request_type,
+                                      bool from_client, MediaRelay::Bodies &bodies);
+  void relay_media_tick(std::uint64_t now);
+  void relay_level(DialogRelay &relay, const mcdata::Info &info);
+  // The releases that wait until the client has what the controlling function sent before it (relay_bye).
+  struct DrainingRelay {
+    std::shared_ptr<DialogRelay> relay;
+    std::uint64_t deadline = 0;
+    std::function<void()> release;
+  };
+  std::vector<DrainingRelay> draining_relays_;
+  void end_relay(const std::shared_ptr<DialogRelay> &relay, const std::string &why);
 
   std::map<std::string, std::shared_ptr<DialogRelay>> dialog_relays_; // by the dialog of either side
 
   SipResponse relay_invite(const SipMessage &request, const User &user, const mcdata::Info &info);
   SipResponse relay_invite_to_client(const SipMessage &request, const std::string &peer, const User &target);
   void relay_answer(const std::shared_ptr<DialogRelay> &relay, const SipResponse &response, bool toward_peer);
+  void relay_early_answer(const std::shared_ptr<DialogRelay> &relay, const SipResponse &response, bool toward_peer);
+  SipResponse relay_update(const std::shared_ptr<DialogRelay> &relay, const std::string &transaction,
+                           const std::string &sdp, const std::vector<SipHeader> &headers);
   std::optional<SipResponse> relay_in_dialog(const SipMessage &request);
+  SipResponse relay_bye(const SipMessage &request, const std::shared_ptr<DialogRelay> &relay,
+                        std::vector<BodyPart> parts);
+  // The BYEs answered once the other side has answered the BYE passed on (relay_bye), until when at the latest.
+  std::map<std::string, std::uint64_t> waiting_byes_;
+  void answer_waiting_bye(const std::string &transaction);
+  void answer_overdue_byes(std::uint64_t now);
+  // The controlling server of a request that may name it (<mcdata-controller-psi>); empty: not one of the peers.
+  [[nodiscard]] std::string controller_of(const std::string &psi) const;
   void relay_ended(const std::string &dialog);
 
   // ---- The shared service parts (src/server/parts): location (TS 24.282 clause 17.2, with clauses 6.3.7.1.6 and
@@ -1439,6 +1677,7 @@ class DataServer {
     [[nodiscard]] std::uint64_t registration_refresh_ms() const override;
     void each_registration_user(const std::function<void(const PeerUser &)> &visit) override;
     void registration_refused(const std::string &id, const std::string &group, bool deaffiliation) override;
+    void registration_confirmed(const std::string &id, const std::string &group, bool affiliate) override;
     [[nodiscard]] bool registration_accepted() const override;
     std::optional<PeerUser> registration_user_by_id(const std::string &id) override;
     bool registration_group_allowed(const std::string &group, const std::string &id, const std::string &peer) override;
@@ -1457,7 +1696,8 @@ class DataServer {
     std::optional<LocationUser> location_user_by_sip(const std::string &sip) override;
     void each_location_user(const std::function<void(const std::string &id, const std::string &peer)> &visit) override;
     bool location_group_member(const std::string &group, const std::string &id) override;
-    std::vector<std::string> location_alias_users(const std::string &alias) override;
+    void location_alias_users(const std::string &alias,
+                              std::function<void(const std::vector<std::string> &)> then) override;
     LocationInfo location_info(const SipMessage &message, const BodyPart &info_part) override;
     std::vector<BodyPart> location_info_parts(const LocationInfo &info) override;
 
@@ -1509,12 +1749,11 @@ class DataServer {
   // group-cancel: the receipted cancellation of a group's in-progress emergency state outside a communication
   // (TS 24.282 clause 6.2.7.5 at the client; no server procedure in TS 24.282); none when not armed.
   std::optional<SipResponse> lab_group_cancel(const User &user, const mcdata::Info &info);
-  // The actions: release-bye, group-state, cancel-leg, file-unavailable, csk-download.
+  // The actions: release-bye, group-state, cancel-leg, file-unavailable.
   void lab_release_bye(const std::string &id, const std::string &reason);
   void lab_group_state(const std::vector<std::string> &args);
   void lab_cancel_leg(const std::string &user_id);
   void lab_file_unavailable(const std::string &which, bool deleted);
-  void send_csk_download(const std::string &user_id);
   // The last FD over HTTP the server distributed (file-unavailable latest).
   std::string last_transfer_;
 

@@ -53,6 +53,7 @@ void Clause_7_2_4_Expires() {
 // TS 24.379 clause 7.3.6.2 step 1: a) <am-settings> with the client's answer mode, b) <selected-user-profile-index>,
 // read back by the client as clause 7.2.4 caches them; without cached (or with expired) settings the bare entity;
 // TS 24.282 clause 7.3.6.2: the profile index only.
+// TS 24.282 7.3.4 p2 8): the settings are kept until their expiration time.
 void Clause_7_3_6_2_Body() {
   const auto now = std::time(nullptr);
   ServedUser user;

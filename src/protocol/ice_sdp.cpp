@@ -108,6 +108,10 @@ std::string ice_candidate_value(const IceCandidate &candidate) {
     connection_address(candidate.related_address);
     out += " raddr " + candidate.related_address + " rport " + std::to_string(candidate.related_port);
   }
+  if (!candidate.tcp_type.empty()) {
+    if (!sdp_token(candidate.tcp_type)) invalid("invalid ICE tcptype: RFC 6544 section 4.5");
+    out += " tcptype " + candidate.tcp_type;
+  }
   return out;
 }
 
@@ -137,6 +141,8 @@ IceCandidate parse_ice_candidate(std::string_view value) {
       candidate.related_address = fields[index + 1];
     } else if (fields[index] == "rport") {
       candidate.related_port = static_cast<std::uint16_t>(decimal(fields[index + 1], 5, 65535, "invalid ICE rport"));
+    } else if (fields[index] == "tcptype") {
+      candidate.tcp_type = fields[index + 1];
     }
   }
   return candidate;
@@ -150,6 +156,7 @@ void write_ice_session(std::ostream &out, const IceDescription &ice) {
   check_credentials(ice.ufrag, ice.pwd);
   check_components(ice.audio, kAudioComponents);
   check_components(ice.control, kControlComponents);
+  check_components(ice.message, kControlComponents); // RFC 6544: one component, the MSRP connection
   if (ice.lite) out << "a=ice-lite\r\n";
   if (!ice.options.empty()) {
     out << "a=ice-options:";
@@ -169,8 +176,8 @@ void write_ice_candidates(std::ostream &out, const std::vector<IceCandidate> &ca
 }
 
 //------------------------------------------------------------------------------
-// RFC 8839 sections 5.1 and 5.4 to 5.6: reads an ICE attribute of the session or of the "audio" or "application"
-// section; returns whether the line was one.
+// RFC 8839 sections 5.1 and 5.4 to 5.6: reads an ICE attribute of the session or of the "audio", "application" or
+// "message" section; returns whether the line was one.
 bool parse_ice_attribute(std::string_view line, std::string_view section, IceSdpState &state) {
   const auto attribute = line.substr(2);
   if (attribute.starts_with("candidate:")) {
@@ -179,8 +186,10 @@ bool parse_ice_attribute(std::string_view line, std::string_view section, IceSdp
       state.ice.audio.push_back(std::move(candidate));
     else if (section == "application")
       state.ice.control.push_back(std::move(candidate));
+    else if (section == "message")
+      state.ice.message.push_back(std::move(candidate));
     else
-      invalid("ICE candidate outside an audio or application section: RFC 8839 section 5.1");
+      invalid("ICE candidate outside an audio, application or message section: RFC 8839 section 5.1");
     state.seen = true;
   } else if (attribute.starts_with("ice-ufrag:")) {
     set_credential(state.ice.ufrag, trim(attribute.substr(10)));
@@ -212,6 +221,7 @@ std::optional<IceDescription> finish_ice(const IceSdpState &state) {
   check_credentials(state.ice.ufrag, state.ice.pwd);
   check_components(state.ice.audio, kAudioComponents);
   check_components(state.ice.control, kControlComponents);
+  check_components(state.ice.message, kControlComponents);
   return state.ice;
 }
 

@@ -61,6 +61,13 @@ SERVICES = {
     'mcptt': dict(name='mcptt', psi=MCPTT_PSI, info=MCPTT_INFO, ns=MCPTT_NS, x='mcptt', server='mcptt-server',
                   codec=mcp_fc, control='MCPTT', location=MCPTT_LOCATION_INFO, pcap='mcpp', runs='mcpsrv-probe-',
                   dut='OpenMCX MCPTT server', others=('mcptt-south', 'mcptt-part-1', 'mcptt-part-2')),
+    # no UDP control channel: the "media" capture is the server's TCP but SIP (MSRP, HTTPS); mcd_lib.py has the MCData
+    # step builders and decoders
+    'mcdata': dict(name='mcdata', psi=f'sip:mcdata@{DOMAIN}', info='application/vnd.3gpp.mcdata-info+xml',
+                   ns='urn:3gpp:ns:mcdataInfo:1.0', x='mcdata', server='mcdata-server', codec=None, control='MCData',
+                   location='application/vnd.3gpp.mcdata-location-info+xml', pcap='mcdp', runs='mcdsrv-probe-',
+                   dut='OpenMCX MCData server', others=('mcdata-part-1', 'mcdata-part-2'),
+                   media_filter='tcp and not port 5060'),
 }
 SERVICE = SERVICES['mcvideo']
 
@@ -307,7 +314,7 @@ class Run:
                 m.update(id=e['id'], time=e['t'], ua=e['ua'], dir=e['dir'], step=e.get('step'), conn=e.get('conn'))
                 self.messages.append(m)
                 self.by_id[e['id']] = m
-            elif e['kind'] in ('tc', 'media'):
+            elif e['kind'] in ('tc', 'media', 'http', 'msrp'):
                 self.by_id[e['id']] = e
         self.tc_entries = [e for e in self.log if e['kind'] == 'tc']
 
@@ -362,6 +369,18 @@ class Run:
     def tc_of(self, name):
         """The transmission control entry of a tc or tc_wait step (None when the awaited message did not come)."""
         return self.by_id.get(self.step(name).get('tc'))
+
+    def http(self, name):
+        """The entry of an http step: method, url, status, response_headers, response_hex (MCData)."""
+        return self.by_id.get(self.step(name).get('http')) or {}
+
+    def msrp(self, name):
+        """The complete MSRP message an msrp_wait step got: type, hex, message_id, method, t; None when none came."""
+        return self.step(name).get('message')
+
+    def msrp_status(self, name):
+        """The status code the server answered to the last SEND of an msrp_send step, None without an answer."""
+        return self.step(name).get('status')
 
     def ua(self, name):
         """A UA's identities: user, ip, port, identity, mcvideo_id, mcptt_id, client_id."""
@@ -649,6 +668,8 @@ class Lab:
 
     def user_id(self, who):
         """The MC service ID of the lab's service (mcvideo_id or mcptt_id)."""
+        if self.service == 'mcdata':
+            return (self.clients[who]['mcdata']['user_id'] if who in self.clients else self.users[who]['mcdata_id'])
         return self.mcptt_id(who) if self.service == 'mcptt' else self.mcvideo_id(who)
 
     def resource_priority(self, kind='normal'):
@@ -687,7 +708,7 @@ class Context:
         job = dict(uas=spec, steps=steps, teardown=teardown, settle=settle, service=self.lab.service)
         done = subprocess.run(self.lab.cli + ['exec', '-T', 'probe', 'python3', '-c', SCRIPT], input=json.dumps(job),
                               capture_output=True, text=True, timeout=timeout)
-        line = next((l for l in done.stdout.splitlines() if l.startswith('MCVP-RESULT ')), None)
+        line = next((l for l in done.stdout.split('\n') if l.startswith('MCVP-RESULT ')), None)
         if line is None:
             raise RuntimeError('crafted UA: ' + (done.stderr or done.stdout)[-2000:])
         out = json.loads(line[len('MCVP-RESULT '):])
@@ -761,10 +782,11 @@ class Probe:
     def start_captures(self):
         """tcpdump at the SIP core (clear SIP over TCP 5060 of the debug-SIP lab) and at the MCVideo (MCPTT) server
         (UDP: media and transmission (floor) control), into the lab's artifacts."""
-        extra = [(f'media-{service}', service, path, 'udp') for service, (path, _) in self.extra_media.items()]
+        media = SERVICES[self.lab.service].get('media_filter', 'udp')
+        extra = [(f'media-{service}', service, path, media) for service, (path, _) in self.extra_media.items()]
         extra += [(f'sip-{service}', service, path, 'tcp port 5060') for service, path in self.extra_sip.items()]
         for kind, service, path, flt in [('sip', 'sip-core', self.sip_pcap, 'tcp port 5060'),
-                                         ('media', self.lab.server, self.media_pcap, 'udp')] + extra:
+                                         ('media', self.lab.server, self.media_pcap, media)] + extra:
             path.unlink(missing_ok=True)
             name = f'{self.lab.project}-mcvcap-{kind}'
             subprocess.run(['docker', 'rm', '-f', name], capture_output=True)
@@ -798,7 +820,7 @@ class Probe:
         path = self.extra_sip[service]
         size = path.stat().st_size if path.exists() else 0
         if size != self._extra_sip.get(service, (0, []))[0]:
-            self._extra_sip[service] = (size, timed_messages(path) if size > 24 else [])
+            self._extra_sip[service] = (size, timed_messages(path, errors='surrogateescape' if self.lab.service == 'mcdata' else 'replace') if size > 24 else [])
         return self._extra_sip.get(service, (0, []))[1]
 
     def save(self, case_, number, out, run):

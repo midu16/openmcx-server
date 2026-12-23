@@ -314,6 +314,13 @@ std::string info_xml(const Info &info) {
   plain("adhoc-alert-ind", info.adhoc_alert);
   plain("adhoc-alert-ind-rcvd", info.adhoc_alert_received);
   plain("adhoc-grp-emg-alert-grp-ind", info.adhoc_alert_group);
+  for (const auto &[name, ids] : {std::pair{"adhoc-alert-participant-list", &info.adhoc_alert_participants},
+                                  std::pair{"adhoc-alert-participant-not-ack-list", &info.adhoc_alert_not_acknowledged}}) {
+    if (!*ids) continue;
+    ext += std::string("<") + name + ">";
+    for (const auto &id : **ids) ext += "<entry><uri-entry>" + xml_escape(id) + "</uri-entry></entry>";
+    ext += std::string("</") + name + ">";
+  }
   if (!info.adhoc_additional_information.empty())
     ext += "<adhoc-additional-information>" + xml_escape(info.adhoc_additional_information) +
            "</adhoc-additional-information>";
@@ -441,6 +448,14 @@ Info parse_info(std::string_view xml) {
     info.adhoc_alert = boolean(child(ext, "adhoc-alert-ind"));
     info.adhoc_alert_received = boolean(child(ext, "adhoc-alert-ind-rcvd"));
     info.adhoc_alert_group = boolean(child(ext, "adhoc-grp-emg-alert-grp-ind"));
+    for (const auto &[name, ids] : {std::pair{"adhoc-alert-participant-list", &info.adhoc_alert_participants},
+                                    std::pair{"adhoc-alert-participant-not-ack-list", &info.adhoc_alert_not_acknowledged}})
+      if (auto list = child(ext, name)) {
+        ids->emplace();
+        for (auto node = list->children; node; node = node->next)
+          if (node->type == XML_ELEMENT_NODE && std::string_view(reinterpret_cast<const char *>(node->name)) == "entry")
+            if (auto uri = child(node, "uri-entry")) (*ids)->push_back(text(uri));
+      }
     if (auto node = child(ext, "adhoc-additional-information")) info.adhoc_additional_information = text(node);
     if (auto node = child(ext, "response-type")) info.response_type = text(node);
     info.end_to_end_security = boolean(child(ext, "end-to-end-security"));

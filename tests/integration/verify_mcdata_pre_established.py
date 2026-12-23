@@ -41,7 +41,7 @@ import sys
 from urllib.parse import unquote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from verify_mcdata_media import msrp_frames  # noqa: E402
+from verify_mcdata_media import msrp_frames, msrp_stream  # noqa: E402
 from verify_mcdata_sds import header, parse, sip_messages, tcp_streams  # noqa: E402
 
 PRE_IND = re.compile(r'<pre-established-session-ind>\s*true\s*</pre-established-session-ind>')
@@ -74,8 +74,10 @@ def main():
     args = parser.parse_args()
     messages, seen, connections = [], set(), []
     for connection, stream in tcp_streams(args.capture, port=None):
-        if stream.startswith(b'MSRP ') or b'\r\nMSRP ' in stream[:4096]:
-            connections.append((connection, list(msrp_frames(stream))))
+        media = msrp_stream(stream)
+        if media is not None:
+            if media:  # else the evaluation of the server's candidate (ICE), no communication
+                connections.append((connection, list(msrp_frames(media))))
             continue
         for head, body in sip_messages(stream):
             message = parse(head, body)
@@ -243,7 +245,18 @@ def main():
         message
         for state in ('establish-success', 'establish-fail', 'terminated', 'terminate-request')
         for message in reinvites[state]
+        if not (
+            state == 'establish-success'
+            and any(message['info'].get(name) for name in ('emergency-ind', 'imminentperil-ind'))
+            and sdp_text(message)
+        )
     ]
+    offered = [message for message in reinvites['establish-success'] if message not in offerless]
+    check(
+        'a re-INVITE for the priority of a communication offers the session\'s SDP, which the client answers (6.3.7.1.1, '
+        '6.3.7.1.8 and 6.3.7.1.16)',
+        all('m=message' in sdp_text(message) and 'm=message' in sdp_text(final(message)) for message in offered),
+    )
     check(
         '"establish-success", "establish-fail", "terminated" and "terminate-request" carry no SDP (9.2.5.1.2); the '
         'client offers in its 2xx and the ACK answers with the session\'s "a=setup:passive" (RFC 3261 13.3.1, RFC 3264)',

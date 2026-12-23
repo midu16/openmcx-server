@@ -53,6 +53,14 @@ if(BUILD_TESTING)
     add_executable(test_media_rules tests/test_media_rules.cpp)
     target_include_directories(test_media_rules PRIVATE src/mcdata)
     add_test(NAME media_rules COMMAND test_media_rules)
+    add_executable(test_media_relay tests/test_media_relay.cpp src/mcdata/media_relay.cpp)
+    target_include_directories(test_media_relay PRIVATE src/mcdata)
+    target_link_libraries(test_media_relay PRIVATE mcx_core)
+    add_test(NAME media_relay COMMAND test_media_relay)
+    # The MCData controlling function's priority indications (src/mcdata/priority_rules.hpp, header only).
+    add_executable(test_priority_rules tests/test_priority_rules.cpp)
+    target_include_directories(test_priority_rules PRIVATE src/mcdata)
+    add_test(NAME priority_rules COMMAND test_priority_rules)
     # The end-to-end security of MCData ad hoc groups (src/mcdata/adhoc_security.hpp, header only).
     add_executable(test_mcdata_adhoc_security tests/test_mcdata_adhoc_security.cpp)
     target_include_directories(test_mcdata_adhoc_security PRIVATE src/mcdata include)
@@ -79,7 +87,7 @@ target_link_libraries(mcx_keying PUBLIC mcx_dependencies)
 target_compile_options(mcx_keying PRIVATE -Wall -Wextra -Wpedantic)
 add_executable(mcx-keytool src/keytool/keytool.cpp)
 target_link_libraries(mcx-keytool PRIVATE mcx_keying)
-add_library(mcx_core src/media/floor.cpp src/media/multi_talker.cpp src/media/non_controlling.cpp src/media/mbms.cpp src/media/pre_established.cpp src/media/media.cpp src/media/video.cpp src/media/transmission.cpp src/protocol/affiliation.cpp src/protocol/bodies.cpp src/protocol/conference.cpp src/protocol/functional_alias.cpp src/protocol/group_document.cpp src/protocol/group_dynamic_data.cpp src/protocol/mbms_usage.cpp src/protocol/location.cpp src/protocol/profiles.cpp src/protocol/reginfo.cpp src/protocol/resource_lists.cpp src/protocol/refer.cpp src/protocol/ice_sdp.cpp src/protocol/sdp.cpp src/protocol/service_info.cpp src/protocol/xml_support.cpp src/protocol/mcdata.cpp src/media/msrp.cpp src/media/ipconn.cpp src/security/http.cpp src/security/crl.cpp src/security/certificate_profile.cpp src/security/security.cpp src/security/xml_security.cpp src/security/c14n11.cpp src/security/transport_keys.cpp src/security/kms_xml_signature.cpp src/location/location.cpp src/location/seal_location.cpp)
+add_library(mcx_core src/media/floor.cpp src/media/multi_talker.cpp src/media/non_controlling.cpp src/media/mbms.cpp src/media/pre_established.cpp src/media/media.cpp src/media/video.cpp src/media/transmission.cpp src/protocol/affiliation.cpp src/protocol/bodies.cpp src/protocol/conference.cpp src/protocol/functional_alias.cpp src/protocol/group_document.cpp src/protocol/group_dynamic_data.cpp src/protocol/mbms_usage.cpp src/protocol/location.cpp src/protocol/profiles.cpp src/protocol/reginfo.cpp src/protocol/resource_lists.cpp src/protocol/refer.cpp src/protocol/ice_sdp.cpp src/protocol/sdp.cpp src/protocol/service_info.cpp src/protocol/xml_support.cpp src/protocol/mcdata.cpp src/media/msrp.cpp src/media/ice_tcp.cpp src/media/stun.cpp src/media/ipconn.cpp src/security/http.cpp src/security/crl.cpp src/security/certificate_profile.cpp src/security/security.cpp src/security/xml_security.cpp src/security/c14n11.cpp src/security/transport_keys.cpp src/security/kms_xml_signature.cpp src/location/location.cpp src/location/seal_location.cpp)
 target_link_libraries(mcx_core PUBLIC mcx_dependencies PkgConfig::OPENH264)
 # TS 33.180 annex D: the KMS documents sign, verify and unwrap with the transport keys of mcx_core.
 target_link_libraries(mcx_keying PUBLIC mcx_core)
@@ -193,7 +201,7 @@ if(BUILD_TESTING)
 endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
     # The SIP engine on reSIProcate (src/sip/) and its stack-independent helpers (src/sip_common/).
-    add_library(mcx_sip src/media/ice.cpp src/media/stun.cpp src/sip/incoming.cpp src/sip/lifecycle.cpp
+    add_library(mcx_sip src/media/ice.cpp src/sip/incoming.cpp src/sip/lifecycle.cpp
         src/sip/messages.cpp src/sip/requests.cpp src/sip/sip_engine.cpp src/sip/tls_security.cpp src/sip/ims_aka.cpp
         src/sip/aka_transports.cpp src/sip/dialogs.cpp src/sip_common/sip_common.cpp src/common/runtime.cpp
         src/common/multicast.cpp src/security/key_client.cpp src/security/xfrm.cpp)
@@ -303,6 +311,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/mcdata/emergency_alert.cpp
         src/mcdata/file_distribution.cpp
         src/mcdata/functional_alias.cpp
+        src/mcdata/functional_alias_users.cpp
         src/mcdata/group_documents.cpp
         src/mcdata/group_dynamic_data.cpp
         src/mcdata/ipconn.cpp
@@ -310,7 +319,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/mcdata/location.cpp
         src/mcdata/main.cpp
         src/mcdata/media_delivery.cpp
+        src/mcdata/media_relay.cpp
         src/mcdata/media_session.cpp
+        src/mcdata/policy.cpp
         src/mcdata/regroup.cpp
         src/mcdata/message.cpp
         src/mcdata/seal_location.cpp
@@ -323,8 +334,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/sip/sip_engine.cpp")
         src/mcdata/service_parts.cpp
         src/mcdata/settings_subscription.cpp
         src/mcdata/sip_dispatch.cpp
-        src/mcdata/split.cpp)
-    target_link_libraries(openmcx-mcdata-server PRIVATE mcx_service_parts)
+        src/mcdata/split.cpp
+        src/mcdata/split_media.cpp)
+    target_link_libraries(openmcx-mcdata-server PRIVATE mcx_service_parts mcx_diameter mcx_af mcx_rx)
     target_compile_options(openmcx-mcdata-server PRIVATE -Wall -Wextra -Wpedantic)
     set_target_properties(openmcx-mcdata-server PROPERTIES INTERPROCEDURAL_OPTIMIZATION ON)
     if(BUILD_TESTING)

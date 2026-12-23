@@ -2,7 +2,7 @@
 // OpenMCS Licence Information : AGPL-3.0-or-later
 //
 
-// The regroup using a preconfigured group at the combined participating, controlling and non-controlling MCData function
+// The regroup using a preconfigured group at the participating, controlling and non-controlling MCData functions
 // (member functions of DataServer, declared in data_server.hpp): TS 24.282 clause 23.2 (group regroup: 23.2.2.2 and
 // 23.2.2.3 participating, 23.2.3.1 and 23.2.3.2 controlling, 23.2.4.1 and 23.2.4.2 non-controlling, 23.2.2.4 and
 // 23.2.2.5 the notifications of the clients) and clause 23.3 (user regroup: 23.3.2.2, 23.3.2.3, 23.3.3.1, 23.3.3.2,
@@ -10,7 +10,8 @@
 //
 // Where the specification leaves a point open, this coding takes:
 //   - the requests between the functions (to the controlling function, the non-controlling functions and the
-//     terminating participating functions) are internal to this server; the answer of a non-controlling function that
+//     terminating participating functions) are internal to this server, or with split servers between it and its peers
+//     (split.cpp; the non-controlling functions stay internal to the controlling server); the answer of a non-controlling function that
 //     refuses (23.2.4.1 step 2: a constituent group already regrouped, 403 "148") makes the controlling function's
 //     answer 480 (23.2.3.1 step 7); a constituent group the GMS does not know, or a preconfigured group it does not
 //     know (23.2.3.1 step 2, 23.3.3.1 step 2), is one it cannot handle: 480;
@@ -45,6 +46,13 @@ SipResponse DataServer::regroup_message(const SipMessage &request, const User &u
   if (regroup.action == "remove") {
     // TS 24.282 clause 23.2.2.3 step 3 (23.3.2.3): <allow-regroup>; clause 23.2.3.2 step 2: an unknown regroup.
     if (!authorised) return reject(403, "161 user not authorised to request removal of a regroup", user.id, "regroup");
+    // TS 24.282 clause 23.2.2.3 steps 4) to 6) (23.3.2.3): to the controlling function managing the regroup.
+    if (participating_only()) {
+      mcdata::Info info;
+      if (const auto *info_part = part(request, mcdata::info_mime)) info = mcdata::parse_info(info_part->body);
+      info.request_uri = regroup.regroup_uri;
+      if (auto relayed = relay_message(request, user, info, mcdata::MessageType{})) return *relayed;
+    }
     if (!regroups_.contains(regroup.regroup_uri))
       return reject(403, "163 the group identity indicated in the request does not exist", user.id, "regroup");
     return regroup_remove(request, user, regroup.regroup_uri);
@@ -59,8 +67,17 @@ SipResponse DataServer::regroup_message(const SipMessage &request, const User &u
                   user.id, "regroup");
   if (regroup.regroup_uri.empty() || regroup.preconfigured_group.empty() || (by_users == !regroup.groups.empty()))
     return reject(400, "", user.id, "regroup");
+  // TS 24.282 clauses 23.2.2.2 steps 4) to 6) and 23.3.2.2 steps 4) to 6): to the controlling function selected
+  // (relay_message; a 480 (Temporarily Unavailable) of it: to another one, if there is any).
+  if (participating_only()) {
+    mcdata::Info info;
+    if (const auto *info_part = part(request, mcdata::info_mime)) info = mcdata::parse_info(info_part->body);
+    info.request_uri = regroup.regroup_uri;
+    if (auto relayed = relay_message(request, user, info, mcdata::MessageType{})) return *relayed;
+  }
   // TS 24.282 clauses 23.2.3.1 step 2 / 23.3.3.1 step 2: the preconfigured group must be one this server handles.
   if (!fetch_group_document(regroup.preconfigured_group)) return reject(480, "", user.id, "regroup");
+  // TS 24.282 23.3.3.1 p1 2): the same for a user regroup.
   // Step 3: the proposed regroup identity in use (answered by regroup_create_status below).
   const bool in_use = regroups_.contains(regroup.regroup_uri) || fetch_group_document(regroup.regroup_uri);
   bool refused = false;
@@ -92,6 +109,8 @@ SipResponse DataServer::regroup_message(const SipMessage &request, const User &u
         }
     }
   }
+  // TS 24.282 23.2.3.1 p1 7)a): 480 (Temporarily Unavailable) for a constituent group refused.
+  // TS 24.282 23.3.3.1 p1 7): 480 (Temporarily Unavailable) when no user of the user regroup is served.
   switch (features::regroup_create_status(in_use, refused, by_users, state.members.size())) {
   case 403: return reject(403, "165 group ID for regroup already in use", user.id, "regroup");
   case 480: return reject(480, "", user.id, "regroup");
@@ -108,7 +127,12 @@ SipResponse DataServer::regroup_message(const SipMessage &request, const User &u
     return reject(400, "", user.id, "regroup");
   }
   for (const auto &group : regroup.groups) regrouped_by_[group] = regroup.regroup_uri; // 23.2.4.1 3) d)
+  // TS 24.282 23.2.3.1 p1 6)b), 6)c), 6)d): the constituent groups, the regroup's identity and the preconfigured group.
+  state.document = document;
+  state.request.headers = request.headers;
+  state.request.parts = request.parts;
   regroups_[regroup.regroup_uri] = state;
+  ended_regroups_.erase(regroup.regroup_uri);
   event("mcdata_regroup_created", {{"user_id", user.id},
                                    {"regroup", regroup.regroup_uri},
                                    {"preconfigured_group", state.preconfigured},
@@ -130,6 +154,8 @@ SipResponse DataServer::regroup_remove(const SipMessage &request, const User &us
   const auto found = regroups_.find(tgi);
   const auto state = found->second;
   regroups_.erase(found);
+  if (ended_regroups_.size() >= 1024) ended_regroups_.erase(ended_regroups_.begin());
+  ended_regroups_.insert(tgi);
   for (const auto &group : state.groups)
     if (const auto by = regrouped_by_.find(group); by != regrouped_by_.end() && by->second == tgi)
       regrouped_by_.erase(by);
@@ -163,9 +189,14 @@ void DataServer::regroup_notify(const SipMessage &request, const std::set<std::s
       headers.push_back({header.name, header.value});
   }
   headers.push_back({"P-Asserted-Service", std::string(mcdata::icsi)});
+  std::map<std::string, std::vector<std::string>> served_by; // the users each other participating function serves
   for (const auto &id : ids) {
     const auto *target = by_id(id);
     if (!target) continue;
+    if (!target->peer.empty()) {
+      served_by[target->peer].push_back(id);
+      continue;
+    }
     std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
     try {
       parts = seal_for(target->sip, std::move(parts));
@@ -182,6 +213,68 @@ void DataServer::regroup_notify(const SipMessage &request, const std::set<std::s
                            {{"user_id", id}, {"action", action}, {"status", answer.status_code}});
                  });
   }
+  // Clauses 23.2.3.1 and 23.2.3.2 step 5) (23.3.3.1 step 5), 23.3.3.2): one MESSAGE to each terminating participating
+  // function, the users it serves in <users-for-regroup> (f)); it tells them (peer_regroup_notice).
+  for (const auto &[peer, users] : served_by) {
+    try {
+      auto regroup = parse_regroup(document, mcdata_service);
+      regroup.users = users;
+      const std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)},
+                                        {regroup_mime_of(mcdata_service), regroup_xml(regroup, mcdata_service)}};
+      const auto boundary = "mcdata-" + random_id();
+      sip_.request("MESSAGE", peers_.at(peer).service_uri, "multipart/mixed; boundary=" + boundary,
+                   multipart_body(parts, boundary), towards_peer(peer, headers),
+                   [this, peer, action](const SipResponse &answer) {
+                     if (answer.status_code >= 200)
+                       event("mcdata_regroup_notify_result",
+                             {{"server", peer}, {"action", action}, {"status", answer.status_code}});
+                   });
+    } catch (const std::exception &error) {
+      event("mcdata_regroup_not_told", {{"server", peer}, {"users", users}, {"reason", error.what()}});
+    }
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 23.2.2.4 and 23.2.2.5 (23.3.2.4 and 23.3.2.5) at the terminating participating function: the
+// controlling function's notice of a regroup created or removed: 200 (OK) (step 2)), a MESSAGE to each user of
+// <users-for-regroup> served here (step 3)), without that element for a group regroup (step 3) e)), and the regroup kept
+// with its controlling function (step 4)).
+SipResponse DataServer::peer_regroup_notice(const SipMessage &request, const std::string &peer, const BodyPart &body) {
+  auto regroup = parse_regroup(body.body, mcdata_service);
+  std::set<std::string> served;
+  for (const auto &id : regroup.users)
+    if (const auto *user = by_id(id); user && user->peer.empty()) served.insert(id);
+  if (regroup.action == "create")
+    regroup_controllers_[regroup.regroup_uri] = peer;
+  else
+    regroup_controllers_.erase(regroup.regroup_uri);
+  if (!regroup.groups.empty() || regroup.action == "remove") regroup.users.clear();
+  event("mcdata_regroup_notice", {{"server", peer},
+                                  {"regroup", regroup.regroup_uri},
+                                  {"action", regroup.action},
+                                  {"users", served}});
+  pending_.push_back([this, request, served, action = regroup.action, document = regroup_xml(regroup, mcdata_service)] {
+    regroup_notify(request, served, action, document);
+  });
+  SipResponse response;
+  response.status_code = 200;
+  return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 23.2.4.3 with clause 23.2.2.4: a user that affiliates to a constituent group while it is regrouped is
+// told of the regroup, and is affiliated with it from then on.
+void DataServer::regroup_member_added(const std::string &id, const std::string &group) {
+  const auto by = regrouped_by_.find(group);
+  if (by == regrouped_by_.end()) return;
+  const auto found = regroups_.find(by->second);
+  if (found == regroups_.end()) return;
+  auto &state = found->second;
+  state.members.insert(id);
+  if (!state.affiliated.insert(id).second) return;
+  event("mcdata_regroup_member_added", {{"user_id", id}, {"group_id", group}, {"regroup", found->first}});
+  regroup_notify(state.request, {id}, "create", state.document);
 }
 
 //------------------------------------------------------------------------------
@@ -192,6 +285,7 @@ std::optional<Json> DataServer::regroup_document(const std::string &tgi, const R
   if (!document) return std::nullopt;
   (*document)["id"] = tgi;
   document->erase("regrouped");
+  document->erase("preconfigured_use_only"); // the regroup itself is a group to communicate in
   if (!document->contains("mcdata") || !(*document)["mcdata"].is_object()) (*document)["mcdata"] = Json::object();
   (*document)["mcdata"]["members"] = Json(std::vector<std::string>(state.members.begin(), state.members.end()));
   return document;

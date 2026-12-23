@@ -10,6 +10,8 @@
 // Specifications: TS 29.214 V19.3.0 (Rel-19), RFC 6733, RFC 8101.
 // The Rx interface of the participating MCPTT function towards the PCRF: TS 24.379 V19.7.0 clause 4.13
 // (req 24.379:4.13/p1/-1).
+// The same interface of the MCData system (one MSRP flow over TCP): TS 24.282 V19.7.0 clause 4.13
+// (req 24.282:4.13/p1/-1).
 #include "diameter_core.hpp"
 #include "mcx/rx.hpp"
 
@@ -99,6 +101,13 @@ void Clause_4_4_1_ServiceInformation() {
   request.flows.video_rtcp = af::FlowPair{server_ip, ue_ip, 7001, 7401};
   components = af::rx_media_components(config, request.flows);
   check(components.size() == 2 && components[1].number == 2 && components[1].media_type == 1, "video component");
+  af::MediaFlows data; // TS 24.282 clause 4.13: MSRP over TCP
+  data.data = af::DataFlow{{server_ip, ue_ip, 2855, 0}, true};
+  components = af::rx_media_components(config, data);
+  check(components.size() == 1 && components[0].media_type == 6 && components[0].sub_components.size() == 1 &&
+            components[0].sub_components[0].downlink == "permit out 6 from 192.168.61.40 2855 to 10.45.0.9" &&
+            components[0].sub_components[0].uplink == "permit in 6 from 10.45.0.9 to 192.168.61.40 2855",
+        "MCData component");
 
   check(af::mc_resource_priority("mcpttp.15") == af::McResourcePriority{"mcpttp", 15}, "mcpttp.15");
   check(af::mc_resource_priority("MCPTTQ.0") == af::McResourcePriority{"mcpttq", 0}, "mcpttq.0");

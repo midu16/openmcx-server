@@ -323,10 +323,14 @@ int main() {
     Info adhoc;
     adhoc.adhoc_alert = true;
     adhoc.adhoc_additional_information = "help";
+    adhoc.adhoc_alert_participants = {"sip:b@x", "sip:c@x"}; // clause 6.3.7.1.25
+    adhoc.adhoc_alert_not_acknowledged.emplace();
     adhoc.preconfigured_group = "sip:p@x";
     adhoc.response_type = "ad-hoc-emergency-alert-participant-criteria-modification";
     const auto adhoc_back = parse_info(info_xml(adhoc));
     check(adhoc_back.adhoc_alert == true && adhoc_back.adhoc_additional_information == "help" &&
+              adhoc_back.adhoc_alert_participants == adhoc.adhoc_alert_participants &&
+              adhoc_back.adhoc_alert_not_acknowledged && adhoc_back.adhoc_alert_not_acknowledged->empty() &&
               adhoc_back.preconfigured_group == "sip:p@x" && adhoc_back.response_type == adhoc.response_type,
           "MCData-Info ad hoc alert elements");
     check(parse_info("<mcdatainfo xmlns=\"urn:3gpp:ns:mcdataInfo:1.0\"><mcdata-Params><anyExt><preconfigured-group>"

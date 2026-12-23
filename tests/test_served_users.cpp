@@ -37,6 +37,7 @@ void Clause_7_3_3_ByIdentity() {
 // TS 24.379 clause 9.3.1, TS 24.281 clause 8.3.1, TS 24.282 clause 8.4.1: the affiliation document is in the
 // service's namespace; the status lists every affiliated group (TS 24.379 clause 9.2.2.2.5, TS 24.282 clause
 // 8.3.2.5).
+// TS 24.282 8.3.2.2 p2 1), 2), p3 1), 2), p4 1): the user entry with its MCData ID, client and groups.
 void Clause_9_3_1_AffiliationDocuments() {
   const auto mcptt = service_affiliation(mcptt_service, "alice", "c1", "p1");
   const auto video = service_affiliation(mcvideo_service, "alice", "c1", "p1");
@@ -161,6 +162,7 @@ void Clause_7_3_4_Rfc3903() {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 7.3.4 steps 8, 10, 10a and 11: the client's entity: its answer mode as RFC 5373 "Auto" or
 // "Manual", its user profile index and multiplex support (absent: false); cached while the settings last.
+// TS 24.282 7.3.3 p3 10), 11), TS 24.282 7.3.4 p2 10), 11): the profile asked for with and without a selected index.
 void Clause_7_3_4_Settings() {
   const auto now = std::time(nullptr);
   auto settings = read_service_settings(poc_settings_xml("c1", 2, true, true), "c1", now + 60);
@@ -301,6 +303,7 @@ void Clause_8_2_2_2_GroupEntries() {
   // TS 24.281 8.2.2.2.2 p4 2), TS 24.281 8.2.2.2.2 p4 5): each group information entry holds an affiliation status and
   // a next publishing time (none yet: 0); the same entries for MCPTT: TS 24.379 9.2.2.2.2 p4 2),
   // TS 24.379 9.2.2.2.2 p4 5).
+  // TS 24.282 8.3.2.2 p4 5): the same entry at the MCData server.
   assert(user.entries.at("g2").status == AffiliationState::affiliating && user.entries.at("g2").next_publish == 0);
   // TS 24.281 8.2.2.2.3 14)a)iii)+2B): the new entry of a group without one is in the "affiliating" state (MCPTT:
   // TS 24.379 9.2.2.2.3 p2 14)a)iii)+2B)).
@@ -309,6 +312,7 @@ void Clause_8_2_2_2_GroupEntries() {
   // TS 24.379 9.2.2.2.3 p2 14)a)iii)+2D)).
   assert(user.entries.at("g1").status == AffiliationState::affiliating &&
          user.entries.at("g1").affiliating_pid == "pid-1");
+  // TS 24.282 8.3.2.2 p4 3), TS 24.282 8.3.2.3 p2 14)a)iii)+2C): its expiration time.
   assert(user.entries.at("g1").expires == now + static_cast<std::int64_t>(4294967295ULL));
   // Clause 8.2.2.2.7 step 1 a.
   assert(affiliation_outcome(user, "g1", true, now + 2));
@@ -323,17 +327,24 @@ void Clause_8_2_2_2_GroupEntries() {
   assert(user.entries.at("g1").status == AffiliationState::deaffiliating);
   // Its second sentence (req 24.281:8.2.2.2.3/p2/14)a)ii)B)-2): its expiration time is now plus twice timer F (MCPTT:
   // req 24.379:9.2.2.2.3/p2/14)a)ii)B)-2).
+  // TS 24.282 (req 24.282:8.3.2.3/p2/14)a)ii)B)-2) likewise.
   assert(user.entries.at("g1").expires == now + 10 + 2 * timer_f_s);
   // Step 14 a i B: listed again before its outcome.
   added = set_affiliation_entries(user, {"g1", "g2"}, now + 11, "pid-3");
   assert((added == std::set<std::string>{"g1"}) && user.entries.at("g1").status == AffiliationState::affiliating);
+  // TS 24.282 8.3.2.3 p2 14)a)i)B): "affiliating" again, with the p-id of this PUBLISH.
   assert(user.entries.at("g1").affiliating_pid == "pid-3");
+  // TS 24.282 8.3.2.3 p2 14)a)i)C): the expiration time of a kept entry is renewed.
+  assert(user.entries.at("g1").expires == now + 11 + static_cast<std::int64_t>(4294967295ULL) &&
+         user.entries.at("g2").expires == now + 11 + static_cast<std::int64_t>(4294967295ULL));
   // Step 15: Expires 0, every entry "deaffiliating"; the notification lists them, the affiliated set is empty.
   set_affiliation_entries(user, {}, now + 20);
   assert(user.groups.empty() && user.entries.size() == 2);
   // TS 24.281 8.2.2.2.3 p2 15)a)ii): each copied entry (both "affiliating" here) is set "deaffiliating" (MCPTT:
   // TS 24.379 9.2.2.2.3 p2 15)a)ii)).
   for (const auto &[group, entry] : user.entries) assert(entry.status == AffiliationState::deaffiliating);
+  // TS 24.282 8.3.2.3 p2 15)a)iii): each expires twice timer F from now.
+  for (const auto &[group, entry] : user.entries) assert(entry.expires == now + 20 + 2 * timer_f_s);
   // Clause 8.2.2.2.7 step 2: the outcome ends g2's entry.
   assert(affiliation_outcome(user, "g2", false, now + 21) && !user.entries.contains("g2"));
   // Clause 8.2.2.2.6: a refusal removes the entry.
@@ -365,7 +376,7 @@ void Clause_8_2_2_2_GroupEntries() {
   // Step 3 a: an expired "deaffiliating" entry is not listed.
   bob.entries.at("c").expires = today - 1;
   assert(affiliation_status(video, bob, "p").groups.size() == 2);
-  // A user without entries (the MCData server): its groups, "affiliated".
+  // A user without entries: its groups, "affiliated".
   ServedUser carol;
   carol.groups = {"x"};
   const auto plain = affiliation_status(video, carol, {});
@@ -390,6 +401,7 @@ void Clause_8_2_2_2_15_ConfiguredAffiliations() {
   // The client chose g3: kept first, then g1 (N2 2).
   set_affiliation_entries(user, {"g3"}, now);
   affiliation_outcome(user, "g3", true, now);
+  // TS 24.282 8.3.2.15 p2 9)c): no more than N2.
   assert((configured_affiliations(user, {"g1", "g2", "g3"}, now, 2, all) == std::vector<std::string>{"g1"}));
   // Step 8 c: every configured group held, nothing added.
   set_affiliation_entries(user, {"g1", "g2", "g3"}, now);
@@ -403,7 +415,10 @@ void Clause_8_2_2_2_15_ConfiguredAffiliations() {
     const auto configured = configured_affiliations(fresh, {"g4"}, now, 0, all);
     assert(configured == std::vector<std::string>{"g4"});
     set_affiliation_entries(fresh, {configured.begin(), configured.end()}, now, "pid-4");
+    // TS 24.282 8.3.2.15 p2 8)b)ii), TS 24.282 8.3.2.12 p2 7)b)ii): likewise (DataServer::set_groups).
     assert(fresh.entries.at("g4").status == AffiliationState::affiliating);
+    // TS 24.282 8.3.2.15 p2 8)b)iii), TS 24.282 8.3.2.12 p2 7)b)iii): its expiration time.
+    assert(fresh.entries.at("g4").expires == now + static_cast<std::int64_t>(4294967295ULL));
   }
   // Step 8 b: a group being de-affiliated (the client left it out) is added again.
   set_affiliation_entries(user, {"g1", "g3"}, now + 1);

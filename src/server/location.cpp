@@ -55,8 +55,9 @@ bool McServer::PartsGlue::location_group_member(const std::string &group, const 
 
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.3.2 step 7b: the users that activated a functional alias.
-std::vector<std::string> McServer::PartsGlue::location_alias_users(const std::string &alias) {
-  return server_.functional_alias_users(alias);
+void McServer::PartsGlue::location_alias_users(const std::string &alias,
+                                               std::function<void(const std::vector<std::string> &)> then) {
+  then(server_.functional_alias_users(alias));
 }
 
 //------------------------------------------------------------------------------

@@ -399,16 +399,25 @@ std::vector<std::string> Control::read() {
 }
 
 //------------------------------------------------------------------------------
-// Helper: replaces the status file atomically with the status JSON.
+// Helper: replaces the status file atomically with the status JSON. A write that fails (no free file descriptor, a full
+// disk) leaves the last status and does not end the server with its communications: the next call writes again. The
+// event status_write_failed tells the first failure, status_write_recovered the first write after it.
 void write_status(const Json &cfg, const Json &status) {
-  auto path = std::filesystem::path(cfg.at("status_file").get<std::string>());
-  std::filesystem::create_directories(path.parent_path());
-  auto temp = path.string() + ".tmp";
-  std::ofstream out(temp);
-  out << status.dump(2) << '\n';
-  out.close();
-  if (!out) throw std::runtime_error("status write failed");
-  std::filesystem::rename(temp, path);
+  static std::atomic<bool> failing{false};
+  try {
+    const auto path = std::filesystem::path(cfg.at("status_file").get<std::string>());
+    std::filesystem::create_directories(path.parent_path());
+    const auto temp = path.string() + ".tmp";
+    std::ofstream out(temp);
+    out << status.dump(2) << '\n';
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + temp);
+    std::filesystem::rename(temp, path);
+  } catch (const std::exception &error) {
+    if (!failing.exchange(true)) event("status_write_failed", {{"reason", error.what()}});
+    return;
+  }
+  if (failing.exchange(false)) event("status_write_recovered");
 }
 
 //------------------------------------------------------------------------------

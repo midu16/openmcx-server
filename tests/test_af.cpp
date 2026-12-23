@@ -133,6 +133,17 @@ void test_bodies() {
   const auto vb = create_body(c, video, "x").at("ascReqData");
   assert(vb.contains("mcVideoId") && !vb.contains("mcpttId"));
   assert(vb.at("medComponents").at("2").at("medType") == "VIDEO" && vb.at("medComponents").at("2").at("medSubComps").size() == 2);
+  // MCData (TS 24.282 clause 4.13): one MSRP flow over TCP, the UE's port open when it connects; no identifier.
+  auto data = request();
+  data.id_attribute.clear();
+  data.flows.data = DataFlow{{"172.20.0.3", "12.1.1.5", 2855, 0}, true};
+  const auto db = create_body(c, data, "x").at("ascReqData");
+  assert(!db.contains("mcpttId") && !db.contains("") && db.at("medComponents").size() == 1);
+  assert(db.at("medComponents").at("1").at("medType") == "MESSAGE" &&
+         db.at("medComponents").at("1").at("medSubComps").at("1").at("fDescs") ==
+             Json({"permit out 6 from 172.20.0.3 2855 to 12.1.1.5", "permit out 6 from 12.1.1.5 to 172.20.0.3 2855"}));
+  data.flows.data->tcp = false;
+  assert(create_body(c, data, "x").at("ascReqData").at("medComponents").at("1").at("medType") == "APPLICATION");
   // No floor control: RTP and RTCP only.
   auto uncontrolled = request();
   uncontrolled.flows.floor.reset();

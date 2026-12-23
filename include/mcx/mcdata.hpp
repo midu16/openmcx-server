@@ -81,6 +81,8 @@ struct Info {
   // data communication asks the controlling function to determine that preconfigured group (24.2.2.1.1, 24.4.2.2 14)).
   std::optional<bool> adhoc_alert, adhoc_alert_received, adhoc_alert_group, end_to_end_security;
   std::string adhoc_additional_information, response_type, preconfigured_group;
+  // <adhoc-alert-participant-list> and <adhoc-alert-participant-not-ack-list> (6.3.7.1.25, annex D.1 z13): MCData IDs.
+  std::optional<std::vector<std::string>> adhoc_alert_participants, adhoc_alert_not_acknowledged;
   // Functional alias to group binding (TS 24.282 clause 22.4.2, <anyExt>): <binding-ind>, <binding-fa-uri>,
   // <unbinding-fa-uri> (xs:anyURI, not contentType).
   std::optional<bool> binding;

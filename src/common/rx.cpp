@@ -31,6 +31,8 @@ namespace {
 // TS 29.214 clause 5.3.19: Media-Type.
 constexpr std::int32_t media_type_audio = 0;
 constexpr std::int32_t media_type_video = 1;
+constexpr std::int32_t media_type_application = 3;
+constexpr std::int32_t media_type_message = 6;
 // TS 29.214 clause 5.3.12: Flow-Usage.
 constexpr std::int32_t flow_usage_no_information = 0;
 constexpr std::int32_t flow_usage_rtcp = 1;
@@ -96,13 +98,14 @@ RxConfig RxConfig::parse(const Json &block) {
   config.ue_subnets = block.value("ue_subnets", std::vector<std::string>{});
   config.audio_bw_kbps = block.value("audio_bw_kbps", config.audio_bw_kbps);
   config.video_bw_kbps = block.value("video_bw_kbps", config.video_bw_kbps);
+  config.data_bw_kbps = block.value("data_bw_kbps", config.data_bw_kbps);
   config.required = block.value("required", false);
   config.release_on_terminate = block.value("release_on_terminate", false);
   config.timeout_ms = block.value("timeout_ms", config.timeout_ms);
   for (const auto &cidr : config.ue_subnets)
     if (cidr.find('/') == std::string::npos || !ipv4_in_cidr(cidr.substr(0, cidr.find('/')), cidr))
       throw std::runtime_error("invalid rx.ue_subnets entry " + cidr);
-  if (!config.audio_bw_kbps || !config.video_bw_kbps || !config.timeout_ms)
+  if (!config.audio_bw_kbps || !config.video_bw_kbps || !config.data_bw_kbps || !config.timeout_ms)
     throw std::runtime_error("invalid rx bandwidth or timeout");
   if (config.enabled && config.destination_realm.empty())
     throw std::runtime_error("rx.enabled needs destination_realm (RFC 6733 section 6.1)");
@@ -113,13 +116,12 @@ RxConfig RxConfig::parse(const Json &block) {
 
 //------------------------------------------------------------------------------
 // TS 29.214 clause 5.3.8: a Flow-Description for one direction of a flow: "in" is uplink (from the UE), "out" is
-// downlink (to the UE); UDP, both ports given, no options (the restrictions of clause 5.3.8).
-std::string rx_flow_description(bool uplink, const FlowPair &flow) {
-  if (uplink)
-    return "permit in 17 from " + flow.ue_ip + " " + std::to_string(flow.ue_port) + " to " + flow.server_ip + " " +
-           std::to_string(flow.server_port);
-  return "permit out 17 from " + flow.server_ip + " " + std::to_string(flow.server_port) + " to " + flow.ue_ip + " " +
-         std::to_string(flow.ue_port);
+// downlink (to the UE); UDP, or TCP for MSRP; no options (the restrictions of clause 5.3.8). A UE port of 0 is any port.
+std::string rx_flow_description(bool uplink, const FlowPair &flow, bool tcp) {
+  const std::string protocol = tcp ? "6" : "17", ue = flow.ue_ip + (flow.ue_port ? " " + std::to_string(flow.ue_port) : ""),
+                    server = flow.server_ip + " " + std::to_string(flow.server_port);
+  return uplink ? "permit in " + protocol + " from " + ue + " to " + server
+                : "permit out " + protocol + " from " + server + " to " + ue;
 }
 
 //------------------------------------------------------------------------------
@@ -129,6 +131,13 @@ std::vector<RxMediaComponent> rx_media_components(const RxConfig &config, const 
   const auto sub = [](std::uint32_t number, const FlowPair &flow, std::int32_t usage) {
     return RxSubComponent{number, rx_flow_description(false, flow), rx_flow_description(true, flow), usage};
   };
+  if (flows.data) // MCData: MSRP or the tunnel of IP connectivity
+    return {RxMediaComponent{1,
+                             flows.data->tcp ? media_type_message : media_type_application,
+                             config.data_bw_kbps * 1000,
+                             {RxSubComponent{1, rx_flow_description(false, flows.data->flow, flows.data->tcp),
+                                             rx_flow_description(true, flows.data->flow, flows.data->tcp),
+                                             flow_usage_no_information}}}};
   RxMediaComponent audio{1,
                          media_type_audio,
                          config.audio_bw_kbps * 1000,

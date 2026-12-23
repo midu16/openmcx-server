@@ -50,6 +50,7 @@ void Clause_9A_2_2_3_3_UserListAndLimitZero() {
 // TS 24.282 clause 22.2.2.3.3 steps 5 and 6 (TS 24.484 clauses 8.4.2.1 and 8.3.2.1): at the limit, the oldest
 // activation is taken over only when the request asks, the definition allows and the user may; the user's own
 // permission is asked only when needed, or (MCData) before the other conditions.
+// TS 24.282 22.2.2.3.2 p1, p2 1), 2), p3 1): the functional alias entries by alias, each with its users.
 void Clause_22_2_2_3_3_TakeOver() {
   AliasRegistry registry;
   auto change = registry.change();
@@ -93,6 +94,7 @@ void Clause_9A_2_2_3_3_Refresh() {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 9A.2.2.3.6, TS 24.282 clauses 22.2.2.3.6 and 22.2.2.2.8: deactivation returns the aliases the user
 // had and drops aliases left without users; the users of an alias but the sender.
+// TS 24.282 22.2.2.3.6 p2 1)a), 1)b), 2)a), 2)b): the entries of the target user, found by alias and by MCData ID.
 void Clause_9A_2_2_3_6_Deactivate() {
   AliasRegistry registry;
   auto change = registry.change();
@@ -133,6 +135,8 @@ void Clause_9A_2_2_2_7_OwnerStatus() {
 //------------------------------------------------------------------------------
 // TS 24.282 clause 22.2.2.2.3 steps 12 to 15 at the MCData server serving the user: the PUBLISH names the whole set;
 // only the aliases whose status changes are passed on to the owning server.
+// TS 24.282 22.2.2.2.2 p2 2), p3 1), 2), 4): a user's functional alias entries by alias, with status and p-id-fa.
+// TS 24.282 22.2.2.2.3 p2 11): the served list is the base of the candidate list.
 void Clause_22_2_2_2_3_ServedEntries() {
   std::map<std::string, ServedAliasEntry> entries;
   // Step 12 c: new entries are "activating" with the client's p-id-fa, each passed on (step 15 a).

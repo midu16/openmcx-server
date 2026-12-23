@@ -79,7 +79,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SUITE = Path('/home/ab/openmcx/worktrees/mcp-checks/openmcx-conformance-tests')
 # The openmcx-server checkout whose artifacts/speech lab-provision.py --service mcptt copies (tools/mcx speech).
-SPEECH_SERVER = Path('/home/ab/openmcx/worktrees/mcp-checks/openmcx-server')
+SPEECH_SERVER = ROOT
 FLAGS = ['--mcvideo', '--debug-sip', '--log-level', 'debug', '--private-call', '--group-management', '--location',
          '--remote-affiliation', '--functional-alias', '--regroup', '--adhoc', '--priority']
 FULL = ('probe-a', 'probe-b', 'probe-c')

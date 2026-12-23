@@ -119,7 +119,7 @@ func TestMCDataGroupCallInProfile(test *testing.T) {
 	cfg := mcvideoConfig(testConfig())
 	cfg.Users[0].MCDataID = "sip:alice.mcdata@mcx.test"
 	cfg.Users[0].MCData = &MCDataPolicy{EmergencyGroup: true, EmergencyGroupEntry: "sip:ops@mcx.test", AdhocAlert: true,
-		AdhocAlertCancel: true}
+		AdhocAlertCancel: true, AdhocAlertParticipants: true}
 	svc := &service{cfg: cfg}
 	data, _ := xml.Marshal(svc.mcdataProfileXML(cfg.Users[0]))
 	if err := mcdataProfileSchema.validate(data); err != nil {
@@ -127,7 +127,8 @@ func TestMCDataGroupCallInProfile(test *testing.T) {
 	}
 	for _, want := range []string{`<MCData-group-call><EmergencyCall><MCDataGroupInitiation><entry entry-info="DedicatedGroup"><uri-entry>sip:ops@mcx.test</uri-entry>`,
 		`<ImminentPerilCall><MCDataGroupInitiation><entry entry-info="UseCurrentlySelectedGroup">`,
-		`allow-activate-adhoc-group-emergency-alert>true<`, `allow-cancel-adhoc-group-emergency-alert>true<`} {
+		`allow-activate-adhoc-group-emergency-alert>true<`, `allow-cancel-adhoc-group-emergency-alert>true<`,
+		`allow-to-recv-adhoc-group-emergency-alert-participants-info>true<`} {
 		if !strings.Contains(strings.ReplaceAll(string(data), ` xmlns="`+mcdataProfileNS+`"`, ""), want) {
 			test.Fatalf("MCData profile lacks %s:\n%s", want, data)
 		}

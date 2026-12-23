@@ -376,6 +376,7 @@ func parseCursor(value string, sorted bool) (int64, bool) {
 // TS 24.282 clause 21.2.2.2 (OMA NMS clause 6.8.5) and clause 21.2.17.2 (search-based synchronization): answer the
 // objects of the box matching the SelectionCriteria, in creation order or by the sort criteria, paged by cursor; with
 // a VanishedObjects criterion, the references of the objects deleted since a mod-seq instead.
+// TS 24.282 21.2.17.2 p1: the search of a synchronisation as well.
 func (svc *service) nmsSearchObjects(writer http.ResponseWriter, request *http.Request, box *storeBox) {
 	var sel nmsSelection
 	if !readJSON(writer, request, "selectionCriteria", &sel) {

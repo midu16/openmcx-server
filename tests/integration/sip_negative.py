@@ -426,9 +426,8 @@ def main():
             mcdata_domain = cfg["mcdata"]["user_id"].split("@", 1)[1]
 
             # TS 24.282 clause 16.2.3.1 step 2: an emergency alert without the MCData ICSI in Accept-Contact: 403
-            # (Forbidden). To a group that does not exist, with the ICSI: 404 (Not Found) with warning 163. Clause
-            # 16.2.3.1 leaves this case open (no group document, clause 6.3.3); the server answers as clause 9.2.2.4.2
-            # does for a group that no longer exists.
+            # (Forbidden). To a group that does not exist, with the ICSI: 404 (Not Found) with warning 113, as clause
+            # 6.3.3 step 2 says for a group without a group document (163 is for a regroup that has ended).
             group = escape(f"sip:mcdata-nosuch-group-{secrets.token_hex(4)}@{mcdata_domain}")
             alert = (f'<mcdata-request-uri type="Normal"><mcdataURI>{group}</mcdataURI></mcdata-request-uri>'
                      '<alert-ind type="Normal"><mcdataBoolean>true</mcdataBoolean></alert-ind>')
@@ -436,8 +435,8 @@ def main():
             check("mcdata_alert_without_icsi_rejected", code, {403})
             code, headers = mcdata_message(alert, [], icsi="sds")
             check("mcdata_alert_unknown_group_rejected", code, {404})
-            warned = "163 the group identity indicated in the request does not exist" in headers.get("warning", "")
-            check("mcdata_alert_unknown_group_warning_163", warned, {True})
+            warned = "113 group document does not exist" in headers.get("warning", "")
+            check("mcdata_alert_unknown_group_warning_113", warned, {True})
         core = cfg["sip"]["core_uri"]
         check(
             "sip_dialog_route_requires_authentication",

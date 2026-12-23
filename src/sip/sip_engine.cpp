@@ -261,6 +261,20 @@ void SipEngine::reinvite_sdp(std::string_view dialog_id, std::string_view sdp, c
 }
 
 //------------------------------------------------------------------------------
+// RFC 3311 section 5.1: an UPDATE with the given SDP offer text (as update).
+void SipEngine::update_sdp(std::string_view dialog_id, std::string_view sdp, SipResponseHandler handler,
+                           const std::vector<SipHeader> &headers) {
+  if (sdp.empty()) throw std::invalid_argument("an UPDATE offer needs an SDP body");
+  const auto found = impl_->dialogs.find(std::string(dialog_id));
+  if (found == impl_->dialogs.end()) throw std::invalid_argument("UPDATE requires active dialog");
+  const std::string text(sdp);
+  auto origin = found->second->sdp_origin;
+  sip_detail::record_sdp_text(origin, text);
+  impl_->send_offer(dialog_id, "UPDATE", text, {}, std::move(handler), headers);
+  found->second->sdp_origin = origin;
+}
+
+//------------------------------------------------------------------------------
 // RFC 3261 sections 14.1 and 13.2.1: a re-INVITE without an offer in a confirmed dialog; the ACK answers the 2xx's.
 void SipEngine::reinvite_without_offer(std::string_view dialog_id, std::string_view answer_sdp,
                                        const std::vector<BodyPart> &parts, SipResponseHandler handler,

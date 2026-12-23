@@ -766,6 +766,7 @@ struct IceCandidate {
   std::string type = "host"; // "host", "srflx", "prflx", "relay" or an extension
   std::string related_address;
   std::uint16_t related_port = 0;
+  std::string tcp_type; // RFC 6544 section 4.5 "tcptype" of a TCP candidate: "active", "passive" or "so"
 
   bool operator==(const IceCandidate &) const = default;
 };
@@ -781,6 +782,7 @@ struct IceDescription {
   bool lite = false;
   std::vector<std::string> options;
   std::vector<IceCandidate> audio, control;
+  std::vector<IceCandidate> message; // TS 24.282 clause 18.3: of the "m=message" section, TCP (RFC 6544)
 
   bool operator==(const IceDescription &) const = default;
 };
@@ -901,6 +903,9 @@ struct MsrpMedia {
   // RFC 4567 "a=key-mgmt:mikey": the PCK of a one-to-one communication
   // (TS 24.282 clause 9.2.3.2.1 step 2, clause 9.2.4.2.1 step 2, clause 10.2.5.2.1 step 2).
   std::string key_mgmt;
+  // The ICE attributes of a pre-established session (TS 24.282 clauses 18.3.2.1 step 10) and 18.3.2.2 step 9)e)), in
+  // the "m=message" section.
+  std::optional<IceDescription> ice;
 };
 
 //------------------------------------------------------------------------------

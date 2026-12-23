@@ -275,6 +275,9 @@ type MCDataPolicy struct {
 	MaxTime1To1Ms int `json:"max_time_1to1_ms,omitempty"`
 	// <allow-takeover-functional-alias-other-user> in the MCData user profile.
 	FunctionalAliasTakeover bool `json:"functional_alias_takeover,omitempty"`
+	// <allow-query-functional-alias-other-user> in the MCData user profile (TS 24.484 clause 10.3.2.1): the users of a
+	// functional alias and the functional aliases of another user (TS 24.282 clauses 22.2.2.2.10 and 22.2.2.2.4).
+	FunctionalAliasQuery bool `json:"functional_alias_query,omitempty"`
 	// <allow-functional-alias-binding-with-group> in the MCData user profile (TS 24.282 clauses 22.4.2.1.2,
 	// 22.4.2.1.3 and 22.4.2.2.2 step 4a).
 	FunctionalAliasBinding bool `json:"functional_alias_binding,omitempty"`
@@ -303,6 +306,9 @@ type MCDataPolicy struct {
 	// <ImplicitAffiliations> in <OnNetwork> (TS 24.282 clause 8.3.2.15): groups the user is
 	// affiliated to after service authorisation.
 	ImplicitAffiliations []string `json:"implicit_affiliations,omitempty"`
+	// <MaxAffiliationsN2> of the MCData user profile (TS 24.282 clause 8.3.2.3 step 14 c); 0: no limit), when it differs
+	// from the user's; absent: the user's max_affiliations.
+	MaxAffiliations *int `json:"max_affiliations,omitempty"`
 	// Authorised to release another user's file distribution (TS 24.282 clause 13.2.5).
 	ReleaseAnyUser bool `json:"release_any_user,omitempty"`
 	// <allow-emergency-private-call> and <allow-cancel-private-emergency-call> for an
@@ -314,6 +320,9 @@ type MCDataPolicy struct {
 	// authorised.
 	EmergencyPrivateRecipients []string `json:"emergency_private_recipients,omitempty"`
 	EmergencyPrivateAny        bool     `json:"emergency_private_any,omitempty"`
+	// The <entry> of <One-to-One-EmergencyAlert> (TS 24.282 clause 6.3.7.2.1): the user an emergency alert of a
+	// one-to-one communication may go to ("UsePreConfigured"; the schema holds one), or, empty, any ("LocallyDetermined").
+	PrivateAlertRecipients []string `json:"private_alert_recipients,omitempty"`
 	// Priority group communications on a group SDS session (TS 24.282 clause 6.2.8.1.8,
 	// clauses 6.3.7.2.3 to 6.3.7.2.6): <allow-emergency-group-call>, <allow-cancel-group-emergency>,
 	// <allow-imminent-peril-call> and <allow-cancel-imminent-peril>.
@@ -340,6 +349,9 @@ type MCDataPolicy struct {
 	// <allow-cancel-adhoc-group-emergency-alert>.
 	AdhocAlert       bool `json:"adhoc_alert,omitempty"`
 	AdhocAlertCancel bool `json:"adhoc_alert_cancel,omitempty"`
+	// TS 24.282 clause 6.3.7.2.10: <allow-to-recv-adhoc-group-emergency-alert-participants-info>: the user is sent the
+	// participant lists of an ad hoc group emergency alert.
+	AdhocAlertParticipants bool `json:"adhoc_alert_participants,omitempty"`
 }
 
 // GroupMCData mirrors the MCData group-document membership and elements of TS 24.282
@@ -787,7 +799,7 @@ func (cfg Config) Validate() error {
 		if users[user.Username] || mcpttIDs[user.MCPTTID] {
 			return errors.New("duplicate username or mcptt_id")
 		}
-		if user.MaxAffiliations < 0 {
+		if user.MaxAffiliations < 0 || (user.MCData != nil && user.MCData.MaxAffiliations != nil && *user.MCData.MaxAffiliations < 0) {
 			return fmt.Errorf("user %q has a negative affiliation limit", user.MCPTTID)
 		}
 		users[user.Username], mcpttIDs[user.MCPTTID] = true, true

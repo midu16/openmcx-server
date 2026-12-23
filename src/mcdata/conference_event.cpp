@@ -21,25 +21,13 @@
 
 namespace mcx {
 
-namespace {
 //------------------------------------------------------------------------------
-// Helper: the session key of an MCData session identity (DataServer::session_identity: ";mcdata-session=<key>").
-std::string session_key_of(std::string_view uri) {
-  constexpr std::string_view tag = ";mcdata-session=";
-  const auto at = uri.find(tag);
-  if (at == std::string_view::npos) return {};
-  auto key = uri.substr(at + tag.size());
-  key = key.substr(0, key.find_first_of(";?>"));
-  return std::string(key);
-}
-} // namespace
-
-//------------------------------------------------------------------------------
-// Helper: the MCData IDs of the participants of the session `key` that are connected (each leg's owner).
+// Helper: the MCData IDs of the participants of the session `key` that are connected (each leg's owner). The inviting user
+// has joined once its INVITE is answered (clause 24.4.2.2, on the first invited user's 200 (OK), steps 3) and 4)).
 std::vector<std::string> DataServer::conference_participants(const std::string &key) const {
   std::set<std::string> ids;
   for (const auto &[dialog, leg] : media_)
-    if (leg && leg->key == key && !leg->owner.empty()) ids.insert(leg->owner);
+    if (leg && leg->key == key && !leg->owner.empty() && !leg->awaiting_answer) ids.insert(leg->owner);
   return {ids.begin(), ids.end()};
 }
 
@@ -52,6 +40,7 @@ std::vector<std::string> DataServer::conference_participants(const std::string &
 // application/conference-info+xml (406 otherwise); step 1, the group's conference state rule (403 with warning 138);
 // steps 2 to 4, 200 (OK), the subscription cached and the notification of clause 25.4.2. Expires 0 out of a dialog is
 // a fetch (clause 25.2 6)): one NOTIFY, terminated.
+// TS 24.282 25.4.3 p1 1): the 200 (OK) to the SUBSCRIBE that ends a subscription.
 SipResponse DataServer::conference_subscribe(const SipMessage &request, const User &user) {
   SipResponse response;
   const auto expires_text = std::string(get_header(request.headers, "Expires"));
@@ -65,6 +54,7 @@ SipResponse DataServer::conference_subscribe(const SipMessage &request, const Us
     if (found->second.user != user.id) return reject(403, "", user.id, "conference-subscription");
     response.status_code = 200;
     response.headers = {{"Expires", std::to_string(expires)}};
+    found->second.expires = std::time(nullptr) + static_cast<std::int64_t>(expires);
     event(expires == 0 ? "mcdata_conference_unsubscribed" : "mcdata_conference_refreshed", {{"user_id", user.id}});
     pending_.push_back([this, dialog = request.dialog_id, end = expires == 0] {
       notify_conference(dialog, end ? "terminated;reason=timeout" : "");
@@ -91,7 +81,8 @@ SipResponse DataServer::conference_subscribe(const SipMessage &request, const Us
   }
   response.status_code = 200;
   response.headers = {{"Expires", std::to_string(expires)}};
-  conference_subscriptions_[request.dialog_id] = {key, group, user.id, 0, {}};
+  conference_subscriptions_[request.dialog_id] = {key, group, user.id, 0, {},
+                                                   std::time(nullptr) + static_cast<std::int64_t>(expires)};
   event(expires == 0 ? "mcdata_conference_fetched" : "mcdata_conference_subscribed",
         {{"user_id", user.id}, {"group_id", group}});
   pending_.push_back([this, dialog = request.dialog_id, fetch = expires == 0] {
@@ -120,6 +111,8 @@ void DataServer::notify_conference(const std::string &dialog, const std::string 
     if (const auto *member = by_id(id)) conference.users.push_back({id, member->sip, "connected", {}});
   subscription.last = participants;
   const auto subscriber = subscription.user;
+  const auto active = "active;expires=" + std::to_string(std::max<std::int64_t>(
+                                              subscription.expires - static_cast<std::int64_t>(std::time(nullptr)), 0));
   if (terminated) conference_subscriptions_.erase(found);
   const auto *user = by_id(subscriber);
   if (!user) return;
@@ -134,7 +127,7 @@ void DataServer::notify_conference(const std::string &dialog, const std::string 
   }
   parts.push_back({"application/conference-info+xml", conference_info_xml(conference)});
   const auto boundary = "mcdata-" + random_id();
-  sip_.notify(dialog, "conference", terminated ? state : "active;expires=3600", "multipart/mixed; boundary=" + boundary,
+  sip_.notify(dialog, "conference", terminated ? state : active, "multipart/mixed; boundary=" + boundary,
               multipart_body(parts, boundary),
               {{"P-Asserted-Identity", "<" + service_uri_ + ">"},
                {"Expires", "3600"},
@@ -149,13 +142,16 @@ void DataServer::notify_conference(const std::string &dialog, const std::string 
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 25.4.2 triggers 2 and 3: a NOTIFY to each subscription whose session's participants changed; the
-// subscriptions of a session that has ended (no leg left) end ("noresource").
+// subscriptions of a session that has ended (no leg left) end ("noresource"); clause 25.4.3 p2: so does one at its expiry
+// ("timeout").
 void DataServer::conference_tick() {
   std::vector<std::pair<std::string, std::string>> due;
   for (const auto &[dialog, subscription] : conference_subscriptions_) {
     const auto now = conference_participants(subscription.key);
     if (now.empty())
       due.emplace_back(dialog, "terminated;reason=noresource");
+    else if (subscription.expires <= static_cast<std::int64_t>(std::time(nullptr)))
+      due.emplace_back(dialog, "terminated;reason=timeout");
     else if (now != subscription.last)
       due.emplace_back(dialog, "");
   }

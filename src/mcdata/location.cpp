@@ -58,8 +58,9 @@ bool DataServer::PartsGlue::location_group_member(const std::string &group, cons
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 17.2.3.2 step 7b: the users that activated a functional alias.
-std::vector<std::string> DataServer::PartsGlue::location_alias_users(const std::string &alias) {
-  return server_.alias_users(alias, {});
+void DataServer::PartsGlue::location_alias_users(const std::string &alias,
+                                                 std::function<void(const std::vector<std::string> &)> then) {
+  server_.ask_alias_users(alias, std::move(then));
 }
 
 //------------------------------------------------------------------------------

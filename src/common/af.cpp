@@ -39,8 +39,8 @@ bool valid_cidr(const std::string &cidr) {
 }
 std::string bitrate(unsigned kbps) { return std::to_string(kbps) + " Kbps"; }
 // TS 29.514 5.6.3.6: an RTCP-only sub-component carries flowUsage RTCP.
-Json sub_component(unsigned number, const FlowPair &flow, const char *usage = "NO_INFO") {
-  return {{"fNum", number}, {"fDescs", flow_descriptions(flow)}, {"fStatus", "ENABLED"}, {"flowUsage", usage}};
+Json sub_component(unsigned number, const FlowPair &flow, const char *usage = "NO_INFO", bool tcp = false) {
+  return {{"fNum", number}, {"fDescs", flow_descriptions(flow, tcp)}, {"fStatus", "ENABLED"}, {"flowUsage", usage}};
 }
 std::string random_hex() {
   static std::random_device device;
@@ -110,6 +110,7 @@ PcfConfig PcfConfig::parse(const Json &j) {
   c.ue_subnets = j.value("ue_subnets", std::vector<std::string>{});
   c.audio_bw_kbps = j.value("audio_bw_kbps", c.audio_bw_kbps);
   c.video_bw_kbps = j.value("video_bw_kbps", c.video_bw_kbps);
+  c.data_bw_kbps = j.value("data_bw_kbps", c.data_bw_kbps);
   c.required = j.value("required", false);
   c.release_on_terminate = j.value("release_on_terminate", false);
   c.timeout_ms = j.value("timeout_ms", c.timeout_ms);
@@ -153,15 +154,25 @@ bool ipv4_in_cidr(std::string_view ip, std::string_view cidr) {
 bool ipv4_in_subnets(std::string_view ip, const std::vector<std::string> &cidrs) {
   return std::any_of(cidrs.begin(), cidrs.end(), [&](const std::string &c) { return ipv4_in_cidr(ip, c); });
 }
-std::string ip_filter_rule(std::string_view src_ip, std::uint16_t src_port, std::string_view dst_ip, std::uint16_t dst_port) {
-  return "permit out 17 from " + std::string(src_ip) + " " + std::to_string(src_port) + " to " + std::string(dst_ip) + " " +
-         std::to_string(dst_port);
+std::string ip_filter_rule(std::string_view src_ip, std::uint16_t src_port, std::string_view dst_ip, std::uint16_t dst_port,
+                           bool tcp) {
+  const auto port = [](std::uint16_t value) { return value ? " " + std::to_string(value) : std::string{}; };
+  return std::string("permit out ") + (tcp ? "6" : "17") + " from " + std::string(src_ip) + port(src_port) + " to " +
+         std::string(dst_ip) + port(dst_port);
 }
-Json flow_descriptions(const FlowPair &f) {
-  return Json::array({ip_filter_rule(f.server_ip, f.server_port, f.ue_ip, f.ue_port),
-                      ip_filter_rule(f.ue_ip, f.ue_port, f.server_ip, f.server_port)});
+Json flow_descriptions(const FlowPair &f, bool tcp) {
+  return Json::array({ip_filter_rule(f.server_ip, f.server_port, f.ue_ip, f.ue_port, tcp),
+                      ip_filter_rule(f.ue_ip, f.ue_port, f.server_ip, f.server_port, tcp)});
 }
 Json media_components(const PcfConfig &cfg, const MediaFlows &flows) {
+  if (flows.data) { // TS 29.514 clause 5.6.3.3 MediaType: the media type of the "m=" line
+    Json data = {{"medCompN", 1}, {"medType", flows.data->tcp ? "MESSAGE" : "APPLICATION"},
+                 {"marBwUl", bitrate(cfg.data_bw_kbps)}, {"marBwDl", bitrate(cfg.data_bw_kbps)}};
+    data["medSubComps"]["1"] = sub_component(1, flows.data->flow, "NO_INFO", flows.data->tcp);
+    Json components = Json::object();
+    components["1"] = data;
+    return components;
+  }
   Json audio = {{"medCompN", 1}, {"medType", "AUDIO"},
                 {"marBwUl", bitrate(cfg.audio_bw_kbps)}, {"marBwDl", bitrate(cfg.audio_bw_kbps)},
                 {"medSubComps", {{"1", sub_component(1, flows.rtp)}, {"2", sub_component(2, flows.rtcp, "RTCP")}}}};
@@ -185,11 +196,12 @@ Json create_body(const PcfConfig &cfg, const SessionRequest &r, const std::strin
   Json slice = {{"sst", cfg.sst}};
   if (!cfg.sd.empty()) slice["sd"] = cfg.sd;
   Json data = {{"afAppId", cfg.af_app_id}, {"dnn", cfg.dnn}, {"sliceInfo", slice}, {"ueIpv4", r.ue_ipv4},
-               {"notifUri", notif_uri}, {"suppFeat", cfg.supp_feat}, {r.id_attribute, r.mc_id},
+               {"notifUri", notif_uri}, {"suppFeat", cfg.supp_feat},
                {"medComponents", media_components(cfg, r.flows)},
                {"evSubsc", {{"events", Json::array({{{"event", "FAILED_RESOURCES_ALLOCATION"}},
                                                     {{"event", "SUCCESSFUL_RESOURCES_ALLOCATION"}}})},
                             {"notifUri", notif_uri}}}};
+  if (!r.id_attribute.empty()) data[r.id_attribute] = r.mc_id;
   if (const auto prio = reservation_priority(cfg, r.priority)) data["resPrio"] = *prio;
   return {{"ascReqData", data}};
 }

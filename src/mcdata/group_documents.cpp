@@ -36,9 +36,15 @@ std::optional<Json> DataServer::fetch_group_document(const std::string &group) {
       ++group_docs_["hits"];
       return kept->second;
     }
-  const auto reply =
-      group_document_response(http_, cfg_.at("common"), cfg_.at("mcdata").at("service_uri"), group);
+  HttpResponse reply;
+  try {
+    reply = group_document_response(http_, cfg_.at("common"), cfg_.at("mcdata").at("service_uri"), group);
+  } catch (const std::exception &error) {
+    throw GroupDocumentUnavailable(0, error.what());
+  }
   if (reply.status == 404) return std::nullopt;
+  if (reply.status != 200)
+    throw GroupDocumentUnavailable(reply.status, "the GMS answered " + std::to_string(reply.status));
   auto document = group_from(reply);
   if (group_subscriber_.enabled()) {
     ++group_docs_["reads"];
@@ -48,6 +54,14 @@ std::optional<Json> DataServer::fetch_group_document(const std::string &group) {
       group_subscriber_.follow(group);
   }
   return document;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.3 step 2): the warning of the 404 (Not Found) for a group without a group document; clause
+// 9.2.2.4.2 step 6 b) ii) A): 163 for the identity of a regroup based on a preconfigured group that has ended.
+const char *DataServer::unknown_group(const std::string &group) const {
+  return ended_regroups_.contains(group) ? "163 the group identity indicated in the request does not exist"
+                                         : "113 group document does not exist";
 }
 
 //------------------------------------------------------------------------------

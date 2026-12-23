@@ -2233,14 +2233,14 @@ void PairProtection() {
   xmlsec::Profile only_client{{"mcvideo-client-id"}, {}};
   const auto partial = xmlsec::encrypt(clear, key, only_client);
   const auto both = xmlsec::encrypt(clear, key, xmlsec::signalling_profile("mcvideo"));
-  check(McServer::partly_protected_pair(partial, "mcvideo") && !McServer::partly_protected_pair(both, "mcvideo") &&
-            !McServer::partly_protected_pair(clear, "mcvideo"),
+  check(xmlsec::partly_protected_pair(partial, "mcvideo") && !xmlsec::partly_protected_pair(both, "mcvideo") &&
+            !xmlsec::partly_protected_pair(clear, "mcvideo"),
         "only one element of the pair encrypted");
   McpttInfo authorisation;
   authorisation.access_token = "header.claims.signature";
   authorisation.client_id = user.client;
   const auto token_partial = xmlsec::encrypt(service_info_xml(authorisation, mcvideo_service), key, only_client);
-  check(McServer::partly_protected_pair(token_partial, "mcvideo"), "the access token clear, the client ID encrypted");
+  check(xmlsec::partly_protected_pair(token_partial, "mcvideo"), "the access token clear, the client ID encrypted");
   SipTransmission publish;
   publish.address = "127.0.0.1";
   publish.method = "PUBLISH";

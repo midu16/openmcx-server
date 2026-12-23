@@ -240,6 +240,9 @@ void DataServer::ipcon_target_answered(const std::shared_ptr<IpconSession> &tunn
   for (const auto &part : response.parts)
     if (part.content_type == mcdata::info_mime) answer.parts.push_back(part);
   answer.headers = {{"P-Asserted-Service", mcdata::ipconn_icsi}};
+  // TS 24.282 clause 6.3.7.1.23 step 8): the Warning header fields of the called client's response.
+  for (const auto &header : response.headers)
+    if (header.name == "Warning") answer.headers.push_back(header);
   session_contact(answer, tunnel->identity, "ipconn"); // TS 24.282 clause 6.3.7.1.23 steps 5 and 6
   sip_.answer(tunnel->origin_dialog, answer);
   event("mcdata_ipconn_established",

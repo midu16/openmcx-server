@@ -16,8 +16,14 @@
 // The media plane (TS 24.582 clause 12): the client connects to the session's MSRP media at this function, as it does
 // on a combined server; this function connects to the controlling function's MSRP media of the communication (its offer
 // "a=setup:active", built on the session's and the entry's SDP, clause 9.2.5.1.1 step 8) and passes the SEND requests
-// on between the two connections (an MSRP back-to-back endpoint, not an RFC 4976 relay: each side's SENDs are answered
-// by this function). A communication offered to a client over its session from the controlling function (clauses
+// on between the two connections, each answered with the other side's response (media_relay.hpp).
+//
+// An ad hoc group communication the client starts over the session (clause 24.3.2.2.1): the same INVITE (steps 11 to 15)
+// with the ad hoc group list, criteria or identity, or to the MCData session identity for a rejoin (clause 24.3.4.2.1);
+// the REFER itself is answered with the controlling function's final response (step 10), so no re-INVITE follows. Its
+// release or leave (clause 24.3.3.2.1) sends the BYE with the REFER's Reason. adhoc_session.cpp has the REFERs.
+//
+// A communication offered to a client over its session from the controlling function (clauses
 // 9.2.5.2.2.2 and 9.2.5.3.2.2) is not done with separate functions: it is offered on demand (split.cpp,
 // relay_invite_to_client).
 //
@@ -49,7 +55,8 @@ std::string sdp_of_response(const SipResponse &response) {
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.5.1.2: "establish-success", "establish-fail", "terminated" and "terminate-request" go without
 // an SDP offer (the clause names none; TS 37.579-1 table 5.3C.12.4-1 sends none): the client offers in its 2xx (RFC
-// 3261 section 13.3.1) and this function answers in the ACK with the session's SDP.
+// 3261 section 13.3.1) and this function answers in the ACK with the session's SDP. The "establish-success" of a
+// priority communication is given its offer by the caller (clause 6.3.7.1.16 step 3).
 bool DataServer::pre_state_without_offer(const std::string &state) {
   return state == "establish-success" || state == "establish-fail" || state == "terminated" ||
          state == "terminate-request";
@@ -65,10 +72,9 @@ bool DataServer::pre_state_without_offer(const std::string &state) {
 void DataServer::pre_session_relay(const std::shared_ptr<PreSession> &pre, SipMessage invite,
                                    const std::string &request_type) {
   const auto fail = [&](const std::string &reason, int status) {
-    event("mcdata_pre_communication_failed", {{"user_id", pre->owner}, {"reason", reason}, {"status", status}});
-    pre_relay_release(*pre);
-    pre->communication.clear();
-    pre_session_reinvite(pre, "establish-fail", {}, "<" + pre->uri + ">" + subservice_tags("sds"));
+    SipResponse failed;
+    failed.status_code = status;
+    pre_relay_failed(pre, reason, failed);
   };
   if (!peers_.contains(controller_)) return fail("no controlling function (warning 142)", 404);
   std::string offered;
@@ -100,18 +106,29 @@ void DataServer::pre_session_relay(const std::shared_ptr<PreSession> &pre, SipMe
     offer.secure = local.secure;
     offer.address = address;
     offer.port = local.port;
-    offer.path = local.text();
+    offer.ice.reset(); // the session's, between the client and this function only
+    offer.path = local.text() + " " + pre->client.path; // clause 9.2.4.3.1: before the client's
+    offer.fingerprint.clear();
   } catch (const std::exception &error) {
     return fail(error.what(), 500);
   }
   offer.setup = "active";
   if (offer.accept_types.empty()) offer.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
-  std::vector<SipHeader> headers{{"P-Asserted-Service", mcdata::sds_icsi}, {"Supported", "tdialog"}};
+  const std::string subservice = features::pre_adhoc_subservice(request_type);
+  std::vector<SipHeader> headers{{"P-Asserted-Service", subservice == "fd" ? mcdata::fd_icsi : mcdata::sds_icsi},
+                                 {"Supported", "tdialog"},
+                                 {"Contact", subservice_tags(subservice.c_str())}}; // step 5: this function's
   for (const auto &header : invite.headers)
-    if (header.name != "P-Asserted-Identity" && header.name != "P-Asserted-Service") headers.push_back(header);
+    if (header.name != "P-Asserted-Identity" && header.name != "P-Asserted-Service" && header.name != "Contact")
+      headers.push_back(header);
+  pre->relay_headers.clear();
+  if (const auto priority = get_header(invite.headers, "Resource-Priority"); !priority.empty())
+    pre->relay_headers.push_back({"Resource-Priority", std::string(priority)});
   try {
+    // Clause 24.3.4.2.1: the Request-URI of a rejoin is the MCData session identity of the Refer-To.
     pre->relay_dialog = sip_.invite_sdp(
-        peers_.at(controller_).service_uri, msrp_sdp(offer, 1), parts,
+        session_key_of(invite.request_uri).empty() ? peers_.at(controller_).service_uri : invite.request_uri,
+        msrp_sdp(offer, 1), parts,
         [this, dialog = pre->dialog](const SipResponse &response) {
           if (response.status_code < 200) return;
           pending_.push_back([this, dialog, response] { pre_relay_answered(dialog, response); });
@@ -121,8 +138,9 @@ void DataServer::pre_session_relay(const std::shared_ptr<PreSession> &pre, SipMe
     return fail(error.what(), 500);
   }
   pre_relays_[pre->relay_dialog] = pre->dialog;
-  pre->relay_drained = true;
+  pre->relay_request = request_type;
   pre->relay_correction.reset();
+  pre->relay_reason.clear();
   pre->identity.clear();
   count("pre_session_relays");
   event("mcdata_pre_relayed_to_controller", {{"user_id", pre->owner},
@@ -130,6 +148,19 @@ void DataServer::pre_session_relay(const std::shared_ptr<PreSession> &pre, SipMe
                                              {"request_type", request_type},
                                              {"dialog", pre->dialog},
                                              {"relay_dialog", pre->relay_dialog}});
+}
+
+//------------------------------------------------------------------------------
+// The communication is not set up: the re-INVITE "establish-fail" (clause 9.2.5.2.2.1), or, for an ad hoc group
+// communication, the response to the REFER that waits (clause 24.3.2.2.1, a 4xx, 5xx or 6xx response).
+void DataServer::pre_relay_failed(const std::shared_ptr<PreSession> &pre, const std::string &reason,
+                                  const SipResponse &response) {
+  event("mcdata_pre_communication_failed",
+        {{"user_id", pre->owner}, {"reason", reason}, {"status", response.status_code}});
+  pre_relay_release(*pre);
+  if (auto answered = std::exchange(pre->answered, {})) return answered(response);
+  pre->communication.clear();
+  pre_session_reinvite(pre, "establish-fail", {}, "<" + pre->uri + ">" + subservice_tags("sds"));
 }
 
 //------------------------------------------------------------------------------
@@ -141,66 +172,29 @@ void DataServer::pre_relay_answered(const std::string &dialog, const SipResponse
   const auto found = pre_sessions_.find(dialog);
   if (found == pre_sessions_.end()) return;
   const auto pre = found->second;
-  if (pre->communication != "originating" || pre->relay_dialog.empty()) return; // the client left meanwhile
+  if (pre->communication.empty() || (pre->relay_dialog.empty() && !pre->answered)) return; // the client left meanwhile
   const auto fail = [&](const std::string &reason, int status) {
-    event("mcdata_pre_communication_failed", {{"user_id", pre->owner}, {"reason", reason}, {"status", status}});
-    pre_relay_release(*pre);
-    pre->communication.clear();
-    pre_session_reinvite(pre, "establish-fail", {}, "<" + pre->uri + ">" + subservice_tags("sds"));
+    SipResponse failed;
+    failed.status_code = status;
+    pre_relay_failed(pre, reason, failed);
   };
-  if (response.status_code >= 300) return fail(std::string(get_header(response.headers, "Warning")), response.status_code);
+  if (response.status_code >= 300)
+    return pre_relay_failed(pre, std::string(get_header(response.headers, "Warning")), response);
+  if (pre->relay_dialog.empty()) return; // ended meanwhile (pre_relay_ended answers the REFER)
   try {
     const auto answer = parse_msrp_sdp(sdp_of_response(response));
-    const std::weak_ptr<PreSession> weak = pre;
-    pre->relay_endpoint->connect(
-        msrp::parse_uri(answer.path), pre->relay_endpoint->local(),
-        {[this, weak](const msrp::Message &message) {
-           // The controlling function's message for the client (an SDS session's), passed on.
-           const auto held = weak.lock();
-           if (!held) return;
-           held->relay_to_client.emplace_back(message.content_type, message.body);
-           pending_.push_back([this] { pre_relay_tick(); });
-         },
-         [this, weak](std::string_view reason) {
-           if (const auto held = weak.lock())
-             event("mcdata_pre_relay_msrp_failed", {{"user_id", held->owner}, {"reason", std::string(reason)}});
-         },
-         [this, weak] {
-           const auto held = weak.lock();
-           if (!held) return;
-           held->relay_drained = true;
-           if (held->relay_leaving) pending_.push_back([this, weak] {
-             if (const auto again = weak.lock()) pre_relay_release(*again);
-           });
-         },
-         {}});
+    // TS 24.582 clauses 6.2.1.4.3 and 6.2.1.5.3 (6.2.2.4.3 and 6.2.2.5.3) with clause 12: the SENDs of each side go on
+    // to the other, the session's MSRP media facing the client (split_media.cpp).
+    if (pre->active) pre_session_connect(*pre, {}); // the relay's callbacks below
+    pre->relay_media = media_relay(pre->owner, controller_, pre->relay_request, pre->endpoint, pre->relay_endpoint, true);
+    auto local = pre->relay_endpoint->local();
+    local.beyond = {msrp::parse_uri(pre->client.path)};
+    pre->relay_endpoint->connect(msrp::parse_uri(answer.path), local, pre->relay_media->callbacks(false));
+    pre->endpoint->set_callbacks(pre->relay_media->callbacks(true));
   } catch (const std::exception &error) {
     sip_.bye(pre->relay_dialog);
     return fail(error.what(), 488);
   }
-  // The client's messages over the session's MSRP media go on to the controlling function.
-  const std::weak_ptr<PreSession> weak = pre;
-  pre->endpoint->set_callbacks({[this, weak](const msrp::Message &message) {
-                                  const auto held = weak.lock();
-                                  if (!held || !held->relay_endpoint) return;
-                                  try {
-                                    held->relay_drained = false;
-                                    held->relay_endpoint->send(message.content_type, message.body);
-                                    count("pre_relay_sends");
-                                    event("mcdata_pre_relay_send", {{"user_id", held->owner},
-                                                                    {"to", "controller"},
-                                                                    {"bytes", message.body.size()}});
-                                  } catch (const std::exception &error) {
-                                    event("mcdata_pre_relay_msrp_failed",
-                                          {{"user_id", held->owner}, {"reason", error.what()}});
-                                  }
-                                },
-                                [this, dialog](std::string_view reason) {
-                                  event("mcdata_pre_session_msrp_closed",
-                                        {{"dialog", dialog}, {"reason", std::string(reason)}});
-                                },
-                                {},
-                                {}});
   pre->relay_info = {};
   for (const auto &part : response.parts)
     if (part.content_type == mcdata::info_mime) try {
@@ -208,8 +202,10 @@ void DataServer::pre_relay_answered(const std::string &dialog, const SipResponse
       } catch (const std::exception &) {
         // An unreadable MCData-Info: the re-INVITE carries none of its indications.
       }
-  pre->relay_headers.clear();
-  if (const auto priority = get_header(response.headers, "Resource-Priority"); !priority.empty())
+  // Clause 6.3.7.1.16 first step 4) and second step 3): the Resource-Priority of the INVITE sent (pre_session_relay); that
+  // of the 2xx only where the INVITE had none.
+  if (const auto priority = get_header(response.headers, "Resource-Priority");
+      pre->relay_headers.empty() && !priority.empty())
     pre->relay_headers.push_back({"Resource-Priority", std::string(priority)});
   const auto [identity, focus] = contact_of(get_header(response.headers, "Contact"));
   pre->identity = focus ? identity : session_identity({});
@@ -227,16 +223,33 @@ void DataServer::pre_relay_answered(const std::string &dialog, const SipResponse
 // TS 24.282 clause 9.2.5.1.2 with clause 9.2.5.2.2.1 2xx step 2 (step 3 a) after the SIP INFO): the re-INVITE
 // "establish-success" to the client, the controlling function's MCData session identity in Contact, its MCData-Info
 // and Resource-Priority.
-void DataServer::pre_relay_established(const std::shared_ptr<PreSession> &pre) {
+// TS 24.282 6.3.7.1.16 p3 1) to 4), 6) and p6 1) to 3).
+void DataServer::pre_relay_established(const std::shared_ptr<PreSession> &pre, bool corrected) {
   pre->relay_info_pending = false;
+  // Clause 24.3.2.2.1, 2xx steps 2 and 3: an ad hoc group communication: the 200 (OK) to the REFER, no re-INVITE.
+  if (auto answered = std::exchange(pre->answered, {})) {
+    SipResponse response;
+    response.status_code = 200;
+    try {
+      response.parts = seal_for(pre->sip, {{mcdata::info_mime, mcdata::info_xml(pre->relay_info)}});
+    } catch (const CskExpired &error) {
+      csk_expired_not_sent(pre->owner, "pre-established relay", error);
+      pre_relay_release(*pre);
+      response.status_code = 500;
+    }
+    return answered(response);
+  }
   count("pre_session_communications");
   event("mcdata_pre_communication", {{"user_id", pre->owner},
                                      {"direction", "originating"},
                                      {"identity", pre->identity},
                                      {"dialog", pre->dialog},
                                      {"server", controller_}});
+  // Clause 6.3.7.1.16 step 3 (a priority communication) and clause 9.2.5.2.2.1 2xx step 3 a) ii) (after the SIP INFO,
+  // also a priority communication): the session's SDP offer.
+  const auto offer = pre->relay_headers.empty() && !corrected ? std::string{} : pre->sdp;
   pre_session_reinvite(pre, "establish-success", pre->relay_info, focus_contact(pre->identity, "sds"),
-                       pre->relay_headers, {}, [this, dialog = pre->dialog](const SipResponse &response) {
+                       pre->relay_headers, offer, [this, dialog = pre->dialog](const SipResponse &response) {
                          if (response.status_code / 100 == 2) return;
                          // The client refusing the re-INVITE ends the communication; the session stays.
                          pending_.push_back([this, dialog] {
@@ -251,13 +264,14 @@ void DataServer::pre_relay_established(const std::shared_ptr<PreSession> &pre) {
 //------------------------------------------------------------------------------
 // TS 24.282 clause 9.2.5.2.2.1 2xx step 3 a): the controlling function's SIP INFO after a 2xx with warning 149: its
 // corrected indications (clause 6.2.8.1.16 2) b), iv) <alert-ind>) in the "establish-success" that now goes.
+// TS 24.282 6.3.7.1.16 p5 and p6 4) a).
 void DataServer::pre_relay_corrected(const std::shared_ptr<PreSession> &pre, const mcdata::Info &info) {
   if (info.emergency) pre->relay_info.emergency = info.emergency;
   if (info.imminent_peril) pre->relay_info.imminent_peril = info.imminent_peril;
   if (info.alert) pre->relay_info.alert = info.alert;
   pre->relay_correction.reset();
   event("mcdata_pre_relay_info", {{"user_id", pre->owner}});
-  pre_relay_established(pre);
+  pre_relay_established(pre, true);
 }
 
 //------------------------------------------------------------------------------
@@ -312,7 +326,8 @@ std::optional<SipResponse> DataServer::pre_relay_in_dialog(const SipMessage &req
     MsrpMedia local;
     local.address = media_address();
     local.port = pre->relay_endpoint ? pre->relay_endpoint->local().port : 9;
-    local.path = pre->relay_endpoint ? pre->relay_endpoint->local().text() : std::string{};
+    local.ice.reset();
+    local.path = pre->relay_endpoint ? pre->relay_endpoint->local().text() + " " + pre->client.path : std::string{};
     local.setup = "active";
     local.direction = "sendrecv";
     local.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
@@ -350,7 +365,8 @@ std::optional<SipResponse> DataServer::pre_relay_client_reinvite(const SipMessag
   MsrpMedia local;
   local.address = media_address();
   local.port = pre->relay_endpoint->local().port;
-  local.path = pre->relay_endpoint->local().text();
+  local.ice.reset();
+  local.path = pre->relay_endpoint->local().text() + " " + pre->client.path;
   local.setup = "active";
   local.direction = "sendrecv";
   local.accept_types = {mcdata::signalling_mime, mcdata::payload_mime};
@@ -411,12 +427,21 @@ void DataServer::pre_relay_ended(const std::string &relay_dialog) {
   if (found == pre_sessions_.end()) return;
   const auto pre = found->second;
   if (pre->relay_dialog != relay_dialog) return;
+  // An ad hoc group communication refused: its final response, handled after this (pending_), answers the REFER.
+  if (pre->answered)
+    pending_.push_back([this, dialog] {
+      pending_.push_back([this, dialog] {
+        if (const auto held = pre_sessions_.find(dialog); held != pre_sessions_.end()) pre_adhoc_unanswered(*held->second);
+      });
+    });
+  const bool waiting = static_cast<bool>(pre->answered);
   pre->relay_dialog.clear();
   if (pre->relay_endpoint) pre->relay_endpoint->close();
   pre->relay_endpoint.reset();
-  pre->relay_to_client.clear();
+  if (pre->relay_media) pre->relay_media->close();
+  pre->relay_media.reset();
   pre->relay_leaving = false;
-  if (pre->communication.empty()) return; // the client left: "terminated" went already
+  if (pre->communication.empty() || waiting) return; // the client left: "terminated" went already; the REFER waits
   const bool established = !pre->relay_info_pending && !pre->identity.empty();
   pre_session_idle(*pre);
   event("mcdata_pre_communication_released", {{"user_id", pre->owner}, {"dialog", dialog}, {"by", "controller"}});
@@ -430,52 +455,42 @@ void DataServer::pre_relay_ended(const std::string &relay_dialog) {
 // this function's MSRP connection to it closed.
 void DataServer::pre_relay_release(PreSession &pre) {
   if (pre.relay_dialog.empty()) return;
-  if (!pre.relay_drained && pre.relay_endpoint && !pre.relay_leaving) {
+  const bool drained = pre.relay_client_gone || !pre.relay_media || pre.relay_media->drained();
+  if (!drained && !pre.relay_leaving) {
     pre.relay_leaving = true;
     pre.relay_leave_deadline =
         monotonic_ms() + cfg_.at("mcdata").value("media", Json::object()).value("relay_drain_ms", 5000U);
     return;
   }
-  if (!pre.relay_drained && pre.relay_leaving && monotonic_ms() < pre.relay_leave_deadline) return;
+  if (!drained && monotonic_ms() < pre.relay_leave_deadline) return;
   const auto relay_dialog = pre.relay_dialog;
   pre_relays_.erase(relay_dialog);
   pre.relay_dialog.clear();
   pre.relay_leaving = false;
   try {
-    sip_.bye(relay_dialog, {}, {{"P-Asserted-Identity", "<" + service_uri_ + ">"}});
+    std::vector<SipHeader> headers{{"P-Asserted-Identity", "<" + service_uri_ + ">"}};
+    if (!pre.relay_reason.empty()) headers.push_back({"Reason", pre.relay_reason});
+    sip_.bye(relay_dialog, {}, headers);
   } catch (const std::exception &error) {
     event("mcdata_pre_relay_bye_failed", {{"user_id", pre.owner}, {"reason", error.what()}});
   }
   if (pre.relay_endpoint) pre.relay_endpoint->close();
   pre.relay_endpoint.reset();
-  pre.relay_to_client.clear();
+  if (pre.relay_media) pre.relay_media->close();
+  pre.relay_media.reset();
   event("mcdata_pre_relay_released", {{"user_id", pre.owner}, {"dialog", pre.dialog}});
 }
 
 //------------------------------------------------------------------------------
-// The connections to the controlling functions: polled; the controlling function's messages passed on to clients
-// connected again; a leave whose SENDs are answered (or past its deadline) completed.
+// The communications passed on from the sessions: their media (MediaRelay::tick; the session's own MSRP media are polled
+// by pre_session_tick); a leave whose SENDs are answered (or past its deadline) completed.
 void DataServer::pre_relay_tick() {
-  std::vector<std::shared_ptr<PreSession>> leaving;
-  for (const auto &[dialog, pre] : pre_sessions_) {
-    if (!pre->relay_endpoint) continue;
-    pre->relay_endpoint->poll();
-    while (!pre->relay_to_client.empty() && pre->endpoint->connected()) {
-      const auto [content_type, body] = pre->relay_to_client.front();
-      pre->relay_to_client.pop_front();
-      try {
-        pre->endpoint->send(content_type, body);
-        event("mcdata_pre_relay_send", {{"user_id", pre->owner}, {"to", "client"}, {"bytes", body.size()}});
-      } catch (const std::exception &error) {
-        event("mcdata_pre_relay_msrp_failed", {{"user_id", pre->owner}, {"reason", error.what()}});
-      }
-    }
-    if (pre->relay_leaving && (pre->relay_drained || monotonic_ms() >= pre->relay_leave_deadline))
-      leaving.push_back(pre);
-  }
-  for (const auto &pre : leaving) {
-    pre->relay_drained = true;
-    pre_relay_release(*pre);
+  std::vector<std::shared_ptr<PreSession>> relaying;
+  for (const auto &[dialog, pre] : pre_sessions_)
+    if (pre->relay_media) relaying.push_back(pre);
+  for (const auto &pre : relaying) {
+    pre->relay_media->tick(monotonic_ms());
+    if (pre->relay_leaving) pre_relay_release(*pre);
   }
 }
 

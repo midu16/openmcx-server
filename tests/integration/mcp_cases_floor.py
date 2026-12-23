@@ -374,11 +374,11 @@ def _(t):
                                          tc_field(taken, 'Permission to Request the Floor')))
     x0, x1 = sent_rtp(r, 'a-after')
     after = (rtp_to(t, r, 'B', x0, x1 + 0.3) + rtp_to(t, r, 'C', x0, x1 + 0.3)) if x0 else []
-    t.check("the talker's RTP after its Floor Release", 'not forwarded', R('6.3.4.4.6/p1/1.'),
-            x0 is not None and not after, 'no packet at probe-b, probe-c', f'{len(after)} packets')
+    t.check("the talker's RTP after its Floor Release", 'not forwarded',
+            R('6.3.4.4.6/p1/1.', '6.3.5.3.8/p1/1.'), x0 is not None and not after, 'no packet at probe-b, probe-c', f'{len(after)} packets')
     revoke = r.tc_of('a-revoke')
     t.check("RTP after its Floor Release, floor idle ('U: not permitted and Floor Idle')", 'Floor Revoke #3',
-            R('6.3.5.3.8/p1/2.'), revoke is not None and cause(revoke) == 3, 'Floor Revoke #3',
+            R('6.3.5.3.8/p1/2.', '6.3.5.3.8/p1/2.#2'), revoke is not None and cause(revoke) == 3, 'Floor Revoke #3',
             revoke and (revoke.get('msg'), cause(revoke)))
     ack2, idle2 = r.tc_of('a-ack2'), r.tc_of('a-idle2')
     t.check("Floor Release (ack bit) in 'U: not permitted but sends media', G: Floor Idle", 'Floor Ack and Floor Idle',
@@ -396,14 +396,13 @@ def _(t):
 
 
 # ------------------------------------------------------------------------------
-@case('MP.floor.5', "Floor Idle: RTP of a participant never granted is not forwarded and revoked (#3); a floor control "
+@case('MP.floor.5', "Floor Idle: RTP of a participant never granted is discarded, no Floor Revoke; a floor control "
                     "message with no procedure in the state is discarded, the state unchanged")
 def _(t):
     if not on_lab(t, 'base'):
         return
     steps = setup(t) + [
         rtp('b-rtp', 'B', count=40, ssrc=None),
-        fw('b-revoke', 'B', 'Floor Revoke', timeout=1.5, since='step'),
         S.wait(1.5),
         fl('c-ack', 'C', 'Floor Ack', [('Source', 0), ('Message Type', 4)]),     # a Floor Ack nobody asked for
         S.wait(1.5),
@@ -416,15 +415,12 @@ def _(t):
     b0, b1 = sent_rtp(r, 'b-rtp')
     leaked = (rtp_to(t, r, 'A', b0, b1 + 0.3) + rtp_to(t, r, 'C', b0, b1 + 0.3)) if b0 else []
     t.check("RTP in 'U: not permitted and Floor Idle' (never granted)", 'not forwarded to the others',
-            R('6.3.5.3.8/p1/1.', '6.3.4.1/p16/2.', '6.3.5.1/p29/2.'), b0 is not None and not leaked,
+            R('6.3.4.1/p16/2.', '6.3.5.1/p29/2.'), b0 is not None and not leaked,
             'no packet at probe-a, probe-c', f'{len(leaked)} packets')
-    revoke = r.tc_of('b-revoke')
-    t.check("RTP in 'U: not permitted and Floor Idle' (never granted)", 'Floor Revoke to the participant',
-            R('6.3.5.3.8/p1/2.'), revoke is not None, 'Floor Revoke', revoke and revoke.get('msg'),
-            'src/server/media.cpp:245 unpermitted_media: no Floor Revoke while the floor is idle unless the '
-            'participant released the floor itself')
-    t.check("RTP in 'U: not permitted and Floor Idle' (never granted)", 'the Floor Revoke has cause #3',
-            R('6.3.5.3.8/p1/2.#2'), cause(revoke) == 3, 3, cause(revoke))
+    revoked = got(r, 'B', b0, b1 + 1.4, 'Floor Revoke') if b0 else []
+    t.check("RTP in 'U: not permitted and Floor Idle' (never granted): clause 6.3.5.3.8 needs a Floor Release in the "
+            "previous 'U: permitted'", 'no Floor Revoke to the participant',
+            R('6.3.4.1/p16/2.', '6.3.5.1/p29/2.'), b0 is not None and not revoked, 'no Floor Revoke', names(revoked))
     # Floor Idle is repeated at each T7 (1 s, C7 10) in G: Floor Idle: not an answer
     s = at(r, 'c-ack')
     answered = [e for e in got(r, 'C', s, s + 1.4) if e.get('msg') != 'Floor Idle'] if s else []

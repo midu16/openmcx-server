@@ -24,15 +24,6 @@ bool csk_in_use(const keying::KeyMessage &csk) {
     return false;
   }
 }
-
-// TS 33.180 clause 9.2.1.4 ("The MCX Server may decide to update an existing CSK at any time. This may be due to CSK
-// revocation or expiry"): how long before its Expiry time a served user's CSK is renewed by a key download, by
-// default (security.csk_renewal_lead_s; OpenMCS's choice, no specification gives a value), at most half the key
-// period (csk_renewal_due); and how long a renewal that got no 200 (OK) waits before it is sent again.
-constexpr std::uint64_t default_csk_renewal_lead_s = 600;
-constexpr std::uint64_t csk_renewal_retry_interval_ms = 30000;
-// OpenMCS: how often the served users' CSKs are checked for renewal.
-constexpr std::uint64_t csk_renewal_check_ms = 1000;
 } // namespace
 
 //------------------------------------------------------------------------------
@@ -176,45 +167,19 @@ void McServer::send_csk_download(const std::string &id, bool renewal) {
 }
 
 //------------------------------------------------------------------------------
-// TS 33.180 clause 9.2.1.2 ("If during the active SIP session an update of the CSK is required, the server generates
-// a CSK and provides it to the client using the mechanism defined in clause 5.8") and clause 9.2.1.4 (an update "due
-// to CSK revocation or expiry"), with annex E.6.10 (past its Expiry time the key "shall no longer be used"): a served
-// user's CSK with an Expiry time is renewed by a key download (TS 24.379 clause 7.3.7, TS 24.281 clause 7.3.7, under
-// their condition: confidentiality protection enabled) security.csk_renewal_lead_s before that time, once per CSK; a
-// renewal that is not answered 200 (OK) is sent again after csk_renewal_retry_interval_ms while that CSK is held. A
-// CSK the client replaces in the meantime (its own upload in a service authorisation, TS 24.379 clause 7.2.2 step 3)
-// is renewed in its turn.
+// TS 33.180 clauses 9.2.1.2 and 9.2.1.4: a served user's CSK is renewed by a key download before its Expiry time
+// (CskRenewals), under the condition of TS 24.379 clause 7.3.7 (TS 24.281 likewise): confidentiality protection enabled.
 void McServer::csk_renewal_tick(std::uint64_t now) {
   // The CSKs of subscriptions with identity hiding go with their subscriptions (subscription_csks_).
   subscription_csks_.purge([this](const std::string &dialog) { return subscription_protection(dialog).has_value(); },
                            now);
-  if (!keys_ || !xml_protection() || now < csk_renewal_checked_ms_ + csk_renewal_check_ms) return;
-  csk_renewal_checked_ms_ = now;
-  std::uint64_t lead = default_csk_renewal_lead_s;
-  if (cfg_.contains("security")) lead = cfg_.at("security").value("csk_renewal_lead_s", lead);
-  std::uint64_t period = 0;
-  try {
-    period = keys_->key_period_seconds();
-  } catch (const std::exception &) {
-    return; // no identity keys yet: no key download can be made
-  }
-  const auto unix_now = static_cast<std::uint64_t>(std::time(nullptr));
-  std::vector<std::pair<std::string, std::string>> due; // SIP URI, MC service ID
-  for (auto &[sip, user] : users_) {
-    if (!user.peer.empty() || !csk_renewal_due(user.csk, unix_now, lead, period)) continue;
-    if (user.csk_renewing == user.csk->csb_id && now < user.csk_renewal_retry_ms) continue;
-    user.csk_renewing = user.csk->csb_id;
-    user.csk_renewal_retry_ms = now + csk_renewal_retry_interval_ms;
-    event("csk_renewal_due",
-          {{"user_id", user.id}, {"csk_id", user.csk->csb_id}, {"expiry", user.csk->properties->expiry_unix_seconds}});
-    due.emplace_back(sip, user.id);
-  }
+  if (!keys_ || !xml_protection()) return;
   // A CSK the client replaced in the meantime (its own renewal, which can cross this one) is not renewed again.
-  for (const auto &[sip, id] : due)
-    schedule([this, sip, id, csk_id = users_.at(sip).csk->csb_id] {
-      const auto user = users_.find(sip);
-      if (user == users_.end() || !user->second.csk || user->second.csk->csb_id != csk_id) return;
-      send_csk_download(id, true);
+  for (const auto &renewal : csk_renewals_.due(users_, *keys_, cfg_, now))
+    schedule([this, renewal] {
+      const auto user = users_.find(renewal.sip);
+      if (user == users_.end() || !user->second.csk || user->second.csk->csb_id != renewal.csk_id) return;
+      send_csk_download(renewal.id, true);
     });
 }
 
@@ -404,25 +369,6 @@ std::optional<xmlsec::Key> McServer::key_by_id(const SipTransmission &transmissi
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clause 7.3.1A (TS 24.281 clause 7.3.1A) items 3) a) of its second and third lists: an info body whose
-// <*-access-token> and <*-client-id>, or <*-request-uri> and <*-client-id>, are both present and only one of the two
-// encrypted. A body that cannot be read is left to the decryption.
-bool McServer::partly_protected_pair(std::string_view info_xml, std::string_view prefix) {
-  const std::string token = std::string(prefix) + "-access-token", client = std::string(prefix) + "-client-id",
-                    target = std::string(prefix) + "-request-uri";
-  std::map<std::string, bool> found;
-  try {
-    found = xmlsec::element_protection(info_xml, {token, client, target});
-  } catch (const std::exception &) {
-    return false;
-  }
-  const auto partial = [&found](const std::string &first, const std::string &second) {
-    return found.contains(first) && found.contains(second) && found.at(first) != found.at(second);
-  };
-  return partial(token, client) || partial(target, client);
-}
-
-//------------------------------------------------------------------------------
 // TS 24.379 clause 6.6.1.4: verify the integrity of the XML bodies of a received SIP request or response, then
 // decrypt their confidentiality protected content, before any other procedure.
 std::vector<BodyPart> McServer::protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts) {
@@ -434,7 +380,7 @@ std::vector<BodyPart> McServer::protect_incoming(const SipTransmission &transmis
   if (transmission.method == "PUBLISH")
     for (const auto &part : parts)
       if (part.content_type == svc_.info_mime && xmlsec::is_protected(part.body) &&
-          partly_protected_pair(part.body, svc_.info_prefix))
+          xmlsec::partly_protected_pair(part.body, svc_.info_prefix))
         throw std::runtime_error("140 only one element of the protected pair is encrypted");
   const bool uploads = std::any_of(parts.begin(), parts.end(),
                                    [](const BodyPart &part) { return part.content_type == "application/mikey"; });

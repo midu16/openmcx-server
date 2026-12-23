@@ -68,7 +68,7 @@ static void MalformedRefused() {
                            "refuse-priority 403 emergency-ind=maybe", "refuse-release 99", "refuse-adhoc 1000", "pre-fail 200",
                            "msrp-send sip:alice@mcx.test", "msrp-send sip:alice@mcx.test chunked", "pre-hold now",
                            "group-state g u", "group-state g u panic", "group-state g u emergency loud", "cancel-leg",
-                           "file-unavailable latest gone", "release-bye", "csk-download a b", "reboot"})
+                           "file-unavailable latest gone", "release-bye", "csk-download sip:alice@mcx.test", "reboot"})
     assert(hooks.command(text).kind == Kind::refused);
   assert(hooks.armed_count() == 0);
   assert(hooks.command("tdc3 0").kind == Kind::refused && hooks.command("tdc3").kind == Kind::refused);
@@ -94,7 +94,6 @@ static void ActionsAndDisarm() {
   assert(parsed.kind == Kind::action && LabHooks::has(parsed.args, "alert") && LabHooks::has(parsed.args, "quiet"));
   assert(hooks.command("file-unavailable latest deleted").kind == Kind::action);
   assert(hooks.command("cancel-leg sip:alice@mcx.test").kind == Kind::action);
-  assert(hooks.command("csk-download sip:alice@mcx.test").kind == Kind::action);
   assert(hooks.armed_count() == 0);
   assert(hooks.command("refuse-adhoc 403 188 user is not allowed").kind == Kind::armed);
   // invite-hold / msrp-active <MCData ID>: one user's next media plane INVITE (step 6 package N5b)

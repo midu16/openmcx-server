@@ -93,10 +93,6 @@ protected:
   struct User : ServedUser {
     std::string handled_pid;
     std::shared_ptr<ProtectedCall> protection;
-    // TS 33.180 clause 9.2.1.4: the CSK-ID a renewal key download was sent for (0: none), and when another may be
-    // sent for it if it has not been replaced by then (monotonic ms).
-    std::uint32_t csk_renewing = 0;
-    std::uint64_t csk_renewal_retry_ms = 0;
   };
 
   //------------------------------------------------------------------------------
@@ -635,7 +631,7 @@ protected:
   std::map<std::string, std::shared_ptr<Session>> released_sessions_;
   TaskQueue pending_;
   std::uint64_t last_save_ = 0;
-  std::uint64_t csk_renewal_checked_ms_ = 0; // csk_renewal_tick, once a second
+  CskRenewals csk_renewals_; // csk_renewal_tick
   unsigned next_port_ = 0;
   std::string core_address_, session_service_;
   std::map<std::string, PriorityState> priorities_;
@@ -2168,7 +2164,8 @@ protected:
     std::optional<LocationUser> location_user_by_sip(const std::string &sip) override;
     void each_location_user(const std::function<void(const std::string &id, const std::string &peer)> &visit) override;
     bool location_group_member(const std::string &group, const std::string &id) override;
-    std::vector<std::string> location_alias_users(const std::string &alias) override;
+    void location_alias_users(const std::string &alias,
+                              std::function<void(const std::vector<std::string> &)> then) override;
     [[nodiscard]] std::string location_controller() const override { return server_.call_controller(); }
     LocationInfo location_info(const SipMessage &message, const BodyPart &info_part) override;
     std::vector<BodyPart> location_info_parts(const LocationInfo &info) override;
@@ -2480,9 +2477,6 @@ protected:
   std::optional<xmlsec::Key> key_by_id(const SipTransmission &transmission, std::uint32_t id) const;
 
   std::vector<BodyPart> protect_incoming(const SipTransmission &transmission, std::vector<BodyPart> parts);
-  // TS 24.379 clause 7.3.1A (TS 24.281 clause 7.3.1A) step 3) a): only one of the two elements of a protected pair of
-  // a service authorisation or settings info body is encrypted.
-  static bool partly_protected_pair(std::string_view info_xml, std::string_view prefix);
 
   // ---- Split of the call procedures (private_call, adhoc, private_services, ambient, video_push_pull) ----
   // The invitees of a private or first-to-answer call that pass the terminating checks (TS 24.379 clause

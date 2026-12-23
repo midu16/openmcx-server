@@ -22,12 +22,17 @@
 //   - clause 16.2A.3.5: the changed criteria give a new ad hoc group identity (the alert's group then names the new
 //     participants); the members newly meeting them are told of the alert, those no longer meeting them of its end
 //     (clause 16.2A.3.3);
-//   - the participant information of clause 6.3.7.1.25 (to users authorised by clause 6.3.7.2.10) is not sent: no
-//     user profile element of the CMS grants it.
+//   - clauses 16.2A.3.1 4) and 16.2A.3.5 5), "continue to include ... or to remove": the criteria are looked at again every
+//     2 s; only a change of a user's result counts, so members added or removed with the group's data communication
+//     (clause 24.4.5.1.1 step 4 a) vi)) stay as that left them. The alert goes on without its initiator registered;
+//   - the participant information of clause 6.3.7.1.25: once to each authorised user (clause 6.3.7.2.10) of the alert,
+//     its initiators included, at the first 2xx that finds it authorised.
 //
 // Specifications: TS 24.282 V19.7.0 (Rel-19), TS 24.484 V19.6.0 (Rel-19).
 
 #include "data_server.hpp"
+
+#include "mcx/adhoc_call.hpp"
 
 namespace mcx {
 
@@ -89,7 +94,9 @@ SipResponse DataServer::adhoc_alert(const SipMessage &request, const User &user,
   if (alert.originator.empty()) alert.originator = user.id;
   alert.initiators.insert(user.id);
   alert.criteria = info.participant_criteria;
-  alert.members = now;
+  alert.members = alert.matching = now;
+  alert.asked_by = user.id;
+  alert.checked = monotonic_ms();
   alert.organization = policy.value("mcdata", Json::object()).value("organization", std::string{});
   alert.text = info.adhoc_additional_information;
   alert.location = location;
@@ -126,11 +133,13 @@ std::string DataServer::new_adhoc_group() const {
 // newly meeting the criteria (<alert-ind> and <adhoc-alert-ind> true, <mcdata-calling-user-id> the initiator, <mc-org>,
 // the criteria, the additional information and the location information of the request), and the end of it to each user
 // no longer meeting them (<adhoc-alert-ind> false).
+// TS 24.282 6.3.7.1.24 p3 1) to 5).
 void DataServer::adhoc_alert_notify(const std::string &group, const std::string &initiator,
                                     const std::pair<std::vector<std::string>, std::vector<std::string>> &changes) {
   const auto found = adhoc_alerts_.find(group);
   if (found == adhoc_alerts_.end()) return;
-  const auto &alert = found->second;
+  auto &alert = found->second;
+  for (const auto &id : changes.second) alert.acknowledged.erase(id);
   for (const auto &[ids, on] : {std::pair{changes.first, true}, std::pair{changes.second, false}})
     for (const auto &id : ids) {
       const auto *target = by_id(id);
@@ -143,7 +152,12 @@ void DataServer::adhoc_alert_notify(const std::string &group, const std::string 
       info.organization = alert.organization;
       info.participant_criteria = alert.criteria;
       info.adhoc_additional_information = alert.text;
-      alert_message(*target, info, alert.location);
+      std::function<void(const SipResponse &)> answered;
+      if (on)
+        answered = [this, group, id](const SipResponse &response) {
+          if (response.status_code / 100 == 2) adhoc_alert_acknowledged(group, id);
+        };
+      alert_message(*target, info, alert.location, answered);
       event("mcdata_adhoc_alert_notified", {{"user_id", id}, {"group_id", group}, {"alert", on}});
     }
 }
@@ -211,7 +225,9 @@ SipResponse DataServer::adhoc_alert_modify(const User &user, const mcdata::Info 
   std::set<std::string> now;
   for (const auto &id : requested)
     if (id != user.id) now.insert(id);
-  alert.members = now;
+  alert.members = alert.matching = now;
+  alert.asked_by = user.id;
+  alert.checked = monotonic_ms();
   alert.criteria = info.participant_criteria;
   if (!info.adhoc_additional_information.empty()) alert.text = info.adhoc_additional_information;
   if (!location.empty()) alert.location = location;
@@ -232,6 +248,78 @@ SipResponse DataServer::adhoc_alert_modify(const User &user, const mcdata::Info 
   SipResponse response;
   response.status_code = 200;
   return response;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 16.2A.3.1 step 4) and 16.2A.3.5 step 5): the participants of the ongoing alerts are determined again
+// every 2 s; a user newly meeting the criteria is told of the alert, one no longer meeting them of its end (clause
+// 16.2A.3.3). Criteria that cannot be determined now change nothing.
+void DataServer::supervise_adhoc_alerts(std::uint64_t now) {
+  for (auto &[group, alert] : adhoc_alerts_) {
+    if (now - alert.checked < 2000) continue;
+    alert.checked = now;
+    const auto meeting = criteria_members(alert.criteria);
+    if (!meeting) continue;
+    std::set<std::string> ids(meeting->begin(), meeting->end());
+    ids.erase(alert.asked_by);
+    const auto changes = rematch_adhoc_alert(alert.members, alert.matching, std::move(ids));
+    if (changes.alerted.empty() && changes.withdrawn.empty()) continue;
+    event("mcdata_adhoc_alert_updated",
+          {{"group_id", group}, {"alerted", changes.alerted}, {"withdrawn", changes.withdrawn}});
+    adhoc_alert_notify(group, alert.originator, {changes.alerted, changes.withdrawn});
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.4.5.1.1 step 4 a) vi): with an emergency alert ongoing on the ad hoc group of a data communication,
+// the users invited to it count as meeting the criteria and those removed as no longer meeting them (clause 16.2A.3.3).
+void DataServer::adhoc_alert_participants_changed(const std::string &group, const std::vector<std::string> &invited,
+                                                  const std::vector<std::string> &removed) {
+  const auto found = adhoc_alerts_.find(group);
+  if (found == adhoc_alerts_.end()) return;
+  auto &alert = found->second;
+  std::pair<std::vector<std::string>, std::vector<std::string>> changes;
+  for (const auto &id : invited)
+    if (!alert.initiators.contains(id) && alert.members.insert(id).second) changes.first.push_back(id);
+  for (const auto &id : removed)
+    if (alert.members.erase(id)) changes.second.push_back(id);
+  adhoc_alert_notify(group, alert.originator, changes);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 16.2A.3.3, "Upon receipt of SIP 2xx responses": the member is no longer among those that did not answer
+// (step 1); each user of the alert newly found authorised (step 2, clause 6.3.7.2.10) is sent the MESSAGE of clause
+// 6.3.7.1.25 with the participant lists and the criteria (step 3), once.
+void DataServer::adhoc_alert_acknowledged(const std::string &group, const std::string &id) {
+  const auto found = adhoc_alerts_.find(group);
+  if (found == adhoc_alerts_.end() || !found->second.members.contains(id)) return;
+  auto &alert = found->second;
+  alert.acknowledged.insert(id);
+  const auto authorized = [this](const std::string &user) {
+    try {
+      return by_id(user) && features::may_receive_adhoc_alert_participants(profile(user));
+    } catch (const std::exception &) {
+      return false;
+    }
+  };
+  auto everybody = alert.members;
+  everybody.insert(alert.initiators.begin(), alert.initiators.end());
+  for (const auto &target : adhoc_alert_newly_authorized(alert.originator, everybody, alert.informed, authorized)) {
+    mcdata::Info info;
+    info.calling_group = group;
+    info.participant_criteria = alert.criteria;
+    info.adhoc_alert_participants.emplace(alert.members.begin(), alert.members.end());
+    info.adhoc_alert_not_acknowledged.emplace();
+    for (const auto &member : alert.members)
+      if (!alert.acknowledged.contains(member)) info.adhoc_alert_not_acknowledged->push_back(member);
+    pending_.push_back([this, target, info] {
+      if (const auto *user = by_id(target)) alert_message(*user, info, {});
+    });
+    event("mcdata_adhoc_alert_participants_sent", {{"user_id", target},
+                                                   {"group_id", group},
+                                                   {"participants", *info.adhoc_alert_participants},
+                                                   {"not_acknowledged", *info.adhoc_alert_not_acknowledged}});
+  }
 }
 
 } // namespace mcx

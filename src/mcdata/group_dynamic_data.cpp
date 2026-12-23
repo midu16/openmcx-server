@@ -61,7 +61,17 @@ bool DataServer::is_gdd_subscribe(const SipMessage &request) {
   const auto *info_part = part(request, mcdata::info_mime);
   if (!info_part) return false;
   const auto group = mcdata::parse_info(info_part->body).request_uri;
-  return !group.empty() && !by_id(group) && group_document(group).has_value();
+  if (group.empty() || by_id(group)) return false;
+  // Condition 5: a per-group dynamic data filter names the group, also one the group management server does not have
+  // (step 4: 403, gdd_subscribe).
+  try {
+    if (const auto filter = parse_group_dynamic_data_filter(simple_filter(request)->body);
+        filter && filter->group == group)
+      return true;
+  } catch (const std::exception &) {
+    // Unreadable: refused as such where the group exists (gdd_subscribe).
+  }
+  return group_document(group).has_value();
 }
 
 //------------------------------------------------------------------------------

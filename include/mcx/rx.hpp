@@ -47,7 +47,7 @@ struct RxConfig {
   // Only legs whose UE address is in one of these IPv4 prefixes are on the EPS (TS 24.379 clause 4.13).
   std::vector<std::string> ue_subnets;
   // Maximum requested bandwidth of the audio and video components, each direction (as the "pcf" block).
-  unsigned audio_bw_kbps = 41, video_bw_kbps = 1024;
+  unsigned audio_bw_kbps = 41, video_bw_kbps = 1024, data_bw_kbps = 1024;
   bool required = false, release_on_terminate = false;
   unsigned timeout_ms = 2000;
   static RxConfig parse(const Json &);
@@ -83,7 +83,7 @@ struct McResourcePriority {
 };
 
 // TS 29.214 clause 5.3.8: a Flow-Description: "permit out" for downlink (server to UE), "permit in" for uplink.
-std::string rx_flow_description(bool uplink, const FlowPair &);
+std::string rx_flow_description(bool uplink, const FlowPair &, bool tcp = false);
 // TS 29.214 clause 4.4.1: the media components of a leg's flows: audio (RTP, RTCP, floor control) and video.
 std::vector<RxMediaComponent> rx_media_components(const RxConfig &, const MediaFlows &);
 // RFC 8101: the MC namespace and priority of a Resource-Priority value; nothing for another namespace.

@@ -51,6 +51,47 @@ static void Clause_6_3_1_3_OneToOneLimit() {
   assert(one_to_one_sds_limit(false, false, 0) == 0);
   assert(one_to_one_sds_limit(true, false, 4096) == 0);
   assert(one_to_one_sds_limit(false, true, 4096) == 0);
+  // TS 24.282 clause 6.2.1.4.3 steps 1 and 2: also to <MaxData1To1> of the originator's user profile.
+  assert(one_to_one_sds_limit(false, false, 4096, 1000) == 1000);
+  assert(one_to_one_sds_limit(false, false, 1000, 4096) == 1000);
+  assert(one_to_one_sds_limit(false, false, 0, 1000) == 1000);
+  assert(one_to_one_sds_limit(false, true, 4096, 1000) == 0);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.3 step 3): the status of the failed retrieval goes to the client.
+static void Clause_6_3_3_GroupDocumentFailure() {
+  assert(group_document_failure_status(503) == 503);
+  assert(group_document_failure_status(403) == 403);
+  assert(group_document_failure_status(401) == 500);
+  assert(group_document_failure_status(0) == 500);
+  assert(group_document_failure_status(302) == 500);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 9.2.4.4.4 and 10.2.5.4.4 step 3D): a priority neither the request nor the group accounts for.
+static void Clause_9_2_4_4_4_PriorityWithoutState() {
+  const auto refused = [](const char *received, bool emergency, bool imminent, bool in_emergency, bool in_peril) {
+    return priority_without_state(received, "mcpttp.15", "mcpttp.12", emergency, imminent, in_emergency, in_peril);
+  };
+  assert(!refused("", false, false, false, false));
+  assert(!refused("mcpttp.5", false, false, false, false));
+  assert(refused("mcpttp.15", false, false, false, false));
+  assert(!refused("mcpttp.15", true, false, false, false));
+  assert(!refused("mcpttp.15", false, false, true, false));
+  assert(refused("mcpttp.15", false, true, false, true));
+  assert(refused("mcpttp.12", false, false, false, false));
+  assert(!refused("mcpttp.12", false, true, false, false));
+  assert(!refused("mcpttp.12", false, false, false, true));
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 11.2: mandatory download of a file within the limit for automatic reception.
+static void Clause_11_2_AutomaticDownload() {
+  assert(automatic_download(1000, 1000));
+  assert(!automatic_download(1001, 1000));
+  assert(!automatic_download(0, 1000)); // unknown size
+  assert(!automatic_download(1000, 0)); // no limit configured
 }
 
 //------------------------------------------------------------------------------
@@ -181,6 +222,9 @@ int main() {
   Clause_6_3_1_3_GroupLimitsBoth();
   Clause_6_3_1_3_SendAnsweredByItsSize();
   Clause_6_3_1_3_OneToOneLimit();
+  Clause_6_3_3_GroupDocumentFailure();
+  Clause_9_2_4_4_4_PriorityWithoutState();
+  Clause_11_2_AutomaticDownload();
   Clause_6_3_1_3_OneToOneSendAnsweredByItsSize();
   Clause_10_2_5_4_4_DeclineAnswersTheOriginator();
   std::cout << "media rules: all tests passed\n";

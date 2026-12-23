@@ -629,6 +629,13 @@ void ParticipantStates() {
         "Floor Idle in 'U: not permitted and Floor Taken': 'U: not permitted and Floor Idle'");
   for (const auto &id : {alice, carol, dave}) (void)received(call, id);
 
+  // RTP media while the floor is idle, of a participant that did not release it: no procedure in clause 6.3.5.3.
+  talk(call, dave);
+  // TS 24.380 6.3.5.1 p29 2.
+  check(received(call, dave).empty() && media_received(call, alice) == 0 &&
+            basic_state(call, dave) == "U: not permitted and Floor Idle",
+        "media of a participant never granted, the floor idle: discarded, no Floor Revoke");
+
   // RTP media after the participant's own Floor Release.
   send(call, alice, {FloorType::Request, false, 0, {}});
   send(call, alice, {FloorType::Release, false, 0, {}});
@@ -639,6 +646,9 @@ void ParticipantStates() {
         "media after its Floor Release: Floor Revoke #3, 'U: not permitted but sends media'");
   send(call, alice, {FloorType::Release, false, 0, {}});
   for (const auto &id : {alice, bob, carol, dave}) (void)received(call, id);
+  talk(call, alice);
+  check(received(call, alice).empty() && basic_state(call, alice) == "U: not permitted and Floor Idle",
+        "media after the Floor Release in 'U: not permitted but sends media': no Floor Revoke");
 
   // T2 expiry, then T3 expiry with no queued request: Floor Idle.
   send(call, bob, {FloorType::Request, false, 0, {}});

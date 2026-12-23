@@ -523,6 +523,25 @@ std::map<std::string, bool> element_protection(std::string_view xml, const std::
   return out;
 }
 
+//------------------------------------------------------------------------------
+// TS 24.379 clause 7.3.1A (TS 24.281 clause 7.3.1A, TS 24.282 clause 7.3.1A) items 3) a) of its second and third lists:
+// an info body whose <*-access-token> and <*-client-id>, or <*-request-uri> and <*-client-id>, are both present and only
+// one of the two encrypted. A body that cannot be read is left to the decryption.
+bool partly_protected_pair(std::string_view info_xml, std::string_view prefix) {
+  const std::string token = std::string(prefix) + "-access-token", client = std::string(prefix) + "-client-id",
+                    target = std::string(prefix) + "-request-uri";
+  std::map<std::string, bool> found;
+  try {
+    found = element_protection(info_xml, {token, client, target});
+  } catch (const std::exception &) {
+    return false;
+  }
+  const auto partial = [&found](const std::string &first, const std::string &second) {
+    return found.contains(first) && found.contains(second) && found.at(first) != found.at(second);
+  };
+  return partial(token, client) || partial(target, client);
+}
+
 // ---- Integrity (TS 33.180 clause 9.3.5; TS 24.379 clause 6.6.3; TS 24.282 clause 6.5.3) ----
 namespace {
 constexpr const char *c14n_10 = "http://www.w3.org/TR/2001/REC-xml-c14n-20010315";

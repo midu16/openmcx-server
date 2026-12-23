@@ -85,8 +85,10 @@ public:
   virtual void each_location_user(const std::function<void(const std::string &id, const std::string &peer)> &visit) = 0;
   // Whether the user is a member of the group; false for a group that cannot be read.
   virtual bool location_group_member(const std::string &group, const std::string &id) = 0;
-  // The users that activated a functional alias.
-  virtual std::vector<std::string> location_alias_users(const std::string &alias) = 0;
+  // The users that activated a functional alias, given to `then`: at once, or when the server owning the alias has
+  // answered (TS 24.282 clause 22.2.2.2.8).
+  virtual void location_alias_users(const std::string &alias,
+                                    std::function<void(const std::vector<std::string> &)> then) = 0;
   // The service information of a request, from its service information body part.
   virtual LocationInfo location_info(const SipMessage &message, const BodyPart &info_part) = 0;
   // The service information body part(s) to send.
@@ -155,8 +157,7 @@ private:
   void areas(const LocationUser &user);
   void notify_area(const LocationUser &user, const std::string &name, bool entered);
   SipResponse report(const LocationUser &user, const location::Report &report);
-  std::vector<std::string> client_targets(const std::vector<BodyPart> &parts, const LocationInfo &info,
-                                          bool is_request);
+  static std::vector<std::string> client_targets(const std::vector<BodyPart> &parts);
   void serve_client_targets(const location::Content &content, const std::vector<std::string> &targets,
                             const std::string &requester, const BodyPart &location_part);
   void serve_peer_targets(const location::Content &content, const std::vector<std::string> &targets,

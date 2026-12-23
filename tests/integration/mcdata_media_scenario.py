@@ -398,10 +398,10 @@ def main():
         wait('MP-06 client-c opens an ordinary session', lambda: media('client-c').get('state') == 'open')
         command('client-c', 'sds-session emergency')
         wait(
-            'MP-06 an unauthorised emergency upgrade is rejected with 403/112',
+            'MP-06 an unauthorised emergency upgrade is rejected with 403/233',
             lambda: (
                 media('client-c').get('emergency_status') == 403
-                and '112' in media('client-c').get('emergency_warning', '')
+                and '233' in media('client-c').get('emergency_warning', '')
             ),
         )
         check(
@@ -661,7 +661,7 @@ def main():
         )
 
         # MP-14 a group file distribution reaches every other affiliated member.
-        group_file = make_file('client-a', 'group.bin', 1000)
+        group_file = make_file('client-a', 'group.bin', 700)  # within the group's 800 octets in a request
         before = counters().get('media_files_delivered', 0)
         command('client-a', f'fd-media mandatory group={group} {group_file}')
         wait('MP-14 the group file offer is accepted with 200', lambda: media('client-a').get('status') == 200)

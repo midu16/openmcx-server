@@ -474,6 +474,8 @@ int main() {
       check(reg.passes("alice", Filter{"zone", true}) && !reg.passes("alice", Filter{"zone", false}) &&
                 !reg.passes("alice", Filter{"unknown", true}),
             "a LocationFilter on a configured area");
+      // TS 24.282 17.2.3.3 p1 4)iv)B): <AreaIn> "false", the client inside the area: kept back.
+      check(!reg.passes("alice", Filter{"zone", false}), "inside, asked for outside");
       Report no_coordinate;
       reg.reported("alice", no_coordinate, 3000);
       const auto *kept = reg.last("alice");
@@ -497,6 +499,9 @@ int main() {
       Report moved;
       moved.location.coordinate = Point::at(10.0, 10.0);
       reg.reported("alice", moved, 6000);
+      // TS 24.282 17.2.3.3 p1 4)iv)A): <AreaIn> "true", the client outside the area: kept back.
+      check(!reg.passes("alice", Filter{"zone", true}) && reg.passes("alice", Filter{"zone", false}),
+            "outside, asked for inside");
       const auto second = reg.areas("alice", named);
       const std::vector<std::pair<std::string, bool>> expected{{"far", true}, {"inner", false}};
       check(second == expected, "leaving one area and entering the other");

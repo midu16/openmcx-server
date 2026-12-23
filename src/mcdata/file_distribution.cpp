@@ -14,15 +14,19 @@ namespace mcx {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.7.3.1: does the file exist on the media storage function? An HTTP HEAD of the
-// file URL, authenticated as this server. Only a file of this system's media storage function is available.
-bool DataServer::file_available(const std::string &url) {
+// file URL, authenticated as this server. Only a file of this system's media storage function is available. The size of
+// an available file (clause 11.2 step 2: of a file whose request has no metadata), 0 when unknown.
+std::optional<std::uint64_t> DataServer::stored_file_size(const std::string &url) {
   const auto &common = cfg_.at("common");
   try {
-    if (!url.starts_with(file_distribution().value("content_server", std::string{}))) return false;
-    return http_.request("HEAD", url, {}, {}, common.at("client_id"), common.at("secret")).status == 200;
+    if (!url.starts_with(file_distribution().value("content_server", std::string{}))) return std::nullopt;
+    const auto reply = http_.request("HEAD", url, {}, {}, common.at("client_id"), common.at("secret"));
+    if (reply.status != 200) return std::nullopt;
+    const auto length = reply.headers.find("content-length");
+    return length == reply.headers.end() ? 0 : std::strtoull(length->second.c_str(), nullptr, 10);
   } catch (const std::exception &error) {
     event("mcdata_file_check_failed", {{"reason", error.what()}});
-    return false;
+    return std::nullopt;
   }
 }
 
@@ -63,17 +67,21 @@ std::uint64_t DataServer::file_availability(const mcdata::FdSignalling &fd) {
 // TS 24.282 clause 10.2.1.3: discovery of the absolute URI of the media storage function. The
 // participating checks of clause 10.2.1.3.3 and the controlling checks of clause 10.2.1.3.4 are
 // applied in one server, which answers with an "msf-disc-res" of its own.
-SipResponse DataServer::media_storage_discovery(const User &user, const mcdata::Info &info) {
+SipResponse DataServer::media_storage_discovery(const SipMessage &request, const User &user,
+                                                const mcdata::Info &info) {
   const auto policy = profile(user.id).value("mcdata", Json::object());
-  if (info.calling_group.empty()) {
-    // TS 24.282 clause 10.2.1.3.3 step 7: without a group the sender must be allowed to transmit.
-    if (!policy.value("transmit_data", false))
-      return reject(403, "200 user not authorised to transmit data", user.id, "msf-discovery");
-  } else {
+  // TS 24.282 clause 10.2.1.3.3 step 7: the sender must be allowed to transmit. The step also refuses a request without
+  // <mcdata-calling-group-id>, which step 4 a) takes: such a request is accepted.
+  if (!policy.value("transmit_data", false))
+    return reject(403, "200 user not authorised to transmit data", user.id, "msf-discovery");
+  // Clause 10.2.1.3.3 steps 8) to 14): passed on by a participating function; the controlling function's
+  // "msf-disc-res" comes back in a MESSAGE of its own (peer_terminating).
+  if (auto relayed = relay_message(request, user, info, mcdata::MessageType{})) return *relayed;
+  if (!info.calling_group.empty()) {
     // TS 24.282 clause 10.2.1.3.4 step 4.
     const auto document = group_document(info.calling_group);
-    if (!document)
-      return reject(404, "163 the group identity indicated in the request does not exist", user.id, "msf-discovery");
+    if (!document) return reject(404, unknown_group(info.calling_group), user.id, "msf-discovery");
+    if (document->value("disabled", false)) return reject(403, "115 group is disabled", user.id, "msf-discovery");
     if (document->value("preconfigured_use_only", false))
       return reject(403, "167 call is not allowed on the preconfigured group", user.id, "msf-discovery");
     const auto settings = document->value("mcdata", Json());
@@ -94,13 +102,17 @@ SipResponse DataServer::media_storage_discovery(const User &user, const mcdata::
   answer.request_type = "msf-disc-res";
   answer.calling_group = info.calling_group;
   answer.controller_psi = file_distribution().value("content_server", std::string{});
+  // Step 7) e): to the user's participating function, which finds the user in <mcdata-request-uri>.
+  if (!user.peer.empty()) answer.request_uri = user.id;
   const std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(answer)}};
   pending_.push_back([this, id = user.id, parts] {
     if (const auto *target = by_id(id)) {
       const auto [type, body] = message_body(parts, "mcdata-" + random_id());
-      sip_.request("MESSAGE", target->sip, type, body,
-                   {{"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::fd_icsi) + "\";require;explicit"},
-                    {"P-Asserted-Service", mcdata::fd_icsi}});
+      sip_.request(
+          "MESSAGE", request_target(*target), type, body,
+          request_headers(*target, {{"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::fd_icsi) +
+                                                           "\";require;explicit"},
+                                    {"P-Asserted-Service", mcdata::fd_icsi}}));
     }
   });
   event("mcdata_media_storage_discovered", {{"user_id", user.id},
@@ -133,11 +145,15 @@ SipResponse DataServer::fd(const SipMessage &received, const User &sender, mcdat
     return reject(403, "210 Only one File URL must be present in the FD request", sender.id, "fd");
   const auto policy = profile(sender.id).value("mcdata", Json::object());
   const bool group_request = info.request_type == "group-fd";
-  const auto size = mcdata::metadata_size(request.metadata.value_or(std::string{})).value_or(0);
+  auto size = mcdata::metadata_size(request.metadata.value_or(std::string{})).value_or(0);
 
   // TS 24.282 clause 10.2.4.3.1 step 7a: <allow-transmit-data> (clause 11.1 step 1).
   if (!policy.value("transmit_data", false))
     return reject(403, "200 user not authorised to transmit data", sender.id, "fd");
+  // Clause 10.2.4.3.1 step 10A: the sender's functional alias only while it is activated; for a user served by a peer, its
+  // participating function checked it (split.cpp).
+  if (!info.functional_alias.empty() && sender.peer.empty() && !alias_active(info.functional_alias, sender.id))
+    info.functional_alias.clear();
   std::vector<const User *> targets;
   std::string called_alias;
   if (!group_request) {
@@ -147,17 +163,19 @@ SipResponse DataServer::fd(const SipMessage &received, const User &sender, mcdat
   }
 
   // TS 24.282 clause 10.2.4.4.2 step 7b with clause 6.7.3.
-  if (!file_available(request.file_url))
+  const auto stored = stored_file_size(request.file_url);
+  if (!stored)
     return reject(403, "212 file referenced by file URL does not exist", sender.id, "fd");
   // TS 24.282 clause 11.2: auto-receive turns a small file into a mandatory download; the limit is the service
   // configuration's for one-to-one, the group document's <mcdata-on-network-max-data-size-auto-recv> for a group.
+  if (!size) size = *stored; // clause 11.2 p1 step 2: without metadata, the size of the file the URL names
   if (!request.mandatory_download) {
     const auto group_settings =
         group_request ? group_document(info.request_uri).value_or(Json::object()).value("mcdata", Json::object())
                       : Json::object();
     const auto automatic = group_request ? group_settings.value("max_auto_recv_bytes", 0u)
                                          : file_distribution().value("max_data_size_auto_recv_bytes", 0u);
-    if (automatic && size && size <= automatic) request.mandatory_download = true;
+    if (automatic_download(size, automatic)) request.mandatory_download = true;
   }
   const auto message_id = mcdata::uuid_text(request.message);
   FileTransfer transfer;
@@ -167,6 +185,7 @@ SipResponse DataServer::fd(const SipMessage &received, const User &sender, mcdat
   transfer.conversation = mcdata::uuid_text(request.conversation);
   transfer.expires = monotonic_ms() + file_availability(request);
   transfer.application_id = request.application_id;
+  transfer.extended_application_id = request.extended_application_id;
   info.calling_user = sender.id;
   std::vector<BodyPart> binary{{mcdata::signalling_mime, mcdata::encode(request)}};
   transfer.signalling = binary.front().body;
@@ -262,8 +281,9 @@ std::optional<SipResponse> DataServer::fd_group(const User &sender, mcdata::Info
   // TS 24.282 clause 10.2.4.4.2 step 12.
   const auto group = info.request_uri;
   const auto found = group_document(group);
-  if (!found) return reject(404, "163 the group identity indicated in the request does not exist", sender.id, "fd");
+  if (!found) return reject(404, unknown_group(group), sender.id, "fd");
   const auto &document = *found;
+  if (document.value("disabled", false)) return reject(403, "115 group is disabled", sender.id, "fd");
   if (document.value("preconfigured_use_only", false))
     return reject(403, "167 call is not allowed on the preconfigured group", sender.id, "fd");
   const auto settings = document.value("mcdata", Json());
@@ -275,7 +295,9 @@ std::optional<SipResponse> DataServer::fd_group(const User &sender, mcdata::Info
     return reject(488, "214 FD services not supported for this group", sender.id, "fd");
   if (!transmit_allowed(settings, sender.id))
     return reject(403, "201 user not authorised to transmit data on this group identity", sender.id, "fd");
-  if (const auto max = limit(settings, "max_fd_bytes"); max && size > max)
+  // Steps 12 f) ii) and iii): <mcdata-max-data-in-single-request> and the FD limit, both with warning 208.
+  if (const auto max = tightest_limit(limit(settings, "max_request_bytes"), limit(settings, "max_fd_bytes"));
+      max && size > max)
     return reject(403,
                   "208 user not authorised for MCData communications on this group identity due to exceeding the "
                   "maximum amount of data that can be sent in a single request",
@@ -294,22 +316,48 @@ std::optional<SipResponse> DataServer::fd_group(const User &sender, mcdata::Info
 // the stored file list (clause 12.2.2.1 step 13, clause 12.2.3 step 6).
 SipResponse DataServer::fd_notification(const SipMessage &request, const User &sender, mcdata::Info info,
                                         const BodyPart &signalling) {
+  const auto *resources = part(request, resource_lists_mime);
+  // TS 24.282 clause 12.2.2.1 step 6a: a deferred file fetched later, "FILE DOWNLOAD COMPLETED" without a target user:
+  // 200 (OK), the deferred communication cleared, nothing sent on.
+  if (!resources)
+    if (const auto completed = mcdata::decode_fd_notification(signalling.body);
+        completed.type == mcdata::FdNotificationType::Completed) {
+      const auto id = mcdata::uuid_text(completed.message);
+      if (const auto known = transfers_.find(id); known != transfers_.end()) {
+        record_deferral(sender.id, id, known->second, completed.type);
+        if (known->second.recipients.contains(sender.id)) known->second.downloaded.insert(sender.id);
+      }
+      event("mcdata_fd_download_completed", {{"user_id", sender.id}, {"message_id", id}});
+      SipResponse response;
+      response.status_code = 200;
+      return response;
+    }
   // TS 24.282 clause 12.2.3 step 3: exactly one <entry> names the originator.
   try {
-    const auto *resources = part(request, resource_lists_mime);
     if (!resources) throw std::runtime_error("no resource list");
     (void)parse_private_call_target(resources->body);
   } catch (const std::exception &) {
     return reject(403, "145 unable to determine called party", sender.id, "fd-notification");
   }
   const auto notice = mcdata::decode_fd_notification(signalling.body);
+  // TS 24.282 clause 12.2.3 step 15: a notification for a group comes from one of its members.
+  if (const auto adhoc = adhoc_groups_.find(info.calling_group); adhoc != adhoc_groups_.end()) {
+    if (!adhoc->second.members.contains(sender.id))
+      return reject(403, "116 user is not part of the MCData group", sender.id, "fd-notification");
+  } else if (!info.calling_group.empty()) {
+    const auto document = group_document(info.calling_group);
+    if (!document) return reject(404, unknown_group(info.calling_group), sender.id, "fd-notification");
+    if (!listed(document->value("mcdata", Json::object()).value("members", Json::array()), sender.id))
+      return reject(403, "116 user is not part of the MCData group", sender.id, "fd-notification");
+  }
   const auto message_id = mcdata::uuid_text(notice.message);
   const auto found = transfers_.find(message_id);
   if (found == transfers_.end())
     return reject(403, "216 unable to correlate the disposition notification", sender.id, "fd-notification");
   auto &transfer = found->second;
   if (!transfer.recipients.contains(sender.id)) return reject(403, "", sender.id, "fd-notification");
-  record_deferral(sender.id, message_id, transfer, notice.type); // TS 24.282 clause 11.3.3.2
+  // TS 24.282 clause 11.3.3.2; a file offered over the media plane is not kept for later (LIMITATIONS.md, MS-FD-17).
+  if (!transfer.file_url.empty()) record_deferral(sender.id, message_id, transfer, notice.type);
   switch (notice.type) {
   case mcdata::FdNotificationType::Completed:
     transfer.downloaded.insert(sender.id);
@@ -365,6 +413,74 @@ SipResponse DataServer::fd_notification(const SipMessage &request, const User &s
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.8.1 steps 1) to 3): the notification a client's final response to an FD INVITE stands for: the
+// acceptance, the deferral (warning 231, clause 10.2.5.2.4) or the rejection.
+mcdata::FdNotificationType DataServer::file_answer_type(const SipResponse &response) {
+  if (response.status_code < 300) return mcdata::FdNotificationType::Accepted;
+  for (const auto &header : response.headers)
+    if (header.name == "Warning" && header.value.find("\"231 ") != std::string::npos)
+      return mcdata::FdNotificationType::Deferred;
+  return mcdata::FdNotificationType::Rejected;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 12.2.2.3 and 6.3.8.1: the terminating participating function's FD NOTIFICATION on a file offered
+// over the media plane, the served recipient having accepted or refused it: a SIP MESSAGE for the originator (the
+// resource list), in the recipient's name (<mcdata-calling-user-id>), with the group of a group distribution: to the
+// controlling function, this server's own (fd_notification) or the one apart. The message is about the user's file, so it
+// names an application only as the FD message did (clause 6.3.8.1 step 6 d)).
+void DataServer::participant_fd_notification(const std::string &recipient, const std::string &originator,
+                                             const std::string &group, const std::string &signalling,
+                                             mcdata::FdNotificationType type) {
+  const auto *user = by_id(recipient);
+  if (!user) return;
+  mcdata::FdNotification notice;
+  try {
+    const auto file = mcdata::decode_fd_signalling(signalling);
+    notice.type = type;
+    notice.date_time = static_cast<std::uint64_t>(std::time(nullptr));
+    notice.conversation = file.conversation;
+    notice.message = file.message;
+    notice.application_id = file.application_id;
+    notice.extended_application_id = file.extended_application_id;
+    if (!group.empty()) notice.sender = recipient;
+  } catch (const std::exception &error) {
+    event("mcdata_fd_notification_not_sent", {{"user_id", recipient}, {"reason", error.what()}});
+    return;
+  }
+  mcdata::Info info;
+  info.calling_user = recipient;
+  info.calling_group = group;
+  const BodyPart payload{std::string(mcdata::signalling_mime), mcdata::encode(notice)};
+  SipMessage request;
+  request.method = "MESSAGE";
+  request.parts = {{mcdata::info_mime, mcdata::info_xml(info)},
+                   {resource_lists_mime, resource_list_xml({originator})},
+                   payload};
+  event("mcdata_participant_fd_notification", {{"user_id", recipient},
+                                               {"to", originator},
+                                               {"type", static_cast<int>(type)},
+                                               {"message_id", mcdata::uuid_text(notice.message)}});
+  if (!participating_only()) {
+    (void)fd_notification(request, *user, info, payload);
+    return;
+  }
+  const auto [content_type, body] = message_body(request.parts, "mcdata-" + random_id());
+  sip_.request("MESSAGE", peers_.at(controller_).service_uri, content_type, body,
+               towards_peer(controller_, {{"Accept-Contact", "*;+g.3gpp.mcdata.fd;require;explicit"},
+                                          {"Accept-Contact", "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::fd_icsi) +
+                                                                 "\";require;explicit"},
+                                          {"P-Asserted-Service", mcdata::fd_icsi}}),
+               [recipient](const SipResponse &response) {
+                 if (response.status_code >= 300)
+                   event("mcdata_fd_notification_refused",
+                         {{"user_id", recipient},
+                          {"status", response.status_code},
+                          {"warning", std::string(get_header(response.headers, "Warning"))}});
+               });
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 12.2.3 steps 15c-iii and 15c-iv: the collected FD notifications in one SIP MESSAGE.
 void DataServer::send_file_aggregate(const std::string &message, FileTransfer &transfer) {
   transfer.aggregate_sent = true;
@@ -405,6 +521,7 @@ void DataServer::file_expired(const std::string &message_id, FileTransfer &trans
   notice.conversation = mcdata::parse_uuid(transfer.conversation);
   notice.message = mcdata::parse_uuid(message_id);
   notice.application_id = transfer.application_id;
+  notice.extended_application_id = transfer.extended_application_id;
   const std::vector<BodyPart> binary{{mcdata::signalling_mime, mcdata::encode(notice)}};
   for (const auto &recipient : transfer.recipients) {
     if (transfer.downloaded.contains(recipient) || transfer.rejected.contains(recipient)) continue;
@@ -513,8 +630,9 @@ SipResponse DataServer::fd_termination(const User &sender, const BodyPart &signa
   event(
       "mcdata_file_terminated",
       {{"user_id", sender.id}, {"message_id", message_id}, {"originator", originator}, {"authorised_user", by_other}});
-  response.status_code = 202;
-  response.reason = "Accepted";
+  // TS 24.282 clause 13.2.5.3.4.1 step 2 c) ii): 200 (OK) to the authorised user; clause 10.2.4.4.2: 202 (Accepted).
+  response.status_code = by_other ? 200 : 202;
+  if (!by_other) response.reason = "Accepted";
 
   return response;
 }
@@ -602,9 +720,11 @@ SipResponse DataServer::fd_extension_request(const User &sender, const mcdata::F
 void DataServer::send_termination(const std::string &id, const mcdata::FdHttpTermination &message,
                                   const std::string &reason) {
   const std::vector<BodyPart> binary{{mcdata::signalling_mime, mcdata::encode(message)}};
-  pending_.push_back([this, id, binary, reason] {
+  const bool intent = message.type == mcdata::TerminationType::IntentToRelease;
+  pending_.push_back([this, id, binary, reason, intent] {
     if (const auto *target = by_id(id)) {
       mcdata::Info info;
+      if (intent) info.controller_psi = service_uri_; // TS 24.282 clause 13.2.4.5.4.1 step 2)
       deliver(*target, info, binary, "fd-termination", reason);
     }
   });

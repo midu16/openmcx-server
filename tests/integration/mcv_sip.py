@@ -30,7 +30,7 @@ and after them ends what is left: BYE to the confirmed INVITE dialogs, the servi
 SIP-If-Match, clause 7.3.5) and the de-registration (REGISTER Expires 0).
 
 Job (JSON):
-  {"service": "mcvideo" | "mcptt",
+  {"service": "mcvideo" | "mcptt" | "mcdata",
    "uas": {"A": {"user": "probe-a", "service": <the job's>, "register": true, "authorize": true, "affiliate": ["sip:operations@mcx.test"],
                  "answer_mode": "automatic", "csk": "<base64 I_MESSAGE>", "direct": "mcvideo-server:5060"}, ...},
   ("direct": the UA's requests go over its own TCP connection to that host and port, without a Route to the SIP core:
@@ -77,6 +77,11 @@ Steps ("ua" names the UA, "name" names the step's transaction or dialog for late
             server's media port (SSRC: this UA's a=ssrc, or the one the dialog's last Transmission Granted assigned;
             MCPTT: kind "audio", the last Floor Granted's Audio SSRC of Granted Participant; "payload_hex": the
             payload of every packet, by default an H.264 header and random octets).
+  http      {"method", "url": "content:/..." | "msgstore:/..." | absolute, "token": true, "headers", "parts" | "body",
+             "content_type"}  an HTTPS request of the UA (MCData: content server, message store); {{http:<step>:location}},
+             {{json:<step>:a.0.b}} give a header field or JSON member of its response to later steps.
+  msrp_send, msrp_wait, msrp_connect, msrp_close, msrp_rules {"status"}  the MSRP session of an MCData dialog
+             (mcd_msrp.py; Agent.msrp).
   wait      {"seconds"}
 Text placeholders (header values, bodies, URIs): {{token}}, {{client_id}}, {{mcvideo_id}}, {{mcptt_id}}, {{user_id}}
 (the MC service ID of the UA's service), {{psi}} (its PSI), {{identity}},
@@ -96,6 +101,7 @@ from pathlib import Path
 
 TC_SOURCE = (Path(__file__).resolve().parent / 'mcv_tc.py').read_text()
 FC_SOURCE = (Path(__file__).resolve().parent / 'mcp_fc.py').read_text()
+MSRP_SOURCE = (Path(__file__).resolve().parent / 'mcd_msrp.py').read_text()
 
 UA = r'''
 import base64, hashlib, http.client, json, re, secrets, socket, ssl, struct, sys, threading, time, traceback, types
@@ -105,7 +111,8 @@ import urllib.parse
 FC = types.ModuleType("mcp_fc")
 sys.modules["mcp_fc"] = FC
 exec(FC_SOURCE, FC.__dict__)
-CODECS = {"mcvideo": types.SimpleNamespace(decode=decode, encode=encode, looks_like=looks_like), "mcptt": FC}
+CODECS = {"mcvideo": types.SimpleNamespace(decode=decode, encode=encode, looks_like=looks_like), "mcptt": FC,
+          "mcdata": types.SimpleNamespace(decode=lambda d: [], encode=None, looks_like=lambda d: False)}
 # The service settings of a UA (job or UA spec "service"): TS 24.281 / TS 24.379 annex F.1, TS 24.229 ICSI and feature
 # tags, the presence namespace of affiliation, the SDP of TS 24.581 / TS 24.380 clause 14.
 SERVICES = {
@@ -118,6 +125,11 @@ SERVICES = {
                   info="application/vnd.3gpp.mcptt-info+xml", ns="urn:3gpp:ns:mcpttInfo:1.0", x="mcptt",
                   pres="urn:3gpp:ns:mcpttPresInfo:1.0", control="MCPTT", ssrc_key="mc_floor_ssrc",
                   granted="Floor Granted", granted_audio="Audio SSRC of Granted Participant", granted_video=None),
+    # TS 24.282 annex D.1, clause 8.4 (affiliation), TS 24.229; its media is MSRP (mcd_msrp.py), no control channel
+    "mcdata": dict(icsi="urn:urn-7:3gpp-service.ims.icsi.mcdata", tag="+g.3gpp.mcdata",
+                   info="application/vnd.3gpp.mcdata-info+xml", ns="urn:3gpp:ns:mcdataInfo:1.0", x="mcdata",
+                   pres="urn:3gpp:ns:mcdataPresInfo:1.0", control="MCData", ssrc_key="no_ssrc", granted=None,
+                   granted_audio=None, granted_video=None),
 }
 
 job = json.load(sys.stdin)
@@ -127,6 +139,9 @@ SEQ = [0]
 SCOPE = ("openid 3gpp:mc:ptt_service 3gpp:mc:ptt_config_management_service 3gpp:mc:ptt_group_management_service "
          "3gpp:mc:video_service 3gpp:mc:video_config_management_service 3gpp:mc:video_group_management_service "
          "3gpp:mc:location_management_service")
+SCOPE_MCDATA = ("openid 3gpp:mc:ptt_service 3gpp:mc:ptt_config_management_service 3gpp:mc:ptt_group_management_service "
+                "3gpp:mc:data_service 3gpp:mc:data_config_management_service 3gpp:mc:data_group_management_service "
+                "3gpp:mc:location_management_service")
 COMPACT = {"i": "call-id", "f": "from", "t": "to", "v": "via", "m": "contact", "l": "content-length",
            "c": "content-type", "k": "supported", "o": "event", "r": "refer-to", "b": "referred-by", "x": "session-expires"}
 
@@ -198,6 +213,13 @@ def sdp_media(text):
             out[kind] = int(words[1])
         elif line.startswith("c=") and kind:
             out[kind + "_address"] = line.split()[-1]
+        elif line.startswith("a=path:"):
+            out["path"] = line[7:].strip()
+        elif line.startswith("a=setup:"):
+            out["setup"] = line[8:].strip()
+        elif line.startswith(("a=ice-ufrag:", "a=ice-pwd:", "a=candidate:")) and kind == "message":
+            key, _, value = line[2:].partition(":")
+            out.setdefault("ice", {}).setdefault(key, []).append(value.strip())
         elif line.startswith("a=fmtp:MCVideo") or line.startswith("a=fmtp:MCPTT"):
             out["fmtp"] = line.split(" ", 1)[1] if " " in line else ""
     return out
@@ -211,7 +233,7 @@ class Conn:
         threading.Thread(target=self.read, daemon=True).start()
 
     def send(self, text, step=None, note=None):
-        data = text.encode()
+        data = text.encode("utf-8", "surrogateescape")
         with self.wlock:
             self.sock.sendall(data)
         return record(kind="sip", ua=self.ua.name, dir="out", conn=self.label, step=step, text=text, note=note)
@@ -232,12 +254,12 @@ class Conn:
                 end = self.buffer.find(b"\r\n\r\n")
                 if end < 0:
                     break
-                head = self.buffer[:end].decode("utf-8", "replace")
+                head = self.buffer[:end].decode("utf-8", "surrogateescape")
                 found = re.search(r"(?im)^(?:content-length|l)\s*:\s*(\d+)", head)
                 length = int(found[1]) if found else 0
                 if len(self.buffer) < end + 4 + length:
                     break
-                raw = self.buffer[: end + 4 + length].decode("utf-8", "replace")
+                raw = self.buffer[: end + 4 + length].decode("utf-8", "surrogateescape")
                 self.buffer = self.buffer[end + 4 + length :]
                 try:
                     m = parse(raw)
@@ -405,7 +427,7 @@ def tc_fields(msg):
     return out
 
 
-def signin(cfg):
+def signin(cfg, scope=SCOPE):
     context = ssl.create_default_context(cafile=cfg["tls"]["ca_file"])
     def call(method, url, body=None, headers=None):
         u = urllib.parse.urlsplit(url)
@@ -419,7 +441,7 @@ def signin(cfg):
     verifier = secrets.token_urlsafe(48)
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     query = urllib.parse.urlencode({"response_type": "code", "client_id": oauth["client_id"],
-        "redirect_uri": oauth["redirect_uri"], "scope": SCOPE, "state": secrets.token_hex(8),
+        "redirect_uri": oauth["redirect_uri"], "scope": scope, "state": secrets.token_hex(8),
         "nonce": secrets.token_hex(8), "code_challenge": challenge, "acr_values": "3gpp:acr:password",
         "code_challenge_method": "S256"})
     answer = call("GET", oauth["issuer"] + "/authorize?" + query, headers={"Accept": "application/json"})
@@ -448,7 +470,8 @@ class Agent:
         self.svc, self.codec = SERVICES[self.service], CODECS[self.service]
         self.mcvideo_id = (self.cfg.get("mcvideo") or {}).get("user_id", "")
         self.mcptt_id = self.cfg["mcptt"]["user_id"]
-        self.client_id = self.cfg["mcptt"]["client_id"]
+        self.mcdata_id = (self.cfg.get("mcdata") or {}).get("user_id", "")
+        self.client_id = spec.get("client_id") or self.cfg["mcptt"]["client_id"]
         self.user_id = self.cfg[self.service]["user_id"]
         self.psi = self.cfg[self.service]["service_uri"]
         self.ip = socket.gethostbyname(socket.gethostname())
@@ -500,13 +523,13 @@ class Agent:
     def media(self):
         port = self.media_base + 10 * self.media_count
         self.media_count += 1
-        return Media(self, port)
+        return MsrpMedia(self, port) if self.service == "mcdata" else Media(self, port)
 
     def fill(self, text):
         if not isinstance(text, str):
             return text
         values = dict(token=self.token or "", client_id=self.client_id, mcvideo_id=self.mcvideo_id,
-                      mcptt_id=self.mcptt_id, user_id=self.user_id, identity=self.identity, ip=self.ip,
+                      mcptt_id=self.mcptt_id, mcdata_id=self.mcdata_id, user=self.user, user_id=self.user_id, identity=self.identity, ip=self.ip,
                       port=str(self.port), psi=self.psi, etag=self.etag)
         def other(found):
             agent = AGENTS[found[1]]
@@ -521,7 +544,8 @@ class Agent:
             # an expect step whose request is not answered yet (a ringing invitation): the Contact URI of that
             # request
             step = STEPS.get(found[1]) or {}
-            entry = next((e for e in LOG if e.get("id") == step.get("received") and e.get("kind") == "sip"), None)
+            wanted = step.get("received") or step.get("final")   # final: the Contact of a response (REFER, TS 24.282 24.3.2.2.1)
+            entry = next((e for e in LOG if e.get("id") == wanted and e.get("kind") == "sip"), None)
             contact = entry and re.search(r"(?im)^(?:contact|m)\s*:[^<\r\n]*<([^>]+)>", entry["text"])
             return contact[1] if contact else found[0]
         text = re.sub(r"\{\{target:([^}]+)\}\}", target, text)
@@ -544,6 +568,22 @@ class Agent:
                     return str(value.get("uri", value) if isinstance(value, dict) else value)
             return found[0]
         text = re.sub(r"\{\{tcf:([^:}]+):([^}]+)\}\}", tc_field, text)
+        def http_value(found):
+            # {{http:<step>:<header>}}: a header field of an http step's response (e.g. location); {{json:<step>:a.0.b}}:
+            # a member of its JSON body
+            entry = next((e for e in LOG if e.get("id") == (STEPS.get(found[2]) or {}).get("http")), None)
+            if entry is None:
+                return found[0]
+            if found[1] == "http":
+                return entry["response_headers"].get(found[3].lower(), found[0])
+            try:
+                value = json.loads(bytes.fromhex(entry["response_hex"]))
+                for key in found[3].split("."):
+                    value = value[int(key)] if isinstance(value, list) else value[key]
+                return str(value)
+            except (KeyError, IndexError, ValueError, TypeError):
+                return found[0]
+        text = re.sub(r"\{\{(http|json):([^:}]+):([^}]+)\}\}", http_value, text)
         text = re.sub(r"\{\{ua:([^:}]+):([a-z_]+)\}\}", other, text)
         return re.sub(r"\{\{([a-z_]+)\}\}", lambda f: values.get(f[1], f[0]), text)
 
@@ -614,7 +654,7 @@ class Agent:
         lines += [f"To: {to}", f"Call-ID: {m['call_id']}", f"CSeq: {m['cseq']}"]
         if 200 <= status < 300 or (m["method"] == "INVITE" and 100 < status < 200):
             lines += [f"Record-Route: {v}" for v in get_all(m, "record-route")]
-            if m["method"] in ("INVITE", "SUBSCRIBE", "REFER", "UPDATE"):
+            if m["method"] in ("INVITE", "SUBSCRIBE", "REFER", "UPDATE") and "Contact" not in (headers or {}):
                 lines.append(f"Contact: {self.contact()}")
         extra = dict(headers or {})
         for k, v in extra.items():
@@ -623,14 +663,16 @@ class Agent:
         kind, text = self.body(parts, body, content_type)
         if kind:
             lines.append(f"Content-Type: {kind}")
-        payload = text.encode()
+        payload = text.encode("utf-8", "surrogateescape")
         conn.send("\r\n".join(lines) + f"\r\nContent-Length: {len(payload)}\r\n\r\n" + text, note=f"answer {m['method']}")
         return to
 
     def body(self, parts, body, content_type):
+        # a body {"hex": "..."}: those octets (the MCData signalling and payload types are not text)
+        octets = lambda b: bytes.fromhex(b["hex"]).decode("utf-8", "surrogateescape") if isinstance(b, dict) else b
         if body is not None:
-            return content_type, self.fill(body)
-        parts = [(t, self.fill(b)) for t, b in (parts or [])]
+            return content_type, self.fill(octets(body))
+        parts = [(t, self.fill(octets(b))) for t, b in (parts or [])]
         if not parts:
             return None, ""
         if len(parts) == 1:
@@ -758,6 +800,8 @@ class Agent:
             entry["answered"] = status
             self.respond(m, conn, status, rule.get("reason"), headers, parts, body, rule.get("content_type"),
                          local_tag=tag)
+            if method == "INVITE" and 200 <= status < 300 and self.service == "mcdata" and rule.get("connect", True):
+                media.established()
         except Exception:
             ERRORS.append(f"{self.name} answer: " + traceback.format_exc()[-1500:])
 
@@ -874,7 +918,7 @@ class Agent:
             lines.append(f"Content-Type: {state['kind']}")
         lines = [l for l in lines if l.split(":", 1)[0].lower() not in state["omit"]
                  or l.startswith(state["method"] + " ")]
-        payload = state["text"].encode()
+        payload = state["text"].encode("utf-8", "surrogateescape")
         if "content-length" not in state["omit"]:
             lines.append(f"Content-Length: {len(payload)}")
         key = (state["call_id"], str(state["cseq"]), state["method"])
@@ -968,6 +1012,8 @@ class Agent:
                 dialog["media"].remote.update(sdp_media(answer))
             if step.get("ack", True):
                 self.ack(dialog, state["cseq"])
+            if self.service == "mcdata" and dialog.get("media") is not None and answer and step.get("connect", True):
+                dialog["media"].established()
         if method == "BYE" and dialog:
             dialog["ended"] = True
         if method == "PUBLISH" and get(final, "sip-etag") and "poc-settings" in str(state["headers"]):
@@ -1058,11 +1104,62 @@ class Agent:
                 time.sleep(0.02)
         STEPS[name] = dict(name=name, ua=self.name, tc=found["log"] if found else None)
 
+    def http(self, step):
+        """An HTTPS request with this UA's access token ("token": false: without) to an endpoint of its configuration
+        ("url": "content:/mcdata/files", "msgstore:/nms/v1/..."; or absolute)."""
+        name = step.get("name") or f"http-{SEQ[0]}"
+        url = self.fill(step["url"].replace("{{mcdata_id}}", urllib.parse.quote(self.mcdata_id, safe="")))
+        found = re.match(r"([a-z]+):(/.*|$)", url)
+        if found and found[1] in (self.cfg.get("endpoints") or {}):
+            url = self.cfg["endpoints"][found[1]] + found[2]
+        headers = {"Authorization": "Bearer " + (self.token or "")} if step.get("token", True) else {}
+        kind, text = self.body(step.get("parts"), step.get("body"), step.get("content_type"))
+        if kind:
+            headers["Content-Type"] = kind
+        for k, v in (step.get("headers") or {}).items():
+            headers.pop(k, None)
+            if v is not None:
+                headers[k] = self.fill(v)
+        u = urllib.parse.urlsplit(url)
+        c = http.client.HTTPSConnection(u.hostname, u.port or 443, timeout=step.get("timeout", 15),
+                                        context=ssl.create_default_context(cafile=self.cfg["tls"]["ca_file"]))
+        started = time.time()
+        payload = text.encode("utf-8", "surrogateescape")
+        c.request(step.get("method", "GET"), u.path + ("?" + u.query if u.query else ""), body=payload or None, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        log = record(kind="http", ua=self.name, dir="out", step=name, method=step.get("method", "GET"), url=url,
+                     headers={k: ("Bearer ..." if k == "Authorization" else v) for k, v in headers.items()},
+                     hex=payload[:20000].hex(), status=r.status, response_headers={k.lower(): v for k, v in r.getheaders()},
+                     response_hex=data[:200000].hex(), size=len(data), seconds=time.time() - started)
+        c.close()
+        STEPS[name] = dict(name=name, ua=self.name, http=log, status=r.status)
+
+    def msrp(self, step):
+        """msrp_send {"dialog", "body": text or {"hex"}, "content_type" | "parts", "chunk", "headers", "report",
+        "timeout"}; msrp_wait {"dialog", "timeout", "method", "match"}; msrp_connect {"dialog", "bind"}; msrp_close."""
+        d, media = self.dialog_media(step)
+        name = step.get("name") or f"{step['do']}-{SEQ[0]}"
+        if step["do"] == "msrp_send":
+            kind, text = self.body(step.get("parts"), step.get("body"), step.get("content_type"))
+            keys = ("headers", "chunk", "message_id", "report", "total", "to_path", "from_path")
+            ids, status = media.send((text or "").encode("utf-8", "surrogateescape"), kind, name=name,
+                                     wait=step.get("timeout", 5), **{k: step[k] for k in keys if k in step})
+            STEPS[name] = dict(name=name, ua=self.name, msrp=ids, status=status)
+        elif step["do"] == "msrp_wait":
+            got = media.wait(step.get("timeout", 5), step.get("method", "SEND"), step.get("match"))
+            STEPS[name] = dict(name=name, ua=self.name, message=got)
+        elif step["do"] == "msrp_connect":
+            media.connect(step.get("bind", True))
+        elif media.conn is not None:
+            media.conn.shutdown(socket.SHUT_RDWR)
+            media.conn.close()
+
     # --------------------------------------------------------------------------
     def setup(self):
         spec = self.spec
         if spec.get("token", True):
-            self.token = signin(self.cfg)
+            self.token = signin(self.cfg, SCOPE_MCDATA if self.service == "mcdata" else SCOPE)
         if spec.get("register", True):
             r = self.request(dict(method="REGISTER", name=f"{self.name}:register", uri=f"sip:{self.domain}",
                                   to=self.identity, headers={"Expires": "3600",
@@ -1076,10 +1173,12 @@ class Agent:
                     f'<{x}-client-id type="Normal"><{x}String>{{{{client_id}}}}</{x}String></{x}-client-id>'
                     f'</{x}-Params></{x}info>')
             settings = ('<?xml version="1.0"?><poc-settings xmlns="urn:oma:params:xml:ns:poc:poc-settings" '
-                        'xmlns:mc="urn:3gpp:mcsSettings:1.0"><entity id="{{client_id}}"><am-settings><answer-mode>'
-                        + spec.get("answer_mode", "automatic") + '</answer-mode></am-settings>'
+                        'xmlns:mc="urn:3gpp:mcsSettings:1.0"><entity id="{{client_id}}">'
+                        + ("" if self.service == "mcdata" else '<am-settings><answer-mode>'
+                           + spec.get("answer_mode", "automatic") + '</answer-mode></am-settings>') +
                         '<mc:selected-user-profile-index><mc:user-profile-index>1</mc:user-profile-index>'
-                        '</mc:selected-user-profile-index><mc:multiplex-support>false</mc:multiplex-support>'
+                        '</mc:selected-user-profile-index>'
+                        + ("" if self.service == "mcdata" else '<mc:multiplex-support>false</mc:multiplex-support>') +
                         '</entity></poc-settings>')
             r = self.request(dict(method="PUBLISH", name=f"{self.name}:authorize", uri=self.psi,
                                   headers={"Event": "poc-settings", "Expires": "4294967295"},
@@ -1159,6 +1258,14 @@ try:
             elif do == "rtp":
                 d, media = agent.dialog_media(step)
                 media.send_rtp(step)
+            elif do == "http":
+                agent.http(step)
+            elif do.startswith("msrp_") and do != "msrp_rules":
+                agent.msrp(step)
+            elif do == "msrp_rules":
+                agent.msrp_status = step.get("status")
+            elif do == "refresh_token":
+                agent.token = signin(agent.cfg, SCOPE_MCDATA if agent.service == "mcdata" else SCOPE)
             elif do == "wait":
                 time.sleep(step.get("seconds", 1))
             else:
@@ -1174,6 +1281,7 @@ except Exception:
     outcome["ok"] = False
     ERRORS.append("setup: " + traceback.format_exc()[-2000:])
 if job.get("teardown", True):
+    record(kind="note", text="teardown")
     for agent in AGENTS.values():
         try:
             agent.teardown()
@@ -1184,11 +1292,11 @@ steps = {}
 for name, s in STEPS.items():
     steps[name] = {k: v for k, v in s.items() if k not in ("state", "pending")}
 uas = {n: dict(user=a.user, ip=a.ip, port=a.port, identity=a.identity, mcvideo_id=a.mcvideo_id, mcptt_id=a.mcptt_id,
-               service=a.service, user_id=a.user_id, client_id=a.client_id, dialogs={k: dict(call_id=d["call_id"], media=(d["media"].ports if d.get("media") else None),
+               mcdata_id=a.mcdata_id, service=a.service, user_id=a.user_id, client_id=a.client_id, dialogs={k: dict(call_id=d["call_id"], media=(d["media"].ports if d.get("media") else None),
                remote=(d["media"].remote if d.get("media") else None), ssrc=(d["media"].ssrc if d.get("media") else None))
                for k, d in a.dialogs.items()}, names=a.names)
        for n, a in AGENTS.items()}
 print("MCVP-RESULT " + json.dumps(dict(ok=outcome["ok"] and not ERRORS, errors=ERRORS, log=LOG, steps=steps, uas=uas)))
 '''
 
-SCRIPT = TC_SOURCE + '\n' + f'FC_SOURCE = {FC_SOURCE!r}\n' + UA
+SCRIPT = TC_SOURCE + '\n' + f'FC_SOURCE = {FC_SOURCE!r}\n' + MSRP_SOURCE + '\n' + UA

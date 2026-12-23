@@ -171,6 +171,7 @@ void LocationService::report_to_peer(const location::Registry::Waiter &waiter, c
 //------------------------------------------------------------------------------
 // TS 24.379 clauses 13.2.2 and 13.2.3.1: a configuration or a request to a client served here, with a service
 // information body naming the user.
+// TS 24.282 17.2.3.1 p1, p1 1), 2), 3), 4), 5), 6): the request to an MCData client.
 void LocationService::send_location(const LocationUser &target, const location::Content &content, LocationInfo info) {
   info.request_uri = target.id;
   auto parts = host_.location_info_parts(info);
@@ -247,6 +248,7 @@ void LocationService::deliver(const std::string &target, const location::Registr
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.3.2 step 7A b ii and iii and clause 13.2.3.3 step 4 ii and iii: the stored location while it
 // is fresh, else a request to the client (clause 13.2.3.1) and a wait for its report.
+// TS 24.282 17.2.3.2 p1 7A)b)ii), 7A)b)iii).
 void LocationService::locate(const LocationUser &target, location::Registry::Waiter waiter, bool refresh) {
   const auto now = monotonic_ms();
   const auto settings = host_.location_settings();
@@ -300,6 +302,7 @@ void LocationService::forward(const std::string &peer, const std::string &target
 // TS 24.379 clause 13.2.4.1 steps 2 and 3: entry into or exit from an emergency alert area
 // (<service>.location.emergency_alert_areas) or a group geographic area (<service>.location.group_areas, for the
 // groups the user is a member of).
+// TS 24.282 17.2.4.1 p2 2), 3): the same for an MCData client.
 void LocationService::areas(const LocationUser &user) {
   std::map<std::string, location::Area> named;
   const auto settings = host_.location_settings();
@@ -354,6 +357,7 @@ void LocationService::notify_area(const LocationUser &user, const std::string &n
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.4.1: a location information report from a client served here answers the waiting requests
 // and is checked against the configured areas.
+// TS 24.282 17.2.4.1 p2, p2 1): a report of an MCData client.
 SipResponse LocationService::report(const LocationUser &user, const location::Report &report) {
   // The refusal is not in the procedure. TS 24.379 and TS 24.281 have code 100 "function not allowed due to
   // <detailed reason>"; TS 24.282 table 4.9.2-2 has neither it nor a location reporting code, and its warn-text must
@@ -376,26 +380,22 @@ SipResponse LocationService::report(const LocationUser &user, const location::Re
 }
 
 //------------------------------------------------------------------------------
-// TS 24.379 clauses 13.2.2A and 13.2.3.2: the users a client's configuration or request names, in its resource list,
-// or for a request the users that activated the functional alias it names (clause 13.2.3.2 step 7b).
-std::vector<std::string> LocationService::client_targets(const std::vector<BodyPart> &parts, const LocationInfo &info,
-                                                         bool is_request) {
-  std::vector<std::string> targets;
-  if (const auto *lists = part_of(parts, resource_lists_mime)) {
-    try {
-      targets = parse_resource_list_targets(lists->body);
-    } catch (const std::exception &) {
-      targets.clear();
-    }
+// TS 24.379 clauses 13.2.2A and 13.2.3.2: the users a client's configuration or request names in its resource list.
+// TS 24.282 17.2.3.2 p1 7)a): the MCData clients requested.
+std::vector<std::string> LocationService::client_targets(const std::vector<BodyPart> &parts) {
+  const auto *lists = part_of(parts, resource_lists_mime);
+  if (!lists) return {};
+  try {
+    return parse_resource_list_targets(lists->body);
+  } catch (const std::exception &) {
+    return {};
   }
-  if (targets.empty() && is_request && !info.location_of_functional_alias.empty())
-    targets = host_.location_alias_users(info.location_of_functional_alias);
-  return targets;
 }
 
 //------------------------------------------------------------------------------
 // TS 24.379 clauses 13.2.2A and 13.2.3.2: a location reporting configuration, a location information request or a
 // report from a client served here.
+// TS 24.282 17.2.3.2 p1 2), 3), 4), 5), 6): the checks of an MCData client's request and its 200 (OK).
 std::optional<SipResponse> LocationService::from_client(const SipMessage &message) {
   const auto parts = parts_of(message);
   const auto *loc = part_of(parts, service_.location_mime);
@@ -423,7 +423,7 @@ std::optional<SipResponse> LocationService::from_client(const SipMessage &messag
   // The service information is optional here: it only names a functional alias (clause 13.3.3.2 step 5 ii).
   const auto *info_part = part_of(parts, service_.info_mime);
   const auto info = info_part ? host_.location_info(message, *info_part) : LocationInfo{};
-  const auto targets = client_targets(parts, info, is_request);
+  const auto targets = client_targets(parts);
   if (targets.empty() && (!is_request || info.location_of_functional_alias.empty()))
     return refusal(403, warning_text(service_, Warning::location_target_invalid));
   if (!rights(user->id).value(is_request ? "request" : "configure", false))
@@ -432,8 +432,14 @@ std::optional<SipResponse> LocationService::from_client(const SipMessage &messag
   count("requests");
   event(event_name(is_request ? "location_request_received" : "location_configuration_request"),
         {{"user_id", user->id}, {"targets", targets}, {"functional_alias", info.location_of_functional_alias}});
-  host_.schedule([this, content, targets, requester = user->id, location_part = *loc] {
-    serve_client_targets(content, targets, requester, location_part);
+  // Clause 13.2.3.2 step 7b (TS 24.282 17.2.3.2 p1 7)b)): a request that lists no user goes to the users that activated
+  // the functional alias it names.
+  const auto alias = targets.empty() ? info.location_of_functional_alias : std::string{};
+  host_.schedule([this, content, targets, alias, requester = user->id, location_part = *loc] {
+    if (alias.empty()) return serve_client_targets(content, targets, requester, location_part);
+    host_.location_alias_users(alias, [this, content, requester, location_part](const std::vector<std::string> &users) {
+      serve_client_targets(content, users, requester, location_part);
+    });
   });
   SipResponse response;
   response.status_code = 200;

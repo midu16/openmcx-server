@@ -382,13 +382,15 @@ def main():
             for status in [response['status'] for response in answers(message)]
         )
         and any(
-            response['status'] == 202
+            response['status'] == 200
             for message in releases_up
             if message['fd']['termination'] == 7
             for response in answers(message)
         ),
     )
-    released_ok = [response for message in releases_up for response in answers(message) if response['status'] == 202]
+    released_ok = [
+        response for message in releases_up for response in answers(message) if response['status'] in (200, 202)
+    ]
     released_bad = [
         (response['status'], header(response, 'warning'))
         for message in releases_up
@@ -396,7 +398,7 @@ def main():
         if response['status'] >= 300
     ]
     check(
-        'a release is accepted with 202 and an unknown transmission rejected with 404/224 (step 11b)',
+        'a release is accepted with 202 (an authorised user\'s with 200) and an unknown transmission rejected with 404/224 (step 11b)',
         bool(released_ok) and any(status == 404 and '"224 ' in warning for status, warning in released_bad),
     )
     redirects = [response for message in one for response in answers(message) if response['status'] == 300]
@@ -416,10 +418,10 @@ def main():
         if response['status'] > 300
     ]
     # The warnings of the refusals mcdata_fd_scenario.py provokes (TS 24.282 table 4.9.2-2).
-    provoked = ('200', '202', '208', '212', '213', '214', '163', '229', '230')
+    provoked = ('200', '202', '208', '212', '213', '214', '113', '229', '230')
     seen_codes = sorted({(status, code) for status, warning in rejected for code in provoked if f'"{code} ' in warning})
     check(
-        'the refusals carry the warnings 200, 202, 208, 212, 213, 214, 163, 229 and 230',
+        'the refusals carry the warnings 200, 202, 208, 212, 213, 214, 113, 229 and 230',
         {code for _, code in seen_codes} == set(provoked),
     )
     check(

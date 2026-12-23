@@ -23,8 +23,10 @@ void DataServer::tick() {
   location_.tick(now);
   settings_subscription_tick(now);
   affiliation_subscription_tick(now);
+  csk_renewal_tick(now); // TS 33.180 clause 9.2.1.4
   gdd_tick(now);     // TS 24.282 clause 8.3.3.10
   conference_tick(); // TS 24.282 clause 25.4.2
+  supervise_adhoc_alerts(now); // TS 24.282 clauses 16.2A.3.1 step 4) and 16.2A.3.5 step 5)
   group_subscriber_.tick(now); // TS 24.481 clause 6.3.13.2.2
   for (auto &[message, sent] : dispatched_)
     if (sent.tdc1 && (sent.tdc1 <= now || sent.deadline <= now)) send_aggregate(message, sent); // TDC1 expiry
@@ -34,6 +36,7 @@ void DataServer::tick() {
     if (held.redeliver_at && held.redeliver_at <= now) redeliver(key, held);
   const auto indication = file_distribution().value("intent_before_release_ms", 0u);
   media_tick();
+  policy_tick(now); // TS 24.282 clause 4.13
   pre_session_tick();
   ipcon_tick();
   file_transfer_timers(now, indication);
@@ -257,8 +260,13 @@ DataServer::DataServer(Json cfg, bool disable_tls)
             auto config = sip_config(cfg_, disable_tls);
             // TS 24.282 annex C.2: the Contact of this server's own dialogs carries the MCData feature tag and ICSI.
             config.service = &mcdata_service;
-            config.invite_success_headers = {
-                {"P-Asserted-Identity", "<" + cfg_.at("mcdata").at("service_uri").get<std::string>() + ">"}};
+            // TS 24.282 clauses 6.3.2.1 step 4), 6.3.7.1.11 step 4) and the like: so does every request and response of
+            // this server (SipConfig::asserted_identity). Clauses 6.3.7.1.15 and 24.3.5.1.1 steps 5) to 7): the 200 (OK)
+            // to a re-INVITE also supports "tdialog" and "norefersub".
+            const auto identity = "<" + cfg_.at("mcdata").at("service_uri").get<std::string>() + ">";
+            config.asserted_identity = identity;
+            config.invite_success_headers = {{"P-Asserted-Identity", identity}};
+            config.reinvite_success_headers = {{"P-Asserted-Identity", identity}, {"Supported", "tdialog, norefersub"}};
             return config;
           }(),
           {[this](const SipMessage &received) { return incoming(received); },
@@ -325,6 +333,7 @@ void DataServer::run() {
       [this](const SipTransmission &transmission, std::vector<BodyPart> parts) {
         return verify_incoming(transmission, std::move(parts));
       });
+  policy_start(); // TS 24.282 clause 4.13
   sip_.start();
   event("mcdata_server_started");
   while (!stopping) {
@@ -374,6 +383,10 @@ void DataServer::run() {
           event("seal_command_failed", {{"command", command}, {"reason", error.what()}});
         }
       }
+      // TS 24.282 clause 7.3.7: the operator has a served user's CSK updated.
+      else if (command.starts_with("csk-download ")) {
+        send_csk_download(command.substr(13));
+      }
       // Lab-only reactions and actions (lab_hooks.hpp): refused unless mcdata.lab_hooks is set.
       else if (command.starts_with("lab ")) {
         lab_command(command.substr(4));
@@ -393,6 +406,7 @@ void DataServer::run() {
     }
     tick();
   }
+  policy_stop();
   for (int index = 0; index < 20; index++) sip_.poll(std::chrono::milliseconds(10));
   sip_.stop();
 }

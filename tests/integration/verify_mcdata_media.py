@@ -37,6 +37,25 @@ ADHOC_TYPES = ('adhoc-group-sds-session', 'adhoc-group-fd-session')
 
 
 # ------------------------------------------------------------------------------
+def msrp_stream(stream):
+    """The MSRP bytes of one TCP stream, None for another: a stream of MSRP, or one under ICE (RFC 6544 clause 3: RFC 4571
+    frames, the STUN messages among them left out), empty when it carried connectivity checks only."""
+    if stream.startswith(b'MSRP ') or b'\r\nMSRP ' in stream[:4096]:
+        return stream
+    cookie = b'\x21\x12\xa4\x42'
+    if stream[6:10] != cookie:
+        return None
+    out, at = b'', 0
+    while at + 2 <= len(stream):
+        size = int.from_bytes(stream[at : at + 2], 'big')
+        frame = stream[at + 2 : at + 2 + size]
+        if frame[4:8] != cookie:
+            out += frame
+        at += 2 + size
+    return out
+
+
+# ------------------------------------------------------------------------------
 def msrp_frames(stream):
     """Yields the MSRP requests and responses of one TCP stream (RFC 4975 section 5)."""
     at = 0
@@ -116,8 +135,9 @@ def main():
     messages, seen, frames = [], set(), []
     # The MSRP connections use ephemeral ports, so every stream is read.
     for connection, stream in tcp_streams(args.capture, port=None):
-        if stream.startswith(b'MSRP ') or b'\r\nMSRP ' in stream[:4096]:
-            frames.extend(dict(frame, connection=connection) for frame in msrp_frames(stream))
+        media = msrp_stream(stream)
+        if media is not None:
+            frames.extend(dict(frame, connection=connection) for frame in msrp_frames(media))
             continue
         for head, body in sip_messages(stream):
             message = parse(head, body)
@@ -370,9 +390,9 @@ def main():
         bool(cancels) and any(response['status'] == 200 for message in cancels for response in answers(message)),
     )
     check(
-        'an unauthorised emergency upgrade is rejected with 403/112 (6.2.8.3.1.1)',
+        'an unauthorised emergency upgrade is rejected with 403/233 (9.2.4.4.7, 6.3.7.2.6)',
         any(
-            response['status'] == 403 and '"112 ' in header(response, 'warning')
+            response['status'] == 403 and '"233 ' in header(response, 'warning')
             for message in upgrades
             for response in answers(message)
         ),

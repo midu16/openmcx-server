@@ -228,6 +228,13 @@ int main() {
         "MCData: recipient scope without permission accepted");
   check(authorize_mcdata_emergency_private({{"emergency_private", true}, {"emergency_private_any", true}}, bob),
         "MCData: LocallyDetermined rejected");
+  // TS 24.282 clause 6.3.7.2.1: <One-to-One-EmergencyAlert>: any target, or the preconfigured one.
+  check(!authorize_mcdata_private_alert(nlohmann::json::object(), bob), "no MCData alert right");
+  check(authorize_mcdata_private_alert({{"emergency_alert", true}}, bob), "MCData alert, locally determined");
+  check(authorize_mcdata_private_alert({{"emergency_alert", true}, {"private_alert_recipients", {bob}}}, bob),
+        "MCData alert to the preconfigured user");
+  check(!authorize_mcdata_private_alert({{"emergency_alert", true}, {"private_alert_recipients", {"sip:x@y"}}}, bob),
+        "MCData alert to another than the preconfigured user");
   const nlohmann::json data_preconfigured = {{"emergency_private", true}, {"emergency_private_recipients", {bob}}};
   check(authorize_mcdata_emergency_private(data_preconfigured, bob), "MCData: UsePreConfigured recipient rejected");
   check(!authorize_mcdata_emergency_private(data_preconfigured, carol), "MCData: unlisted recipient accepted");

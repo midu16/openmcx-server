@@ -45,11 +45,24 @@ SipResponse DataServer::message_from(const SipMessage &sip_request, User &user) 
     if (auto handled = lab_group_cancel(user, alert_info)) return *handled;
     // TS 24.282 clauses 16.2A.2.1 and 16.2A.3: an ad hoc group emergency alert, its cancellation or the change of its
     // criteria (before <alert-ind>, which only the controlling function sets on it, clause 6.3.7.1.3).
-    if (alert_info.adhoc_alert) return adhoc_alert(sip_request, user, alert_info);
+    if (alert_info.adhoc_alert) {
+      // Clauses 16.2A.2.1 steps 4) to 12) and 16.2A.2.5 steps 4) to 14): passed on by a participating function.
+      if (auto relayed = relay_message(sip_request, user, alert_info, mcdata::MessageType{})) return *relayed;
+      return adhoc_alert(sip_request, user, alert_info);
+    }
     if (alert_info.alert) {
       if (!alert_info.calling_user.empty() && alert_info.calling_user != user.id)
         return reject(403, "", user.id, "emergency-alert");
-      if (auto relayed = relay_message(sip_request, user, alert_info, mcdata::MessageType{})) return *relayed;
+      // Clause 8.3.2.11 step 2) a): not of a client of the user, by a participating function too.
+      if (alert_info.client_id != user.client) return reject(403, "", user.id, "emergency-alert");
+      // Clause 16.2.2.1 steps 3) and 4): the implicit affiliation, up to N2.
+      std::optional<SipResponse> refused;
+      const bool begun = *alert_info.alert && begin_alert_affiliation(user, alert_info.request_uri, refused);
+      if (refused) return *refused;
+      if (auto relayed = relay_message(sip_request, user, alert_info, mcdata::MessageType{})) {
+        if (begun && !relayed->deferred) end_alert_affiliation(user.id, alert_info.request_uri, false);
+        return *relayed;
+      }
       return emergency_alert(sip_request, user, alert_info);
     }
   }
@@ -65,19 +78,26 @@ SipResponse DataServer::message_from(const SipMessage &sip_request, User &user) 
   // TS 24.282 clause 11.3.3.1: a request for the list of deferred group communications (DEFERRED DATA REQUEST).
   if (const auto *request = part(sip_request, mcdata::signalling_mime);
       request && !request->body.empty() &&
-      mcdata::message_type(request->body) == mcdata::MessageType::DeferredListRequest)
+      mcdata::message_type(request->body) == mcdata::MessageType::DeferredListRequest) {
+    // The deferred communications are kept where their notifications go, at the controlling function.
+    if (auto relayed = relay_message(sip_request, user, parsed_info.value_or(mcdata::Info{}),
+                                     mcdata::MessageType::DeferredListRequest))
+      return *relayed;
     return deferred_list(user);
+  }
   const bool file = accepts(sip_request, mcdata::fd_icsi);
   if (parsed_info) {
     // TS 24.282 clause 10.2.1.3.4: "SIP MESSAGE request for absolute URI discovery request".
     const auto &discovery = *parsed_info;
-    if (discovery.request_type == "msf-disc-req") return media_storage_discovery(user, discovery);
+    if (discovery.request_type == "msf-disc-req") 
+      return media_storage_discovery(sip_request, user, discovery);
     // TS 24.282 clause 21.3.3.2: control of the storage of communications.
     if (discovery.request_type == "store-comms-in-msgstore-ctrl-req")
       return msgstore_control(sip_request, user, discovery);
     // TS 24.282 clauses 22.4.2.2.2 and 22.4.2.3.2: binding (unbinding) of a functional alias with MCData groups.
     if (discovery.request_type == "fa-group-binding-req") return alias_binding(sip_request, user, discovery);
   }
+  // TS 24.282 6.3.1.1 p2: a SIP MESSAGE request that is none of the listed ones is refused.
   if (!file && !accepts(sip_request, mcdata::sds_icsi)) return reject(403, "", user.id, "message");
   const auto *signalling = part(sip_request, mcdata::signalling_mime);
   const auto *data = part(sip_request, mcdata::payload_mime);

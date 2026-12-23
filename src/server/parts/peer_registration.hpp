@@ -55,8 +55,8 @@ public:
   // served here (a final response above 299).
   virtual void registration_refused(const std::string &id, const std::string &group, bool deaffiliation) = 0;
   // TS 24.379 clause 9.2.2.2.7 (TS 24.281 clause 8.2.2.2.7): the server owning the group accepted (2xx) a served user's
-  // affiliation (affiliate) or de-affiliation to it: the user's group information entry takes the outcome. The MCData
-  // server keeps no such entries.
+  // affiliation (affiliate) or de-affiliation to it: the user's group information entry takes the outcome
+  // (TS 24.282 clause 8.3.2.7 likewise).
   virtual void registration_confirmed(const std::string & /*id*/, const std::string & /*group*/, bool /*affiliate*/) {}
   // Whether this server takes affiliations from its peers (it controls groups).
   [[nodiscard]] virtual bool registration_accepted() const = 0;

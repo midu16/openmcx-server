@@ -9,13 +9,20 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include "mcx/runtime.hpp"
 #include "parts/counters.hpp"
 #include "parts/task_queue.hpp"
 
+#include <unistd.h>
+
 #include <cassert>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 using namespace mcx;
 
 namespace {
@@ -54,10 +61,35 @@ void TaskQueueRunsOnce() {
   queue.run();
   assert(ran == 12 && queue.empty());
 }
+
+//------------------------------------------------------------------------------
+// Helper: a status that cannot be written is told once and ends nothing; the next one that can is told and written.
+void StatusWriteFailureIsTold() {
+  const auto directory = std::filesystem::temp_directory_path() / ("mcx-status-" + std::to_string(getpid()));
+  const Json cfg{{"status_file", (directory / "status.json").string()}};
+  std::ofstream(directory).put('x'); // a file where the directory should be
+  std::ostringstream lines;
+  auto *previous = std::cout.rdbuf(lines.rdbuf());
+  write_status(cfg, {{"ready", true}});
+  write_status(cfg, {{"ready", true}});
+  std::filesystem::remove(directory);
+  write_status(cfg, {{"ready", true}});
+  write_status(cfg, {{"ready", true}});
+  std::cout.rdbuf(previous);
+  const auto count = [text = lines.str()](std::string_view kind) {
+    unsigned found = 0;
+    for (auto at = text.find(kind); at != std::string::npos; at = text.find(kind, at + 1)) ++found;
+    return found;
+  };
+  assert(count("status_write_failed") == 1 && count("status_write_recovered") == 1);
+  assert(Json::parse(std::ifstream(directory / "status.json")).at("ready") == true);
+  std::filesystem::remove_all(directory);
+}
 } // namespace
 
 //------------------------------------------------------------------------------
 int main() {
+  StatusWriteFailureIsTold();
   CountersAsTheStatusShows();
   TaskQueueRunsOnce();
   std::cout << "runtime_parts: all checks passed\n";

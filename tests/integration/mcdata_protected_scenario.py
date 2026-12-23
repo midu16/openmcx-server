@@ -419,7 +419,7 @@ def main():
             ],
             40,
         )
-        path, digest = make_file('client-a', 'shared.bin', 1200)
+        path, digest = make_file('client-a', 'shared.bin', 700)  # within the group's 800 octets in a request
         texts.pop()  # the group file is uploaded in clear, as TS 24.282 clause 10.2.2.1 step 8b says
         command('client-a', f'fd-send mandatory group={group} {path}')
         wait(

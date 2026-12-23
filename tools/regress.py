@@ -864,11 +864,9 @@ LABS = [
         ['mcptt', 'protected'],
     ),
     # TS 33.180 clauses 9.2.1.2 and 9.2.1.4, annex E.6.10: with a two-minute KMS key period the CSKs expire at its end
-    # and are renewed before: by the server's key download with confidentiality protection (TS 24.379 and TS 24.281
-    # clause 7.3.7), by the client's renewed service authorisation with integrity protection only (clause 7.2.2 step
-    # 3); XML-protected MCPTT and MCVideo signalling goes on after the old CSKs' Expiry time. The MCData CSK is renewed
-    # by the client's service authorisation in both labs (TS 24.282 clause 7.2.2 step 3; no MCData key download), and
-    # MCData signalling and XML protection go on after the old CSKs' Expiry time.
+    # and are renewed before: by the server's key download with confidentiality protection (TS 24.379, TS 24.281
+    # and TS 24.282 clause 7.3.7), by the client's renewed service authorisation with integrity protection only (clause 7.2.2 step
+    # 3); XML-protected MCPTT, MCVideo and MCData signalling goes on after the old CSKs' Expiry time.
     lab(
         'csk-renewal',
         'single',
@@ -1042,13 +1040,13 @@ LABS = [
         ['mcdata', 'split'],
     ),
     # The same with protected MCData (CSKs towards the clients) and the protection between the MCData servers under
-    # their SPKs (TS 24.282 clauses 6.5 and 6.6.3.3; verify_mcdata_split.py --protected over TCP); without the media
-    # plane, which CSK-protected signalling keeps from split servers (docs/LIMITATIONS.md).
+    # their SPKs (TS 24.282 clauses 6.5 and 6.6.3.3; verify_mcdata_split.py --protected over TCP), the media plane included:
+    # the participating servers protect the signalling in MSRP again (TS 24.582 clause 10.3).
     lab(
         'mcdata-split-protected',
         'single',
         ['--private-call', '--mcdata', '--split-mcdata', '--msgstore'] + KEYS + ['--integrity-protection'],
-        ['mcdata_split_scenario'],
+        ['mcdata_split_scenario', 'mcdata_media_scenario'],
         ['mcdata', 'split', 'protected'],
         no_payload=True,
     ),

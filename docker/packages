@@ -42,7 +42,7 @@ build-cache) echo ccache ;;
 dev-openh264) echo "$openh264" ;;
 runtime) echo ca-certificates curl python3 ;;
 mcptt) echo "$server libsctp1 $diameter libopencore-amrwb0 libvo-amrwbenc0" ;;
-mcdata) echo "$server" ;;
+mcdata) echo "$server libsctp1 $diameter" ;;
 common) echo "$xml libssl3t64" ;;
 http-proxy) echo "$xml" ;;
 user-db) echo "libsctp1 $diameter" ;;

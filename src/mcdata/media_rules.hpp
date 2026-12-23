@@ -25,6 +25,15 @@ constexpr unsigned msrp_ok = 200;
 constexpr unsigned msrp_forbidden = 403;
 
 //------------------------------------------------------------------------------
+// Helper: the SDP among the parts, or empty.
+template <typename Parts>
+std::string sdp_text(const Parts &parts, const std::string &content_type, const std::string &body) {
+  for (const auto &part : parts)
+    if (part.content_type.starts_with("application/sdp")) return part.body;
+  return content_type.starts_with("application/sdp") ? body : std::string{};
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 7.3.3 steps 2 and 3 (clause 7.2.2 steps 3 and 4) with TS 33.180 clause 9.2.1.3: a service
 // authorisation (a SIP PUBLISH for poc-settings, or the client's REGISTER that a third-party REGISTER carries, clause
 // 7.3.2) with a CSK upload (an application/mikey body) is protected with the CSK it uploads. It is opened with that CSK
@@ -49,11 +58,40 @@ inline std::uint64_t tightest_limit(std::uint64_t first, std::uint64_t second) {
 
 //------------------------------------------------------------------------------
 // TS 24.582 clause 6.3.1.3 step 1 (TS 24.282 clause 11.1 step 3): a standalone one-to-one SDS over the media plane is
-// held to <max-data-size-sds-bytes> of the MCData service configuration document (TS 24.484); a one-to-one FD or SDS
+// held to <max-data-size-sds-bytes> of the MCData service configuration document (TS 24.484) and, clause 6.2.1.4.3
+// steps 1 and 2, to <MaxData1To1> of the originator's user profile; a one-to-one FD or SDS
 // session is not a standalone SDS and has no such limit on its SENDs (0: none).
-inline std::uint64_t one_to_one_sds_limit(bool file_request, bool session, std::uint64_t max_data_size_sds) {
-  return file_request || session ? 0 : max_data_size_sds;
+inline std::uint64_t one_to_one_sds_limit(bool file_request, bool session, std::uint64_t max_data_size_sds,
+                                          std::uint64_t max_data_1to1 = 0) {
+  if (file_request || session) return 0;
+  if (!max_data_size_sds || !max_data_1to1) return std::max(max_data_size_sds, max_data_1to1);
+  return std::min(max_data_size_sds, max_data_1to1);
 }
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 6.3.3 step 3): the final response to a request whose group document could not be retrieved: the
+// GMS's 4xx or 5xx status; 500 (Server Internal Error) for a status that says nothing to the client (no answer, an
+// authentication challenge to this server).
+inline int group_document_failure_status(long gms_status) {
+  return gms_status >= 400 && gms_status < 600 && gms_status != 401 && gms_status != 407 ? static_cast<int>(gms_status)
+                                                                                         : 500;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clauses 9.2.4.4.4 step 3D) and 10.2.5.4.4 step 3D): a group communication's INVITE with the
+// Resource-Priority of an emergency (a)) or imminent peril (b)) communication, but neither the indication nor the
+// group in that state, is refused.
+inline bool priority_without_state(std::string_view received, std::string_view emergency, std::string_view imminent,
+                                   bool emergency_ind, bool imminent_ind, bool group_emergency, bool group_imminent) {
+  if (received.empty()) return false;
+  if (received == emergency) return !emergency_ind && !group_emergency;
+  return received == imminent && !imminent_ind && !group_imminent;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 11.2: a file whose size is known and within the limit for automatic reception (0: none) is sent with
+// the Mandatory download IE.
+inline bool automatic_download(std::uint64_t size, std::uint64_t limit) { return size && limit && size <= limit; }
 
 //------------------------------------------------------------------------------
 // TS 24.582 clause 6.3.1.3 steps 1 to 4: the MSRP status of the SEND of a standalone SDS over the media plane: 403
@@ -160,6 +198,19 @@ inline GroupEmergencyRelay group_emergency_relay(bool state_emergency, bool immi
   return relay;
 }
 
+//------------------------------------------------------------------------------
+// Helper: the session key of an MCData session identity (DataServer::session_identity: ";mcdata-session=<key>"); empty
+// for another URI.
+inline std::string session_key_of(std::string_view uri) {
+  constexpr std::string_view tag = ";mcdata-session=";
+  const auto at = uri.find(tag);
+  if (at == std::string_view::npos) return {};
+  auto key = uri.substr(at + tag.size());
+  key = key.substr(0, key.find_first_of(";?>"));
+  return std::string(key);
+}
+
+//------------------------------------------------------------------------------
 // A re-INVITE inside an established MCData media plane session: a session refresh (RFC 4028 sections 9 and 10: the
 // refresher's re-INVITE, here without an MCData-Info body because it asks for no change, TS 24.282 clauses 6.2.7 and
 // 6.2.8.4 put one in every priority change) is answered 200 (OK) with the session as it is; with an MCData-Info body it

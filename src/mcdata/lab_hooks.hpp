@@ -81,7 +81,6 @@ public:
   //       (6.3.7.1.2), or (quiet) only the controlling function knows it;
   //   cancel-leg <MCData ID>  the server's unanswered invitation of that user is cancelled (CANCEL);
   //   file-unavailable <message ID|latest> <expired|deleted>  the stored file is gone: FD NETWORK NOTIFICATION (12.4.4);
-  //   csk-download <MCData ID>  a new CSK to that user (TS 24.282 clause 7.2.5, TS 33.180 clause 5.8);
   //   disarm              every armed reaction is dropped.
   Parsed command(std::string_view text) {
     Parsed parsed;
@@ -135,7 +134,7 @@ public:
         if (args[at] != "alert" && args[at] != "quiet") return refuse("unknown group-state option " + args[at]);
       parsed.kind = Parsed::Kind::action;
       return parsed;
-    } else if (parsed.verb == "cancel-leg" || parsed.verb == "csk-download") {
+    } else if (parsed.verb == "cancel-leg") {
       if (args.size() != 1) return refuse(parsed.verb + " <MCData ID>");
       parsed.kind = Parsed::Kind::action;
       return parsed;

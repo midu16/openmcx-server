@@ -4,11 +4,14 @@
 
 // MSRP (RFC 4975) as the MCData media plane uses it (TS 24.582): SEND requests carrying the MCData bodies of TS 24.282
 // clause 15, their responses, chunking and the connection binding of RFC 6135. Only the subset TS 24.582 needs is
-// here: SEND and REPORT, no relays (RFC 4976) and no CEMA (RFC 6714). The MCData client and the controlling function
-// are the MSRP endpoints (TS 24.582 clause 5.1.1), so a relay is never in the path in this deployment.
+// here: SEND and REPORT, no AUTH (RFC 4976) and no CEMA (RFC 6714). The MCData client and the controlling function are
+// the MSRP clients (TS 24.582 clause 5.1.1); a separate participating function is in the path between them: it passes
+// on what one endpoint receives through another (Callbacks::chunk, pass_chunk, pass_message).
 //
 // Specifications: TS 24.582 V19.0.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), RFC 4975, RFC 6135, RFC 2046.
 #pragma once
+
+#include "mcx/ice_tcp.hpp"
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -27,12 +30,17 @@ struct Uri {
   std::string host, session, transport = "tcp";
   std::uint16_t port = 0;
   bool secure = false; // "msrps"
-  // RFC 4975 section 6: writes the MSRP URI.
+  // RFC 4975 sections 5.1 and 8.2: the further URIs of an "a=path" or To-Path this one is the first of: the hops after a
+  // relay (TS 24.282 clause 9.2.3.3.1: the participating function's MSRP URI before the received one). In an endpoint's
+  // own URI: the hops before it, for its From-Path.
+  std::vector<Uri> beyond = {};
+  // RFC 4975 section 6: writes the MSRP URI, without the further ones.
   std::string text() const;
 };
 
 //------------------------------------------------------------------------------
-// RFC 4975 section 6: parses an msrp or msrps URI.
+// RFC 4975 section 6: parses an msrp or msrps URI, or the value of an "a=path" attribute with several of them separated
+// by spaces (section 8.2): the first, which is connected to, with the others in `beyond`.
 Uri parse_uri(std::string_view text);
 
 //------------------------------------------------------------------------------
@@ -104,6 +112,12 @@ struct SendForm {
 };
 
 //------------------------------------------------------------------------------
+// TS 24.582 clause 6.4.1 (RFC 2046 section 5.1.1): MCData bodies as the content of one SEND: a single one under its own
+// content type, several in a multipart/mixed body. Returns the content type and the body.
+std::pair<std::string, std::string> encode_parts(const std::vector<std::pair<std::string, std::string>> &parts,
+                                                 const SendForm &form = {});
+
+//------------------------------------------------------------------------------
 // RFC 6135 and TS 24.582 clause 6.1.1.2.1: one MSRP connection over TCP. The endpoint either listens (the "passive"
 // side of the SDP setup attribute) or connects (the "active" side), and drives its socket from the application's own
 // poll loop.
@@ -123,7 +137,14 @@ public:
     // SEND this endpoint issued (its status and comment): the message failed and `sent` does not follow for it. Unset:
     // every response counts as an answer for `sent`.
     std::function<void(unsigned, std::string_view)> refused;
+    // TS 24.582 clauses 6.2.1.4.3, 6.2.1.5.3, 6.2.2.4.3, 6.2.2.5.3, 7.2.4.3 and 7.2.5.3: an endpoint of a function that
+    // passes messages on: every SEND chunk with content, and every aborted one, as received, neither reassembled nor
+    // answered (respond() answers it, when the other side has); message, accept are not called. A binding SEND is
+    // answered here.
+    std::function<void(const Message &)> chunk;
   };
+  // The answer to a chunk or message passed on: the status and comment of the response.
+  using Answered = std::function<void(unsigned, const std::string &)>;
 
   Endpoint();
   ~Endpoint();
@@ -139,6 +160,18 @@ public:
   void send(const std::string &content_type, const std::string &body, const SendForm &form = {});
   // TS 24.582 clauses 6.1.1.2.4 and 6.4.1: sends the two MCData bodies as one multipart/mixed body.
   void send_parts(const std::vector<std::pair<std::string, std::string>> &parts, const SendForm &form = {});
+  // RFC 4975 section 7.2: the response to a SEND chunk that was given to Callbacks::chunk.
+  void respond(const Message &chunk, unsigned status, const std::string &comment);
+  // RFC 4975 section 7.1.2: the success REPORT for a whole message of that size, if its sender asked for one.
+  void report_success(const Message &message, std::uint64_t size);
+  // One SEND chunk received on another endpoint goes on: its Message-ID, Byte-Range, content and continuation flag
+  // unchanged, this endpoint before the hops of its From-Path (RFC 4976 section 5.1 for the paths), a transaction of its
+  // own. answered: the response, or the failure of an earlier chunk of the same message.
+  void pass_chunk(const Message &chunk, Answered answered);
+  // A whole message received on another endpoint goes on with its Message-ID and From-Path but the content of `message`,
+  // chunked anew. answered: 200 once every chunk is answered so, else the first other status.
+  void pass_message(const Message &message, Answered answered);
+  std::size_t queued() const; // the SEND chunks not yet answered, sent or waiting
   void poll(); // accepts, reads and writes without blocking
   void close();
   // TS 24.582 clause 12: a listening endpoint that keeps listening when its connection ends (the peer closed it or it
@@ -147,6 +180,13 @@ public:
   void keep_listening();
   // Replaces the callbacks given to listen() or connect(): the communication now using the endpoint.
   void set_callbacks(Callbacks callbacks);
+  // RFC 6544: the connections of this endpoint, accepted or opened from now on, run under ICE (mcx/ice_tcp.hpp): the
+  // checks come first, then TLS and MSRP. `selected`: told once per connection, when its pair is selected.
+  void use_ice(IceTcpConfig config, std::function<void()> selected = {});
+  // RFC 8445 with TS 24.282 clause 18.3.2.2 step 12): evaluates the peer's candidate: connects to it and runs the checks,
+  // and nothing else; `done` gets an empty reason when the pair is selected. The connection is then closed.
+  void check_candidate(const std::string &address, std::uint16_t port, const IceTcpConfig &config,
+                       std::function<void(const std::string &)> done);
   // RFC 4975 sections 5.4 and 7.3 with RFC 6135 section 4 (TS 24.582 clauses 6.1.1.2.1 2.b, 6.1.1.3.1 2., 6.1.2.2.1
   // 2.b, 7.1.2.1 2)b)): a listening endpoint whose peer is known from the SDP (its "a=path") takes a connection only
   // when the first request on it is a SEND whose To-Path names this endpoint's session and whose From-Path names the

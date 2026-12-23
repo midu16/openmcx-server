@@ -111,7 +111,8 @@ private:
 };
 
 //------------------------------------------------------------------------------
-// Helper: replaces the status file atomically with the status JSON.
+// Helper: replaces the status file atomically with the status JSON; a failure is an event (status_write_failed), never
+// an exception.
 void write_status(const Json &cfg, const Json &status);
 
 //------------------------------------------------------------------------------

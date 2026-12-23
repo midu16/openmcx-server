@@ -16,11 +16,13 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <ctime>
 #include <deque>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 using namespace mcx;
 
 namespace {
@@ -76,7 +78,10 @@ public:
     return found != groups.end() && std::find(found->second.begin(), found->second.end(), id) != found->second.end();
   }
 
-  std::vector<std::string> location_alias_users(const std::string & /*alias*/) override { return {}; }
+  void location_alias_users(const std::string & /*alias*/,
+                            std::function<void(const std::vector<std::string> &)> then) override {
+    then({});
+  }
 
   std::string controller; // a participating function only: its controlling function (location_controller)
   [[nodiscard]] std::string location_controller() const override { return controller; }
@@ -372,6 +377,47 @@ void Clause_13_2_3_3_PeerRequest(bool mcdata) {
   assert(fixture.host.sent.size() == 1 && fixture.host.sent.front().uri == "sip:server@other.org");
   assert(header(fixture.host.sent.front(), "P-Asserted-Identity") == "<sip:server@example.com>");
   assert(events.last(fixture.event("location_report_sent")).at("via") == "remote-peer");
+  // The report: the request's ID, the location stored and the user it is of.
+  // TS 24.282 17.2.3.3 p1 4)v)A), 4)v)B), 4)v)C), 4)v)D), 4)v)E).
+  const auto &report = fixture.host.sent.front();
+  assert(report.uri == "sip:server@other.org");
+  const auto body = report.type == fixture.profile.location_mime
+                        ? report.body
+                        : part_of(parse_body_parts(report.type, report.body), fixture.profile.location_mime)->body;
+  assert(body.find("r3") != std::string::npos && body.find("CurrentLocation") != std::string::npos &&
+         body.find("sip:bob@mcx.example") != std::string::npos);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 17.2.3.3 step 4) iv) (TS 24.379 clause 13.2.3.3): a peer's request whose <LocationFilter> keeps the
+// report back is answered 200 (OK) and nothing is sent.
+void Clause_13_2_3_3_PeerRequestFiltered(bool mcdata) {
+  // TS 24.282 17.2.3.3 p1 4)iv), 4)iv)A): <AreaIn> "true", the client outside the area.
+  Fixture fixture(mcdata);
+  EventLog events;
+  fixture.bob_reports(48.85, 2.35);
+  const auto answered = fixture.service.from_peer(
+      Fixture::message("sip:server@other.org",
+                       {{fixture.profile.info_mime, Json({{"calling", "sip:dave@other.org"}}).dump()},
+                        {resource_lists_mime, resource_list_xml({"sip:bob@mcx.example"})},
+                        fixture.location(location::Request{"r5", false, location::Filter{"zone", true}})}),
+      "remote-peer");
+  assert(answered && answered->status_code == 200);
+  fixture.host.run();
+  assert(fixture.host.sent.empty());
+  assert(events.last(fixture.event("location_filtered")).at("area") == "zone");
+  // TS 24.282 17.2.3.3 p1 4)iii): a stored location that is too old: the client is asked for a new one.
+  fixture.host.settings["max_age_ms"] = 0;
+  std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  fixture.service.from_peer(
+      Fixture::message("sip:server@other.org",
+                       {{fixture.profile.info_mime, Json({{"calling", "sip:dave@other.org"}}).dump()},
+                        {resource_lists_mime, resource_list_xml({"sip:bob@mcx.example"})},
+                        fixture.location(location::Request{"r6", false, std::nullopt})}),
+      "remote-peer");
+  fixture.host.run();
+  assert(fixture.host.sent.size() == 1 && fixture.host.sent.front().uri == "sip:bob@example.com");
+  assert(events.last(fixture.event("location_requested")).at("user_id") == "sip:bob@mcx.example");
 }
 
 //------------------------------------------------------------------------------
@@ -453,6 +499,7 @@ void Clause_13_2_3_2_LocationFilter(bool mcdata) {
 //------------------------------------------------------------------------------
 // TS 24.379 clause 13.2.4.1 steps 2 and 3 with clause 6.3.2.4.1 (TS 24.282 clause 6.3.7.1.6): an entry into an
 // emergency alert area is notified with the service information alone, recorded when the client answers 200.
+// TS 24.282 6.3.7.1.6 p3 1): the entry recorded.
 void Clause_6_3_2_4_1_AlertAreaNotice(bool mcdata) {
   Fixture fixture(mcdata);
   fixture.host.settings["emergency_alert_areas"] = {{"zone", {{"polygon", {{48.0, 2.0}, {49.0, 2.0}, {49.0, 3.0}}}}}};
@@ -471,6 +518,31 @@ void Clause_6_3_2_4_1_AlertAreaNotice(bool mcdata) {
   fixture.host.run();
   assert(events.last(fixture.event("location_area_notified")).at("area") == "alert:zone");
   assert(fixture.service.status().at("users").at("sip:bob@mcx.example").at("areas").at("alert:zone") == true);
+}
+
+//------------------------------------------------------------------------------
+// TS 24.379 clauses 6.3.2.4.1 and 6.3.2.4.2: the answered notices of an exit from an emergency alert area and of an
+// entry into and an exit from a group geographic area are recorded.
+// TS 24.282 6.3.7.1.6 p3 2), TS 24.282 6.3.7.1.7 p3 1), 2).
+void Clause_6_3_2_4_2_AreaExitAndGroupArea(bool mcdata) {
+  Fixture fixture(mcdata);
+  const Json polygon = {{"polygon", {{48.0, 2.0}, {49.0, 2.0}, {49.0, 3.0}}}};
+  fixture.host.settings["emergency_alert_areas"] = {{"zone", polygon}};
+  fixture.host.settings["group_areas"] = {{"sip:team@mcx.example", polygon}};
+  fixture.host.groups["sip:team@mcx.example"] = {"sip:bob@mcx.example"};
+  const auto recorded = [&](double latitude, double longitude) {
+    const auto before = fixture.host.sent.size();
+    fixture.bob_reports(latitude, longitude);
+    SipResponse ok;
+    ok.status_code = 200;
+    for (auto at = before; at < fixture.host.sent.size(); ++at) fixture.host.sent[at].handler(ok);
+    fixture.host.run();
+    return fixture.service.status().at("users").at("sip:bob@mcx.example").at("areas");
+  };
+  auto areas = recorded(48.9, 2.5);
+  assert(areas.at("alert:zone") == true && areas.at("group:sip:team@mcx.example") == true);
+  areas = recorded(10.0, 10.0);
+  assert(areas.at("alert:zone") == false && areas.at("group:sip:team@mcx.example") == false);
 }
 
 //------------------------------------------------------------------------------
@@ -513,8 +585,10 @@ int main() {
     Clause_13_2_3_2_Refusals(mcdata);
     Clause_13_2_4_2_ForwardAndRelay(mcdata);
     Clause_13_2_3_3_PeerRequest(mcdata);
+    Clause_13_2_3_3_PeerRequestFiltered(mcdata);
     Clause_13_2_3_2_LocationFilter(mcdata);
     Clause_6_3_2_4_1_AlertAreaNotice(mcdata);
+    Clause_6_3_2_4_2_AreaExitAndGroupArea(mcdata);
     Clause_13_2_5_RequestsRemoved(mcdata);
     Clause_13_2_3_1_RequestToClientExpires(mcdata);
     Clause_18_2_2A_ConfigurationThroughController(mcdata);

@@ -64,9 +64,10 @@ def tcp_streams(path, port=5060):
 
 
 # ------------------------------------------------------------------------------
-def timed_messages(path, port=5060, parser=None):
+def timed_messages(path, port=5060, parser=None, errors='replace'):
     """The SIP messages of a capture, parsed (by parser, parse by default), each with the capture time of the
-    segment it starts in ('time'), in time order: the order across TCP connections that the order checks need."""
+    segment it starts in ('time'), in time order: the order across TCP connections that the order checks need.
+    errors 'surrogateescape': the bodies keep octets that are no text (a sealed payload)."""
     raw = Path(path).read_bytes()
     endian = '<' if raw[:4] in (b'\xd4\xc3\xb2\xa1', b'\x4d\x3c\xb2\xa1') else '>'
     nano = raw[:4] in (b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d')
@@ -97,7 +98,7 @@ def timed_messages(path, port=5060, parser=None):
             starts.append((len(stream), stamp))
             stream += payload
         at = 0
-        for head, body in sip_messages(stream):
+        for head, body in sip_messages(stream, errors):
             # The search goes on after the message found: messages that begin alike (responses with the same Via)
             # would otherwise all be found at the first of them, and take its time.
             begin = stream.find(head.encode('utf-8', 'replace')[:40], at)
@@ -111,7 +112,7 @@ def timed_messages(path, port=5060, parser=None):
 
 
 # ------------------------------------------------------------------------------
-def sip_messages(stream):
+def sip_messages(stream, errors='replace'):
     """Yield (head, body) of every SIP message in a TCP stream, the body cut by Content-Length."""
     offset = 0
     while True:
@@ -125,7 +126,7 @@ def sip_messages(stream):
         head = stream[begin:end_head].decode('utf-8', 'replace')
         length = re.search(r'(?im)^(?:content-length|l)\s*:\s*(\d+)', head)
         body_end = end_head + 4 + (int(length.group(1)) if length else 0)
-        yield head, stream[end_head + 4 : body_end].decode('utf-8', 'replace')
+        yield head, stream[end_head + 4 : body_end].decode('utf-8', errors)
         offset = body_end
 
 

@@ -296,7 +296,11 @@ std::string SipEngine::Impl::create_invite(std::string_view request_uri, const M
   dialog->local_cseq = initial_cseq();
   dialog->sips = sips_target(request_uri);
   const auto override_contact = get_header(headers, "Contact");
-  dialog->contact = override_contact.empty() ? contact_uri() + config.media_feature_tags : std::string(override_contact);
+  // Only parameters (";+g.3gpp..."): this endpoint's own URI with them, in place of the service's tags.
+  dialog->contact = override_contact.empty()             ? contact_uri() + config.media_feature_tags
+                    : override_contact.starts_with(';') ? "<" + sip_detail::contact_target(config) + ">" +
+                                                              std::string(override_contact)
+                                                        : std::string(override_contact);
   if (dialog->sips) {
     const auto at = dialog->contact.starts_with('<') ? 1U : 0U;
     if (dialog->contact.compare(at, 4, "sip:") == 0) dialog->contact.insert(at + 3, "s");
@@ -1370,8 +1374,7 @@ void SipEngine::Impl::receive_in_dialog(const resip::SipMessage &message) {
     send_dialog_response(dialog, message, ok, extra);
     return;
   }
-  // INFO, MESSAGE, NOTIFY, SUBSCRIBE and the others: as outside a dialog (the application's response, deferrable but
-  // for a SUBSCRIBE refresh).
+  // INFO, MESSAGE, NOTIFY, SUBSCRIBE and the others: as outside a dialog (the application's response, deferrable).
   SipMessage request = message_from(message);
   request.transaction_id = std::to_string(++next_transaction);
   // A final response the application gives while still handling the request (SipEngine::respond on this transaction,
@@ -1387,7 +1390,6 @@ void SipEngine::Impl::receive_in_dialog(const resip::SipMessage &message) {
   }
   answering_transaction.clear();
   if (response.deferred) {
-    if (method == resip::SUBSCRIBE) throw std::invalid_argument("an in-dialog SUBSCRIBE cannot be deferred");
     deferred[request.transaction_id] = std::make_unique<resip::SipMessage>(message);
     if (auto answer = std::exchange(early_answer, std::nullopt)) respond_deferred(request.transaction_id, *answer);
     return;

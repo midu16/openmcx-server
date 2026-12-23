@@ -38,6 +38,10 @@ SipResponse DataServer::incoming(const SipMessage &request) {
   // (split.cpp).
   if (const auto peer = peer_of(request); !peer.empty()) try {
       return peer_request(request, peer);
+    } catch (const GroupDocumentUnavailable &error) {
+      // TS 24.282 clause 6.3.3 step 3), as in dispatch.
+      event("mcdata_group_document_unavailable", {{"method", request.method}, {"peer", peer}, {"reason", error.what()}});
+      return reject(group_document_failure_status(error.status), "114 unable to retrieve group document", {}, "group");
     } catch (const std::exception &error) {
       event("mcdata_request_rejected", {{"method", request.method}, {"peer", peer}, {"reason", error.what()}});
       SipResponse response;
@@ -77,10 +81,19 @@ SipResponse DataServer::incoming(const SipMessage &request) {
 // be opened is refused (403, with warning 140 for XML that cannot be decrypted). A service authorisation that uploads
 // a CSK is left as it is too: it is opened with the CSK it uploads (authorise_csk, TS 24.282 clause 7.3.3 steps 2 and
 // 3), not with the CSK of an earlier binding of the identity (a client that restarted without logging off).
+// Before that, TS 24.282 clause 7.3.1A steps 3) a) of its second and third lists: a service authorisation or settings
+// PUBLISH with only one of the access token (the request URI) and the client ID encrypted is refused, 403 with warning
+// 140 (clause 7.3.3 step 3, clause 7.3.4 step 3).
 std::optional<SipResponse> DataServer::open_signalling(const std::string &sip, SipMessage &message) {
+  if (const auto *info = part(message, mcdata::info_mime);
+      message.method == "PUBLISH" && get_header(message.headers, "Event") == "poc-settings" && info &&
+      xmlsec::is_protected(info->body) && xmlsec::partly_protected_pair(info->body, "mcdata")) {
+    ++xml_refused_;
+    return reject(403, "140 unable to decrypt XML content", sip, "partly protected");
+  }
   const auto found = users_.find(sip);
   const auto *key = found != users_.end() ? signalling_key(found->first) : nullptr;
-  const auto xml = found != users_.end() ? xml_key(found->first) : std::nullopt;
+  const auto xml = found != users_.end() ? receiving_xml_key(found->first) : std::nullopt;
   if (!key && !xml) return std::nullopt;
   try {
     const bool whole = message.parts.empty();
@@ -141,6 +154,7 @@ SipResponse DataServer::dispatch(const SipMessage &request) {
     }
     // TS 24.282 clause 22.2.2.2.7: the NOTIFY of the server owning an alias, on this serving server's subscription.
     if (request.method == "NOTIFY" && alias_upstream_.contains(request.dialog_id)) return owner_alias_notify(request);
+    if (request.method == "NOTIFY" && alias_queries_.contains(request.dialog_id)) return alias_query_notified(request);
     // TS 24.282 clause 8.3.2.10: a NOTIFY on a subscription to another user's affiliation status forwarded from here.
     if (request.method == "NOTIFY")
       if (const auto relay = subscription_relays_.find(request.dialog_id);
@@ -185,19 +199,29 @@ SipResponse DataServer::dispatch(const SipMessage &request) {
       // TS 24.282 clause 7.3.6.1: subscription to the user's service settings, new or in its dialog.
       if (event_name == poc_settings_event) return settings_subscribe(request, *user);
       // TS 24.282 clauses 25.3 and 25.4.1: the conference event package of an MCData group session.
-      if (event_name == "conference") return conference_subscribe(request, *user);
+      // In the dialog of a subscription passed on to another server: it goes on too.
+      if (const auto relay = subscription_relays_.find(request.dialog_id);
+          relay != subscription_relays_.end() && relay->second->downstream_dialog == request.dialog_id &&
+          relay->second->originator == user->id)
+        return relayed_affiliation_resubscribe(request, relay->second);
+      if (event_name == "conference")
+        return participating_only() ? relay_group_subscribe(request, *user, "conference")
+                                    : conference_subscribe(request, *user);
       if (event_name != "presence") {
         response.status_code = 489;
         return response;
       }
-      // TS 24.282 clause 22.2.2.2.4: a subscription to the user's functional alias status (<request-type>
-      // "functional-alias-status-determination"), initial or in its dialog.
-      if (alias_subscriptions_.contains(request.dialog_id)) return alias_status_subscribe(request, *user);
+      // TS 24.282 clauses 22.2.2.2.4, 22.2.2.2.9 and 22.2.2.2.10: a subscription to the functional alias status of a user or
+      // to the users of an alias (told by its <request-type>), initial or in its dialog.
+      if (alias_subscriptions_.contains(request.dialog_id)) return alias_status_subscribe(request, user->id, {});
       if (const auto *info_part = part(request, mcdata::info_mime); info_part && request.request_uri == service_uri_)
-        if (mcdata::parse_info(info_part->body).request_type == "functional-alias-status-determination")
-          return alias_status_subscribe(request, *user);
+        if (const auto type = mcdata::parse_info(info_part->body).request_type;
+            type == alias_status_request || type == alias_users_request)
+          return alias_status_subscribe(request, user->id, {});
       // TS 24.282 clause 8.3.3.9: a subscription to group dynamic data, initial or in its dialog.
-      if (is_gdd_subscribe(request)) return gdd_subscribe(request, *user);
+      if (is_gdd_subscribe(request))
+        return participating_only() ? relay_group_subscribe(request, *user, "presence")
+                                    : gdd_subscribe(request, *user);
       // An initial SUBSCRIBE targets the PSI; an in-dialog one the server's contact.
       if (request.request_uri != service_uri_ && request.dialog_id != user->subscription &&
           !other_affiliation_subscriptions_.find(request.dialog_id) &&
@@ -217,6 +241,10 @@ SipResponse DataServer::dispatch(const SipMessage &request) {
     }
     response.status_code = 405;
     return response;
+  } catch (const GroupDocumentUnavailable &error) {
+    // TS 24.282 clause 6.3.3 step 3).
+    event("mcdata_group_document_unavailable", {{"method", request.method}, {"reason", error.what()}});
+    return reject(group_document_failure_status(error.status), "114 unable to retrieve group document", {}, "group");
   } catch (const std::exception &error) {
     event("mcdata_request_rejected", {{"method", request.method}, {"reason", error.what()}});
     response.status_code = 400;

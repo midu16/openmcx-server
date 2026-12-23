@@ -15,7 +15,8 @@ namespace mcx {
 //------------------------------------------------------------------------------
 // TS 24.282 clause 6.3.7.1.2 with clause 6.3.7.1.3 or clause 6.3.7.1.5: an emergency alert notification or
 // receipt to one MCData user, with the MCData ICSI.
-void DataServer::alert_message(const User &target, mcdata::Info info, const std::string &location) {
+void DataServer::alert_message(const User &target, mcdata::Info info, const std::string &location,
+                               std::function<void(const SipResponse &)> answered) {
   info.request_uri = target.id;
   std::vector<BodyPart> parts{{mcdata::info_mime, mcdata::info_xml(info)}};
   if (!location.empty()) parts.push_back({mcdata::location_mime, location});
@@ -23,9 +24,17 @@ void DataServer::alert_message(const User &target, mcdata::Info info, const std:
     parts = seal_for(target.sip, std::move(parts));
   } catch (const CskExpired &error) {
     // TS 33.180 annex E.6.10: the recipient's CSK may no longer be used: this message is not sent (never in the clear).
-    return csk_expired_not_sent(target.id, "alert", error);
+    csk_expired_not_sent(target.id, "alert", error);
+    if (answered) {
+      SipResponse none;
+      none.status_code = 480;
+      answered(none);
+    }
+    return;
   }
   const auto boundary = "mcdata-" + random_id();
+  // TS 24.282 16.2.2.3 p1 4), 4)a), 4)b), 5), p2; TS 24.282 16.2A.2.2 p2 5), 6), p3; TS 24.282 16.2A.2.3 p1 4), 4)a),
+  // 4)b), 5), p2: the MESSAGE to the client, its public user identity as Request-URI, with the contact preferences.
   sip_.request("MESSAGE", request_target(target),
                parts.size() == 1 ? std::string(mcdata::info_mime) : "multipart/mixed; boundary=" + boundary,
                parts.size() == 1 ? parts.front().body : multipart_body(parts, boundary),
@@ -33,9 +42,10 @@ void DataServer::alert_message(const User &target, mcdata::Info info, const std:
                                         {"Accept-Contact",
                                          "*;+g.3gpp.icsi-ref=\"" + url_encode(mcdata::icsi) + "\";require;explicit"},
                                         {"P-Asserted-Service", std::string(mcdata::icsi)}}),
-               [this, id = target.id](const SipResponse &response) {
-                 if (response.status_code >= 200)
-                   event("mcdata_alert_delivery_result", {{"user_id", id}, {"status", response.status_code}});
+               [this, id = target.id, answered](const SipResponse &response) {
+                 if (response.status_code < 200) return;
+                 event("mcdata_alert_delivery_result", {{"user_id", id}, {"status", response.status_code}});
+                 if (answered) answered(response);
                });
 }
 
@@ -79,16 +89,17 @@ void DataServer::late_alerts(const User &user, const std::string &group) {
 
 //------------------------------------------------------------------------------
 // TS 24.282 clauses 16.2.2.1, 16.2.3.1 and 16.2.3.2: emergency alert origination and cancellation at the
-// combined participating (clause 16.2.2.1) and controlling (clauses 16.2.3.1 and 16.2.3.2) function. The in-progress
-// emergency group state needs MCData emergency group communications, which
-// are INVITE based and not implemented, so <emergency-ind> is not acted on.
+// combined participating (clause 16.2.2.1) and controlling (clauses 16.2.3.1 and 16.2.3.2) function. A cancellation
+// with <emergency-ind> "false" also ends the group's in-progress emergency state (alert_cancel_decision).
 SipResponse DataServer::emergency_alert(const SipMessage &request, User &user, mcdata::Info info) {
   SipResponse response;
   const auto group = info.request_uri;
-  const auto answer = [&](int status, const std::string &warning, bool alert_state) {
+  const auto answer = [&](int status, const std::string &warning, bool alert_state,
+                          std::optional<bool> emergency_state = std::nullopt) {
     auto rejected = reject(status, warning, user.id, *info.alert ? "emergency-alert" : "emergency-alert-cancel");
     mcdata::Info state;
     state.alert = alert_state; // TS 24.282 clause 16.2.3.1 step 4a-i, clause 16.2.3.2 step 1a-i
+    state.emergency = emergency_state; // clause 16.2.3.2 step 1a-ii
     rejected.content_type = mcdata::info_mime;
     rejected.body = mcdata::info_xml(state);
     return rejected;
@@ -105,12 +116,19 @@ SipResponse DataServer::emergency_alert(const SipMessage &request, User &user, m
   }
   const auto document = group_document(group);
   if (!document)
-    return reject(404, "163 the group identity indicated in the request does not exist", user.id, "emergency-alert");
+    return reject(404, unknown_group(group), user.id, "emergency-alert");
   const auto settings = document->value("mcdata", Json::object());
   if (!*info.alert) {
-    // TS 24.282 clause 6.3.7.2.2: cancellation of the sender's own alert, or with <originated-by> another user's.
-    if (!policy.value("alert_cancel", false)) return answer(403, "", true);
-    emergency_alert_cancelled(user, info, group, settings);
+    // TS 24.282 clauses 6.3.7.2.2 and 6.3.7.2.3: cancellation of the sender's own alert, or with <originated-by>
+    // another user's, and with <emergency-ind> "false" of the group's in-progress emergency state.
+    const auto state = group_priority_.find(group);
+    const auto decision =
+        alert_cancel_decision(info.emergency, policy.value("alert_cancel", false),
+                              priority_authorised(user.id, group, true, false),
+                              state != group_priority_.end() && state->second.emergency);
+    if (decision.refused) return answer(403, "", true, decision.emergency);
+    if (decision.cancels_emergency) emergency_cancelled_by_message(user, info, group, decision);
+    emergency_alert_cancelled(user, info, group, settings, decision);
     response.status_code = 200;
     return response;
   }
@@ -126,10 +144,22 @@ SipResponse DataServer::emergency_alert(const SipMessage &request, User &user, m
 
   // TS 24.282 clause 16.2.3.1 step 4b-i: implicit affiliation of an eligible (member) user (clauses 8.3.3.6
   // and 8.3.3.7).
+  // TS 24.282 8.3.2.12 p2 1), 2), 3), 4)a), 4)b), 5)a), 5)b), 6), 7)a), 7)b), 7)b)i), 11): the sender's record, its
+  // group added to those it has.
+  // TS 24.282 8.3.3.7 p2 1), 2), 3)a), 3)b), 4)a), 4)b), 4)c), 4)c)i), 4)c)ii), 4)d)i), 4)d)ii): the group's user
+  // entry is the same record, with its client ID and the end of its service authorisation.
+  // The location body is read before anything changes: a bounded, well-formed Emergency report.
+  std::string location;
+  if (const auto *body = part(request, mcdata::location_mime)) {
+    (void)parse_emergency_location(body->body);
+    location = body->body;
+  }
   if (!affiliated(user.id, group)) {
     if (!listed(settings.value("members", Json::array()), user.id))
       return reject(403, "120 user is not affiliated to this group", user.id, "emergency-alert");
-    user.groups.insert(group);
+    auto groups = user.groups;
+    groups.insert(group);
+    set_groups(user, groups, {});
     event("mcdata_implicitly_affiliated", {{"user_id", user.id}, {"group_id", group}});
     schedule_notify(user);
   }
@@ -137,10 +167,7 @@ SipResponse DataServer::emergency_alert(const SipMessage &request, User &user, m
   alert.organization = policy.value("organization", std::string{});
   if (!info.functional_alias.empty() && alias_active(info.functional_alias, user.id))
     alert.functional_alias = info.functional_alias;
-  if (const auto *location = part(request, mcdata::location_mime)) {
-    (void)parse_emergency_location(location->body); // bounded, well-formed Emergency report
-    alert.location = location->body;
-  }
+  alert.location = location;
   emergency_alerts_[group][user.id] = alert;
 
   // TS 24.282 clause 16.2.3.1 step 4b-ii: every other affiliated member is notified (clauses 6.3.7.1.2 and
@@ -172,17 +199,19 @@ SipResponse DataServer::emergency_alert(const SipMessage &request, User &user, m
 //------------------------------------------------------------------------------
 // TS 24.282 clause 16.2.3.2 steps 2c and 2g to 2i: an authorised cancellation of the sender's own emergency alert,
 // or with <originated-by> another user's (clause 6.3.7.2.2): the alert state ends, every other affiliated member
-// is told and the receipt is scheduled.
+// is told and the receipt is scheduled. Where the request ended the group's in-progress emergency state too
+// (emergency_cancelled_by_message), the members were told of both there (steps 1b-iii, 1b-iv and 2d) and only the
+// receipt is left; with only that state ended (step 1b), the receipt says <alert-ind> "true" (step 1b-viii).
 void DataServer::emergency_alert_cancelled(const User &user, const mcdata::Info &info, const std::string &group,
-                                           const Json &settings) {
+                                           const Json &settings, const AlertCancelDecision &decision) {
   const auto originator = info.originated_by.empty() ? user.id : info.originated_by;
-  if (auto found = emergency_alerts_.find(group); found != emergency_alerts_.end()) {
+  if (auto found = emergency_alerts_.find(group); decision.cancels_alert && found != emergency_alerts_.end()) {
     found->second.erase(originator);
     if (found->second.empty()) emergency_alerts_.erase(found);
   }
   // TS 24.282 clause 16.2.3.2 step 2c: every other affiliated member is told, including the originator
   // of a cancelled third-party alert.
-  if (settings.is_object())
+  if (settings.is_object() && !decision.cancels_emergency)
     for (const auto &member : settings.value("members", Json::array()))
       if (member.is_string() && member.get<std::string>() != user.id && affiliated(member, group)) {
         mcdata::Info notice;
@@ -194,11 +223,45 @@ void DataServer::emergency_alert_cancelled(const User &user, const mcdata::Info 
       }
   mcdata::Info receipt; // TS 24.282 clause 16.2.3.2 steps 2g to 2i
   receipt.calling_group = group;
-  receipt.alert = false;
+  receipt.alert = !decision.cancels_alert;
   receipt.alert_received = true;
+  receipt.emergency = decision.emergency; // steps 1b-viii-C and 2j
   receipt.client_id = user.client;
   schedule_receipt(user, receipt);
-  event("mcdata_emergency_alert_cancelled", {{"user_id", user.id}, {"group_id", group}, {"originator", originator}});
+  event(decision.cancels_alert ? "mcdata_emergency_alert_cancelled" : "mcdata_emergency_alert_cancel_refused",
+        {{"user_id", user.id}, {"group_id", group}, {"originator", originator}});
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 16.2.3.2 steps 1b-i to 1b-iv and 2d: an authorised emergency alert cancellation with <emergency-ind>
+// "false" ends the group's in-progress emergency state: the affiliated members that joined a communication of the group
+// get a re-INVITE (clause 6.3.7.1.1 step 4), the others a SIP MESSAGE (clause 6.3.7.1.2) with <emergency-ind> "false"
+// and, for a cancelled alert, <alert-ind> "false" and the <originated-by> received.
+void DataServer::emergency_cancelled_by_message(const User &user, const mcdata::Info &info, const std::string &group,
+                                                const AlertCancelDecision &decision) {
+  auto &state = group_priority_.at(group);
+  state.emergency = false;
+  const bool imminent = state.imminent;
+  if (!imminent) group_priority_.erase(group);
+  GroupEmergencyRelay relay = group_emergency_relay(false, false, false, false, true, decision.cancels_alert);
+  std::vector<std::string> participants;
+  for (const auto &[dialog, leg] : media_) {
+    if (leg->group != group || leg->adhoc || !(leg->session || leg->file)) continue;
+    leg->emergency = false;
+    leg->imminent = imminent;
+    participants.push_back(leg->owner);
+    if (leg->owner == user.id) continue;
+    priority_reinvite(dialog, *leg, user.id, false, imminent, relay, {},
+                      relay.originated_by ? info.originated_by : std::string{}, {});
+  }
+  notify_in_progress_state(group, user.id, participants, false, imminent, {},
+                           decision.cancels_alert ? std::optional<bool>(false) : std::nullopt, info.originated_by);
+  count("media_group_emergency_cancelled");
+  event("mcdata_group_priority", {{"user_id", user.id},
+                                  {"group_id", group},
+                                  {"emergency", false},
+                                  {"imminent", imminent},
+                                  {"by", "alert cancellation"}});
 }
 
 //------------------------------------------------------------------------------

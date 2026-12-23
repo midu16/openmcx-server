@@ -107,7 +107,10 @@ SipResponse DataServer::other_affiliation_subscribe(const SipMessage &request, c
   const auto route = affiliation_route_of(served, from_peer);
   if (route.kind == AffiliationRoute::Kind::to_peer) {
     const auto *client = from_peer.empty() ? by_id(subscriber) : nullptr;
-    return relay_affiliation_subscribe(request, subscriber, served, route.peer, *expires,
+    // Clause 8.3.2.10 step 3 d): the Expires as received: the server of the target grants it.
+    std::uint64_t asked = *expires;
+    if (const auto value = expires_of(request)) asked = std::strtoull(std::string(*value).c_str(), nullptr, 10);
+    return relay_affiliation_subscribe(request, subscriber, served, route.peer, std::min<std::uint64_t>(asked, 4294967295u),
                                        client ? client->sip : std::string{});
   }
   if (route.kind == AffiliationRoute::Kind::unknown) return refused(404);
@@ -163,16 +166,28 @@ SipResponse DataServer::peer_affiliation_subscribe(const SipMessage &request, co
 // Last paragraph: the final response goes back; so do, for the duration of the subscription, the NOTIFY requests and
 // the responses to them (relayed_affiliation_notify), and the subscriber's SUBSCRIBE requests in its dialog go on
 // (relayed_affiliation_resubscribe). `client`: the public user identity of the subscriber's client, when this is the
-// originating participating function.
+// originating participating function. `request_type`: a subscription to functional alias status, passed on the same way
+// (clauses 22.2.2.2.9 and 22.2.2.2.10).
 SipResponse DataServer::relay_affiliation_subscribe(const SipMessage &request, const std::string &originator,
                                                     const std::string &target, const std::string &peer,
-                                                    std::uint64_t expires, const std::string &client) {
+                                                    std::uint64_t expires, const std::string &client,
+                                                    const std::string &event_package,
+                                                    const std::string &request_type) {
+  // Clause 22.2.2.2.8: to the users of the alias `target`: the alias only, in the mcdata-info (step 2)) and in this
+  // function's own filter (step 7)).
+  const bool resolution = request_type == alias_users_request;
   mcdata::Info info;
   info.request_uri = target;
-  info.calling_user = originator;
+  if (!resolution) {
+    info.calling_user = originator;
+    info.request_type = request_type;
+  }
   std::vector<BodyPart> parts{{std::string(mcdata::info_mime), mcdata::info_xml(info)}};
   for (const auto &body : parts_of(request))
-    if (body.content_type != mcdata::info_mime && body.content_type != signed_mime) parts.push_back(body);
+    if (body.content_type != mcdata::info_mime && body.content_type != signed_mime &&
+        !(resolution && body.content_type == simple_filter_mime))
+      parts.push_back(body);
+  if (resolution) parts.push_back({std::string(simple_filter_mime), functional_alias_filter_xml(target, true)});
   const auto [type, body] = message_body(parts, "mcdata-" + random_id());
   const auto accept = get_header(request.headers, "Accept");
   auto relay = std::make_shared<SubscriptionRelay>();
@@ -181,14 +196,24 @@ SipResponse DataServer::relay_affiliation_subscribe(const SipMessage &request, c
   relay->originator = originator;
   relay->target = target;
   relay->client = client;
+  relay->event = event_package;
+  if (!accept.empty()) relay->accept = std::string(accept);
+  // Clause 25.3 steps 4) and 7) and the last steps for its response: a session's subscription goes to the MCData session
+  // identity it names, which is the Contact of the answer to the client too.
+  const auto session = session_key_of(request.request_uri).empty() ? std::string{} : request.request_uri;
+  auto headers = towards_peer(peer, {{"P-Asserted-Service", mcdata::icsi}, {"Accept", relay->accept}});
+  // Clause 25.3 step 6): a Record-Route with this function's address in the SUBSCRIBE to a session.
+  if (event_package == "conference") headers.push_back({"Record-Route", "<" + sip_.contact_target() + ";lr>"});
   relay->upstream_dialog = sip_.subscribe(
-      peers_.at(peer).service_uri, "presence", static_cast<unsigned>(expires),
-      towards_peer(peer, {{"P-Asserted-Service", mcdata::icsi},
-                          {"Accept", accept.empty() ? std::string("application/pidf+xml") : std::string(accept)}}),
-      [this, weak = std::weak_ptr<SubscriptionRelay>(relay), id = request.transaction_id](const SipResponse &answer) {
+      session.empty() ? peers_.at(peer).service_uri : session, event_package, static_cast<unsigned>(expires),
+      std::move(headers),
+      [this, weak = std::weak_ptr<SubscriptionRelay>(relay), id = request.transaction_id,
+       session](const SipResponse &answer) {
         if (answer.status_code < 200) return;
-        pending_.push_back([this, weak, id, answer] {
-          sip_.respond(id, forwarded_answer(answer, {"Expires", "Min-Expires"}));
+        pending_.push_back([this, weak, id, answer, session] {
+          auto reply = forwarded_answer(answer, {"Expires", "Min-Expires"});
+          if (answer.status_code < 300) reply.contact_uri = session;
+          sip_.respond(id, reply);
           const auto held = weak.lock();
           if (!held) return;
           event("mcdata_affiliation_subscription_relay_answered", {{"user_id", held->originator},
@@ -211,6 +236,58 @@ SipResponse DataServer::relay_affiliation_subscribe(const SipMessage &request, c
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clause 8.3.3.8 (a subscription to an MCData group's dynamic data) and clause 25.3 (to the conference event
+// package of a group session) at the originating participating function: passed on to the controlling function, the group
+// in <mcdata-request-uri> and the subscriber in <mcdata-calling-user-id>, as clause 8.3.2.10 does for a user's
+// affiliation status; its answers, its NOTIFYs and the requests in the dialog likewise. Clause 8.3.3.8 step 3): 403 for
+// a subscriber who is no member of the group.
+SipResponse DataServer::relay_group_subscribe(const SipMessage &request, const User &user,
+                                              const std::string &event_package) {
+  std::string group;
+  if (const auto *info_part = part(request, mcdata::info_mime)) group = mcdata::parse_info(info_part->body).request_uri;
+  if (event_package == "presence")
+    if (const auto document = group_document(group);
+        document && !listed(document->value("mcdata", Json::object()).value("members", Json::array()), user.id))
+      return reject(403, "", user.id, "group-dynamic-data");
+  std::uint64_t expires = 4294967295u;
+  if (const auto value = expires_of(request))
+    expires = std::min<std::uint64_t>(std::strtoull(std::string(*value).c_str(), nullptr, 10), expires);
+  else if (event_package == "presence")
+    expires = 3600; // the package's default (RFC 3856 section 6.4), which clause 8.3.3.9 step 3) refuses with 423
+  return relay_affiliation_subscribe(request, user.id, group, controller_for(group), expires, user.sip, event_package);
+}
+
+//------------------------------------------------------------------------------
+// The same at the controlling function (clauses 8.3.3.9 and 25.4.1): the subscriber of <mcdata-calling-user-id>, or the
+// one of the dialog; empty for another subscription.
+std::optional<SipResponse> DataServer::peer_group_subscribe(const SipMessage &request, const std::string &peer) {
+  const bool conference = get_header(request.headers, "Event") == "conference";
+  if (const auto held = conference_subscriptions_.find(request.dialog_id); held != conference_subscriptions_.end())
+    if (const auto *user = by_id(held->second.user)) return conference_subscribe(request, *user);
+  if (const auto *held = gdd_subscriptions_.find(request.dialog_id))
+    if (const auto *user = by_id(held->user)) return gdd_subscribe(request, *user);
+  if (participating_only()) return std::nullopt;
+  const auto *info_part = part(request, mcdata::info_mime);
+  if (!info_part) return std::nullopt;
+  const auto info = mcdata::parse_info(info_part->body);
+  if (!conference) {
+    bool dynamic = false;
+    for (const auto &body : request.parts)
+      if (body.content_type == simple_filter_mime) try {
+          dynamic = parse_group_dynamic_data_filter(body.body).has_value();
+        } catch (const std::exception &) {
+          // Another filter: a functional alias's.
+        }
+    if (!dynamic) return std::nullopt;
+  }
+  if (info.calling_user.empty()) return reject(403, "", {}, "from a peer");
+  if (const auto *user = by_id(info.calling_user); user && user->peer.empty())
+    return reject(403, "", info.calling_user, "from a peer"); // a user served here does not come from a peer
+  const auto &user = peer_served(info.calling_user, peer, info.client_id);
+  return conference ? conference_subscribe(request, user) : gdd_subscribe(request, user);
+}
+
+//------------------------------------------------------------------------------
 // TS 24.282 clause 8.3.2.10, last paragraph: a NOTIFY of the server the subscription was forwarded to goes on to the
 // subscriber (held until the subscriber's SUBSCRIBE is answered); the response to it goes back.
 SipResponse DataServer::relayed_affiliation_notify(const SipMessage &request,
@@ -218,6 +295,9 @@ SipResponse DataServer::relayed_affiliation_notify(const SipMessage &request,
   SubscriptionRelay::Held held;
   held.state = std::string(get_header(request.headers, "Subscription-State"));
   held.transaction = request.transaction_id;
+  for (const auto *name : {"P-Preferred-Service", "Expires"}) // clause 25.3: the NOTIFY's content copied
+    if (const auto value = get_header(request.headers, name); !value.empty())
+      held.headers.push_back({name, std::string(value)});
   for (const auto &body : parts_of(request))
     if (body.content_type != signed_mime && !body.body.empty()) held.parts.push_back(body);
   if (relay->accepted)
@@ -246,7 +326,7 @@ void DataServer::forward_affiliation_notify(const std::shared_ptr<SubscriptionRe
     }
     const auto [type, body] =
         parts.empty() ? std::pair<std::string, std::string>{} : message_body(parts, "mcdata-" + random_id());
-    sip_.notify(relay->downstream_dialog, "presence", held.state, type, body, {},
+    sip_.notify(relay->downstream_dialog, relay->event, held.state, type, body, held.headers,
                 [this, id = held.transaction](const SipResponse &answer) {
                   if (answer.status_code < 200) return;
                   SipResponse reply;
@@ -274,7 +354,7 @@ void DataServer::forward_affiliation_notify(const std::shared_ptr<SubscriptionRe
 SipResponse DataServer::relayed_affiliation_resubscribe(const SipMessage &request,
                                                         const std::shared_ptr<SubscriptionRelay> &relay) {
   std::vector<SipHeader> headers{
-      {"Event", "presence"}, {"Accept", "application/pidf+xml"}, {"P-Asserted-Service", mcdata::icsi}};
+      {"Event", relay->event}, {"Accept", relay->accept}, {"P-Asserted-Service", mcdata::icsi}};
   if (const auto expires = get_header(request.headers, "Expires"); !expires.empty())
     headers.push_back({"Expires", std::string(expires)});
   sip_.request_in_dialog(relay->upstream_dialog, "SUBSCRIBE", "", "", headers,
@@ -300,9 +380,9 @@ void DataServer::end_subscription_relay(const std::shared_ptr<SubscriptionRelay>
   if (!unsubscribe) return;
   try {
     sip_.request_in_dialog(relay->upstream_dialog, "SUBSCRIBE", "", "",
-                           {{"Event", "presence"},
+                           {{"Event", relay->event},
                             {"Expires", "0"},
-                            {"Accept", "application/pidf+xml"},
+                            {"Accept", relay->accept},
                             {"P-Asserted-Service", mcdata::icsi}});
   } catch (const std::exception &error) {
     event("mcdata_affiliation_subscription_relay_end_failed",

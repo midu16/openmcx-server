@@ -201,6 +201,10 @@ std::string msrp_sdp(const MsrpMedia &media, std::uint64_t session_id) {
   for (std::size_t index = 0; index < media.accept_types.size(); ++index)
     out << (index ? " " : "") << media.accept_types[index];
   out << "\r\na=" << media.direction << "\r\n";
+  if (media.ice) {
+    write_ice_session(out, *media.ice);
+    write_ice_candidates(out, media.ice->message);
+  }
   if (!media.fingerprint.empty()) out << "a=fingerprint:" << media.fingerprint << "\r\n";
   if (!media.file_selector.empty()) out << "a=file-selector:" << media.file_selector << "\r\n";
   if (!media.file_transfer_id.empty()) out << "a=file-transfer-id:" << media.file_transfer_id << "\r\n";
@@ -217,7 +221,8 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
   bounded(sdp);
   version_first(sdp);
   MsrpMedia out;
-  bool message = false, version = false;
+  bool message = false, version = false, other = false;
+  IceSdpState ice;
   for (auto line : tokens(sdp, '\n')) {
     if (line.size() < 2 || line[1] != '=') invalid("malformed SDP line");
     const auto value = std::string_view(line).substr(2);
@@ -237,6 +242,7 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
       const auto parts = tokens(value, ' ');
       if (parts.size() < 3 || parts[0] != "message") {
         message = false; // another media section: MCData reads only "m=message"
+        other = true;
         break;
       }
       if (parts[2] != "TCP/MSRP" && parts[2] != "TCP/TLS/MSRP") invalid("unsupported MSRP transport");
@@ -260,6 +266,7 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
         if (message || out.fingerprint.empty()) out.fingerprint = std::string(value.substr(12));
         break;
       }
+      if ((message || !other) && parse_ice_attribute(line, message ? "message" : "", ice)) break;
       if (!message) break;
       const auto colon = value.find(':');
       const auto name = value.substr(0, colon);
@@ -289,6 +296,13 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
   if (!out.port || out.path.empty()) invalid("SDP without an MSRP media stream");
   if (out.setup != "actpass" && out.setup != "active" && out.setup != "passive")
     invalid("invalid MSRP setup attribute");
+  // RFC 8839 section 4.2.5 (RFC 8445 section 5.4): an SDP whose default address is none of its candidates (an "ICE
+  // mismatch", something between the two rewrote it) is taken as one without ICE.
+  if (auto described = finish_ice(ice))
+    if (std::any_of(described->message.begin(), described->message.end(), [&out](const IceCandidate &candidate) {
+          return candidate.address == out.address && (candidate.port == out.port || candidate.tcp_type == "active");
+        }))
+      out.ice = std::move(described);
   return out;
 }
 

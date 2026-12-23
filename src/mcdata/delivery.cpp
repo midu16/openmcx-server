@@ -46,6 +46,19 @@ bool DataServer::accepts(const SipMessage &request, std::string_view icsi) {
 }
 
 //------------------------------------------------------------------------------
+// TS 24.282 clauses 9.2.3.4.4 and 9.2.4.4.4 step 3), 10.2.5.4.4 step 5), 24.4.2.2 and 24.4.4.1.1 step 4): the
+// Accept-Contact header fields of an INVITE have the media feature tag of its subservice (SDS or FD) and its ICSI.
+bool DataServer::accepts_subservice(const SipMessage &request, bool file) {
+  const std::string_view tag = file ? "g.3gpp.mcdata.fd" : "g.3gpp.mcdata.sds";
+  return accepts(request, file ? mcdata::fd_icsi : mcdata::sds_icsi) &&
+         std::any_of(request.headers.begin(), request.headers.end(), [tag](const SipHeader &header) {
+           std::string name = header.name;
+           for (auto &character : name) character = static_cast<char>(std::tolower(static_cast<unsigned char>(character)));
+           return (name == "accept-contact" || name == "a") && header.value.find(tag) != std::string::npos;
+         });
+}
+
+//------------------------------------------------------------------------------
 // Helper: an error response with an optional MCData Warning header field (warn-code 399), counted and logged.
 SipResponse DataServer::reject(int status, const std::string &warning, const std::string &user, const char *what) {
   SipResponse response;

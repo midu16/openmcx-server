@@ -382,8 +382,8 @@ def main():
             'client-a',
             f'fd-send url={url} group=sip:{group_user}-nosuch@{domain} /tmp/{note}',
             404,
-            '163',
-            'FD-04 an unknown group is rejected with 404/163',
+            '113',
+            'FD-04 an unknown group is rejected with 404/113',
         )
         send(
             'client-a',
@@ -615,7 +615,7 @@ def main():
         wait(
             'FD-11 the authorised user is answered with RELEASE SUCCESS (13.2.5.3.4.1)',
             lambda: (
-                last('client-b').get('status') == 202
+                last('client-b').get('status') == 200
                 and any(
                     notification.get('termination') == TERMINATION_RESPONSE
                     and notification.get('release') == RELEASE_SUCCESS

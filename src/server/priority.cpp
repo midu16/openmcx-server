@@ -668,13 +668,7 @@ FloorArbitratorOptions McServer::floor_options() const {
 // RFC 3262 section 3: the request supports or requires reliable provisional responses (option tag "100rel" in
 // Supported, its compact form "k", or Require).
 bool McServer::supports_reliable_provisional(const SipMessage &message) {
-  for (const auto &header : message.headers) {
-    std::string name = header.name;
-    for (auto &c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if ((name == "supported" || name == "k" || name == "require") && lists_option_tag(header.value, "100rel"))
-      return true;
-  }
-  return false;
+  return mcx::supports_reliable_provisional(message.headers);
 }
 
 //------------------------------------------------------------------------------

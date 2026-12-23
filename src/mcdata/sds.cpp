@@ -193,11 +193,11 @@ std::optional<SipResponse> DataServer::sds_group(const User &sender, mcdata::Inf
   // TS 24.282 clause 9.2.2.4.2 step 6.
   const auto group = info.request_uri;
   const auto found = group_document(group);
-  if (!found)
-    return reject(404, "163 the group identity indicated in the request does not exist", sender.id, request.c_str());
+  if (!found) return reject(404, unknown_group(group), sender.id, request.c_str());
   const auto &document = *found;
   if (document.value("preconfigured_use_only", false))
     return reject(403, "167 call is not allowed on the preconfigured group", sender.id, request.c_str());
+  if (document.value("disabled", false)) return reject(403, "115 group is disabled", sender.id, request.c_str());
   const auto settings = document.value("mcdata", Json());
   if (!settings.is_object() || !listed(settings.value("members", Json::array()), sender.id))
     return reject(403, "116 user is not part of the MCData group", sender.id, request.c_str());
@@ -205,7 +205,13 @@ std::optional<SipResponse> DataServer::sds_group(const User &sender, mcdata::Inf
     return reject(403, "206 short data service not allowed for this group", sender.id, request.c_str());
   if (!settings.value("sds_supported", false))
     return reject(488, "207 SDS services not supported for this group", sender.id, request.c_str());
-  if (document.value("regrouped", false)) return reject(403, "148 group is regrouped", sender.id, request.c_str());
+  if (document.value("regrouped", false)) {
+    // Step 6 i) ii): the sender is told of the regroup again.
+    if (const auto by = regrouped_by_.find(group); by != regrouped_by_.end())
+      if (const auto regroup = regroups_.find(by->second); regroup != regroups_.end())
+        regroup_notify(regroup->second.request, {sender.id}, "create", regroup->second.document);
+    return reject(403, "148 group is regrouped", sender.id, request.c_str());
+  }
   if (!transmit_allowed(settings, sender.id))
     return reject(403, "201 user not authorised to transmit data on this group identity", sender.id, request.c_str());
   if (const auto max = limit(settings, "max_request_bytes"); max && size > max)
@@ -250,6 +256,9 @@ std::optional<SipResponse> DataServer::adhoc_recipients(const SipMessage &sip_re
   const auto *resources = part(sip_request, resource_lists_mime);
   std::vector<std::string> requested;
   std::string group;
+  // Clause 24.4.2.2 step 9): a list of users and criteria exclude each other.
+  if (resources && !info.participant_criteria.empty())
+    return reject(403, "240 Can't determine the adhoc group participants", sender.id, request);
   if (resources) {
     try {
       requested = parse_resource_list_targets(resources->body);
@@ -324,6 +333,8 @@ std::optional<SipResponse> DataServer::adhoc_recipients(const SipMessage &sip_re
     created.members.insert(sender.id);
     for (const auto *target : targets) created.members.insert(target->id);
     created.security_group = security_group;
+    created.criteria = resources ? std::string{} : info.participant_criteria;
+    created.initiator = sender.id;
     event("mcdata_adhoc_group_created", {{"group_id", group},
                                          {"initiator", sender.id},
                                          {"members", created.members},
@@ -440,15 +451,25 @@ SipResponse DataServer::adhoc_determination(const SipMessage &sip_request, const
 // refusal (warning 240).
 std::optional<SipResponse> DataServer::adhoc_criteria_members(const User &sender, const mcdata::Info &info,
                                                               std::vector<std::string> &requested) {
-  const auto request = info.request_type.c_str();
+  const auto found = criteria_members(info.participant_criteria);
+  if (!found)
+    return reject(403, "240 Can't determine the adhoc group participants", sender.id, info.request_type.c_str());
+  requested.insert(requested.end(), found->begin(), found->end());
+  return std::nullopt;
+}
+
+//------------------------------------------------------------------------------
+// TS 24.282 clause 24.4.6.1: the users meeting the criteria; std::nullopt when they cannot be determined.
+std::optional<std::vector<std::string>> DataServer::criteria_members(const std::string &criteria) {
+  std::vector<std::string> requested;
   // Criteria vocabulary is local policy (TS 24.282 clause 24.4.6): comma-separated
   // "affiliated:<MCData group>" and "member:<MCData group>". The combined
   // server resolves them directly instead of asking participating functions.
   std::size_t start = 0;
-  while (start <= info.participant_criteria.size()) {
-    auto end = info.participant_criteria.find(',', start);
-    if (end == std::string::npos) end = info.participant_criteria.size();
-    std::string criterion = info.participant_criteria.substr(start, end - start);
+  while (start <= criteria.size()) {
+    auto end = criteria.find(',', start);
+    if (end == std::string::npos) end = criteria.size();
+    std::string criterion = criteria.substr(start, end - start);
     start = end + 1;
     while (!criterion.empty() && criterion.front() == ' ') criterion.erase(criterion.begin());
     while (!criterion.empty() && criterion.back() == ' ') criterion.pop_back();
@@ -456,12 +477,11 @@ std::optional<SipResponse> DataServer::adhoc_criteria_members(const User &sender
     const auto kind = criterion.substr(0, colon);
     const auto criterion_group = colon == std::string::npos ? std::string{} : criterion.substr(colon + 1);
     const auto document = criterion_group.empty() ? std::nullopt : group_document(criterion_group);
-    if ((kind != "affiliated" && kind != "member") || !document)
-      return reject(403, "240 Can't determine the adhoc group participants", sender.id, request);
+    if ((kind != "affiliated" && kind != "member") || !document) return std::nullopt;
     for (const auto &member : document->value("mcdata", Json::object()).value("members", Json::array()))
       if (member.is_string() && (kind == "member" || affiliated(member, criterion_group))) requested.push_back(member);
   }
-  return std::nullopt;
+  return requested;
 }
 
 //------------------------------------------------------------------------------
@@ -516,8 +536,7 @@ SipResponse DataServer::notification(const SipMessage &request, const User &noti
   } else if (!info.calling_group.empty()) {
     // TS 24.282 clause 12.2.3 step 15b.
     const auto document = group_document(info.calling_group);
-    if (!document)
-      return reject(404, "163 the group identity indicated in the request does not exist", notifier.id, "notification");
+    if (!document) return reject(404, unknown_group(info.calling_group), notifier.id, "notification");
     if (!listed(document->value("mcdata", Json::object()).value("members", Json::array()), notifier.id))
       return reject(403, "116 user is not part of the MCData group", notifier.id, "notification");
   }

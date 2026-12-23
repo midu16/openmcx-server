@@ -232,7 +232,8 @@ func TestCMSStoredMCDataProfile(test *testing.T) {
 	}
 	transmit := `<allow-transmit-data xmlns="urn:3gpp:ns:mcdata:user-profile:1.0">true<`
 	changed := strings.NewReplacer(transmit, strings.Replace(transmit, "true", "false", 1),
-		"<MaxData1To1>2048<", "<MaxData1To1>512<").Replace(document)
+		"<MaxData1To1>2048<", "<MaxData1To1>512<",
+		"<MaxAffiliationsN2>4294967295<", "<MaxAffiliationsN2>3<").Replace(document)
 	if !strings.Contains(document, transmit) || !strings.Contains(changed, "<MaxData1To1>512<") {
 		test.Fatal(document)
 	}
@@ -242,7 +243,8 @@ func TestCMSStoredMCDataProfile(test *testing.T) {
 	if got := run.want(200, "GET", path, run.alice, "", ""); got != changed {
 		test.Fatalf("served: %s", got)
 	}
-	if user := run.internal("mcdata_id", aliceData); at(user, "mcdata", "transmit_data") == true || at(user, "mcdata", "max_data_1to1") != 512.0 {
+	if user := run.internal("mcdata_id", aliceData); at(user, "mcdata", "transmit_data") == true || at(user, "mcdata", "max_data_1to1") != 512.0 ||
+		at(user, "mcdata", "max_affiliations") != 3.0 {
 		test.Fatalf("the stored profile is not applied: %v", user["mcdata"])
 	}
 	for name, testCase := range map[string]struct {

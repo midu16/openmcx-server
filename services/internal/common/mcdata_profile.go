@@ -204,6 +204,7 @@ func mcdataProfileRights(user User) []profileRight {
 	add(policy.StoreComms, "allow-store-comms-in-msgstore")
 	add(policy.StorePrivateComms, "allow-store-private-comms-in-msgstore")
 	add(policy.FunctionalAliasTakeover, "allow-takeover-functional-alias-other-user")
+	add(policy.FunctionalAliasQuery, "allow-query-functional-alias-other-user")
 	add(policy.FunctionalAliasBinding, "allow-functional-alias-binding-with-group")
 	add(policy.IncomingAny, "allow-one-to-one-communication-from-any-user")
 	add(policy.EmergencyGroup, "allow-emergency-group-call")
@@ -218,6 +219,7 @@ func mcdataProfileRights(user User) []profileRight {
 	add(policy.RecommendAffiliation, "allow-recommend-to-affiliate-other-users")
 	add(policy.AdhocAlert, "allow-activate-adhoc-group-emergency-alert")
 	add(policy.AdhocAlertCancel, "allow-cancel-adhoc-group-emergency-alert")
+	add(policy.AdhocAlertParticipants, "allow-to-recv-adhoc-group-emergency-alert-participants-info")
 	return out
 }
 
@@ -287,13 +289,17 @@ func (svc *service) mcdataProfileXML(user User) mcdataProfileXML {
 		policy = &MCDataPolicy{}
 	}
 	kms := profileEntry{URI: svc.cfg.Endpoints.KMS}
+	limit := user.MaxAffiliations
+	if policy.MaxAffiliations != nil {
+		limit = *policy.MaxAffiliations
+	}
 	doc := mcdataProfileXML{XUIURI: user.MCDataID, ProfileIndex: user.profileIndex(), Status: true,
 		ProfileName: mcdataProfileDocumentName(user.profileIndex()),
 		Common: mcdataCommon{Index: "0", UserID: profileEntry{URI: user.MCDataID}, Organization: cmp.Or(policy.Organization, svc.cfg.organization()),
 			TxRx:       mcdataTxRxControl{MaxData1To1: mcdataNoDataLimit, MaxTime1To1: mcdataMaxTime1To1},
 			GroupAlert: profileAlert{Entry: groupInitiationEntry("")},
 			AnyExt:     &locationURIExt{LocationURI: svc.locationDocumentURI(user.MCDataID, user.profileIndex())}},
-		OnNetwork: mcdataOnNetwork{Index: "0", MaxAffiliationsN2: user.MaxAffiliations,
+		OnNetwork: mcdataOnNetwork{Index: "0", MaxAffiliationsN2: limit,
 			OneToOneAlert: profileAlert{Entry: profileEntry{EntryInfo: "LocallyDetermined"}},
 			AnyExt:        mcdataOnNetworkExt{ContentServer: svc.cfg.Endpoints.Content, MessageStore: hostOf(svc.cfg.Endpoints.MsgStore)}},
 		Ruleset: rulesetOf(mcdataProfileRights(user), mcdataProfileNS, mcdataDirectActions)}
@@ -308,6 +314,9 @@ func (svc *service) mcdataProfileXML(user User) mcdataProfileXML {
 	}
 	if policy.MaxTime1To1Ms > 0 {
 		doc.Common.TxRx.MaxTime1To1 = durationOf(policy.MaxTime1To1Ms)
+	}
+	if len(policy.PrivateAlertRecipients) == 1 {
+		doc.OnNetwork.OneToOneAlert.Entry = profileEntry{EntryInfo: "UsePreConfigured", URI: policy.PrivateAlertRecipients[0]}
 	}
 	if len(policy.AlertGroups) > 0 {
 		doc.Common.GroupAlert.Entry = groupInitiationEntry(policy.AlertGroups[0])

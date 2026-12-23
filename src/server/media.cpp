@@ -250,9 +250,11 @@ void McServer::unpermitted_media(Leg &leg) {
     leg.unpermitted_media_ms = now;
     return;
   }
-  // TS 24.380 clause 6.3.5.3.8 (in 'U: not permitted and Floor Idle', the floor idle) and clause 6.3.5.4.x (another
-  // participant has the floor): a Floor Revoke with cause #3 either way. Not while the floor is being initialised.
-  if (leg.session->arbitrator->state() == FloorState::Initialising) return;
+  // TS 24.380 clause 6.3.5.3.8 p1 (TS 24.581 clause 6.3.5.3.8 p1): with the floor idle, only "if Floor Release message
+  // was received in the previous 'U: permitted' state"; without it there is no procedure and the media is discarded
+  // (clause 6.3.5.1). Clause 6.3.5.4.6: always while another participant has the floor. Not while it is initialised.
+  const auto state = leg.session->arbitrator->state();
+  if (state == FloorState::Initialising || (state == FloorState::Idle && !leg.released_floor)) return;
   leg.sends_without_permission = true;
   leg.unpermitted_revoke_ms = leg.unpermitted_media_ms = now;
   send_notice(leg, {FloorNoticeKind::Revoke, leg.user, leg.user, 3});

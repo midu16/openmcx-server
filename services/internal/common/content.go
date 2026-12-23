@@ -367,6 +367,7 @@ func (svc *service) downloadFile(writer http.ResponseWriter, request *http.Reque
 // TS 24.282 clause 6.7.3: the MCData server checks with an HTTP HEAD whether a file URL still
 // resolves before it relays an FD request. The MCData server authenticates as
 // itself; a client uses its access token.
+// TS 24.282 6.7.3.2 p1 1), 1) a), 1) c), 2).
 func (svc *service) headFile(writer http.ResponseWriter, request *http.Request) {
 	if !svc.internalAuthorized(request) {
 		if _, ok := svc.authenticateBearer(writer, request); !ok {

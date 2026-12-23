@@ -46,6 +46,8 @@ struct PcfConfig {
   // Maximum requested bandwidth of the audio component, each direction (AMR-WB
   // 23.85 kbit/s with IPv4/UDP/RTP overhead at 50 packets/s is about 41 kbit/s).
   unsigned audio_bw_kbps = 41, video_bw_kbps = 1024;
+  // Maximum requested bandwidth of an MCData media flow (MSRP, IP connectivity), each direction.
+  unsigned data_bw_kbps = 1024;
   // required: a leg whose QoS the PCF does not authorise is released.
   bool required = false;
   // release_on_terminate: a PCF-initiated termination also releases the leg.
@@ -63,8 +65,16 @@ struct FlowPair {
   std::uint16_t server_port = 0, ue_port = 0;
   bool operator==(const FlowPair &) const = default;
 };
+// The media of an MCData leg, which has no audio: MSRP over TCP ("message") or the tunnel of IP connectivity over UDP
+// ("application"). A UE port of 0 is any port: the UE that connects does so from a port of its own (RFC 4145).
+struct DataFlow {
+  FlowPair flow;
+  bool tcp = true;
+  bool operator==(const DataFlow &) const = default;
+};
 struct MediaFlows {
   FlowPair rtp, rtcp;
+  std::optional<DataFlow> data;                     // MCData only: then nothing else is asked for
   std::optional<FlowPair> floor;                    // TS 24.380 floor control
   std::optional<FlowPair> video_rtp, video_rtcp;    // MCVideo only
   bool operator==(const MediaFlows &) const = default;
@@ -72,7 +82,8 @@ struct MediaFlows {
 // What one app session asks for.
 struct SessionRequest {
   std::string ue_ipv4, mc_id;
-  std::string id_attribute = "mcpttId";  // "mcVideoId" for an MCVideo server
+  // "mcVideoId" for an MCVideo server; empty for an MCData server (neither interface has an identifier of MCData).
+  std::string id_attribute = "mcpttId";
   MediaFlows flows;
   std::string priority = "normal";       // "normal", "imminent" or "emergency"
   // The Resource-Priority value provisioned for that priority (TS 24.379 clause 6.3.3.1.19), e.g. "mcpttp.15";
@@ -85,9 +96,11 @@ struct SessionRequest {
 bool ipv4_in_cidr(std::string_view ip, std::string_view cidr);
 bool ipv4_in_subnets(std::string_view ip, const std::vector<std::string> &cidrs);
 // TS 29.514 FlowDescription: an IPFilterRule (RFC 6733 4.3.1) as TS 29.214 5.4.2.
-std::string ip_filter_rule(std::string_view src_ip, std::uint16_t src_port, std::string_view dst_ip, std::uint16_t dst_port);
+// A port of 0 is left out: any port.
+std::string ip_filter_rule(std::string_view src_ip, std::uint16_t src_port, std::string_view dst_ip, std::uint16_t dst_port,
+                           bool tcp = false);
 // Downlink (server to UE) then uplink (UE to server).
-Json flow_descriptions(const FlowPair &);
+Json flow_descriptions(const FlowPair &, bool tcp = false);
 Json media_components(const PcfConfig &, const MediaFlows &);
 std::optional<std::string> reservation_priority(const PcfConfig &, const std::string &priority);
 // AppSessionContext for Npcf_PolicyAuthorization_Create.

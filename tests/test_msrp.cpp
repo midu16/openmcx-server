@@ -7,6 +7,7 @@
 //
 // Specifications: TS 24.582 V19.0.0 (Rel-19), TS 24.282 V19.7.0 (Rel-19), RFC 4975, RFC 6135, RFC 4567.
 
+#include "mcx/ice_tcp.hpp"
 #include "mcx/msrp.hpp"
 #include "mcx/protocol.hpp"
 
@@ -603,6 +604,92 @@ int main() {
     if (peer >= 0) ::close(peer);
   }
 
+  // ICE over TCP under MSRP (RFC 6544; TS 24.282 clauses 18.3.2.1 and 18.3.2.2): the checks, then MSRP over TCP or TLS in
+  // RFC 4571 frames; the evaluation of a candidate; other credentials, and a peer without ICE.
+  {
+    Pki pki("ice");
+    const auto server = pki.entity("mcdata-server.a.test");
+    const auto client = pki.entity("client-a", "mcdata-server.a.test");
+    const auto far = mcx::new_ice_credentials(), near = mcx::new_ice_credentials();
+    // Content that looks like a STUN message where a frame could start (RFC 6544 section 10.1).
+    const std::string stun_like = std::string("\x00\x01\x00\x00\x21\x12\xa4\x42", 8) + std::string(40000, 's');
+    for (const bool tls : {false, true}) {
+      Endpoint passive, active, evaluation;
+      std::vector<Message> received;
+      std::string trouble, evaluated = "nothing";
+      int selected = 0;
+      std::string told;
+      const Endpoint::Callbacks listening{[&](const Message &message) { received.push_back(message); },
+                                          [&](std::string_view reason) { told = reason; }};
+      const auto local = passive.listen("127.0.0.1", listening, tls ? &server : nullptr);
+      passive.keep_listening();
+      passive.use_ice({far, near, false}, [&] { ++selected; });
+      const auto run = [&](Endpoint &other, const auto &done) {
+        for (int attempt = 0; attempt < 5000 && !done() && trouble.empty(); ++attempt) {
+          other.poll();
+          passive.poll();
+        }
+      };
+      evaluation.check_candidate("127.0.0.1", local.port, {near, far, true},
+                                 [&](const std::string &reason) { evaluated = reason; });
+      run(evaluation, [&] { return evaluated != "nothing" && !evaluation.connected() && selected == 1; });
+      check(evaluated.empty() && selected == 1, "the evaluation of the candidate selects the pair on both sides");
+      for (int attempt = 0; attempt < 200; ++attempt) passive.poll();
+      check(told.empty() && !passive.connected(), "the evaluation's end is no communication's");
+      for (int round = 1; round <= 2; ++round) {
+        received.clear();
+        Endpoint talker;
+        talker.use_ice({near, far, true});
+        talker.connect(local, Uri{"127.0.0.1", random_ident(), "tcp", 0, false},
+                       {{}, [&](std::string_view reason) { trouble = reason; }}, tls ? &client : nullptr);
+        talker.send("application/vnd.3gpp.mcdata-payload", stun_like);
+        run(talker, [&] { return !received.empty(); });
+        check(trouble.empty(), trouble.empty() ? "MSRP under ICE" : trouble.c_str());
+        check(received.size() == 1 && received.front().body == stun_like && talker.secure() == tls &&
+                  passive.secure() == tls,
+              "the message arrives unchanged under ICE");
+        check(selected == 1 + round, "each connection of the session has its own checks");
+        talker.close();
+        for (int attempt = 0; attempt < 200 && passive.connected(); ++attempt) passive.poll();
+        check(!passive.connected(), "the end of a connection under ICE is seen");
+      }
+      // Another password: refused; the listener stays.
+      std::string refusal = "nothing";
+      evaluation.check_candidate("127.0.0.1", local.port, {near, {far.ufrag, near.pwd}, true},
+                                 [&](const std::string &reason) { refusal = reason; });
+      run(evaluation, [&] { return refusal != "nothing"; });
+      check(!refusal.empty() && refusal != "nothing", "a check with another password fails");
+      for (int attempt = 0; attempt < 20; ++attempt) passive.poll();
+      // MSRP without ICE on the connection: closed, nothing delivered.
+      received.clear();
+      std::string closed;
+      active.connect({"127.0.0.1", local.session, "tcp", local.port, false}, Uri{"127.0.0.1", random_ident(), "tcp", 0, false},
+                     {{}, [&](std::string_view reason) { closed = reason; }});
+      run(active, [&] { return !closed.empty(); });
+      check(!closed.empty() && received.empty(), "a peer without ICE is refused on a session with it");
+    }
+    // The SDP: the attributes in the "m=message" section; the default address must be a candidate (ICE mismatch).
+    mcx::MsrpMedia media;
+    media.address = "10.0.0.5";
+    media.port = 2855;
+    media.path = "msrp://10.0.0.5:2855/abc;tcp";
+    media.setup = "passive";
+    media.accept_types = {"*"};
+    mcx::IceDescription ice;
+    ice.ufrag = far.ufrag;
+    ice.pwd = far.pwd;
+    mcx::IceCandidate candidate{"1", 1, "TCP", mcx::ice_tcp_priority(false), "10.0.0.5", 2855};
+    candidate.tcp_type = "passive";
+    ice.message = {candidate};
+    media.ice = ice;
+    const auto sdp = mcx::msrp_sdp(media, 1);
+    check(sdp.find("typ host tcptype passive\r\n") != std::string::npos &&
+              sdp.find("a=candidate:") > sdp.find("m=message") && mcx::parse_msrp_sdp(sdp).ice == media.ice,
+          "ICE attributes in the MSRP SDP");
+    media.ice->message[0].address = "10.0.0.6";
+    check(!mcx::parse_msrp_sdp(mcx::msrp_sdp(media, 1)).ice, "an ICE mismatch is an SDP without ICE");
+  }
+
   // MSRP over TLS (RFC 4975 section 14) between two MCData servers: the listener
   // requires a certificate from the connector, the connector checks the listener's name.
   {
@@ -711,6 +798,69 @@ int main() {
       peer.join();
       check(received.size() == 1 && trouble == "MSRP connection closed by the peer",
             ("a TLS peer closing with a bare TCP FIN closes the connection: " + trouble).c_str());
+    }
+    for (const int version : {TLS1_2_VERSION, TLS1_3_VERSION}) {
+      // A TLS client that connects to the same listener again and offers to resume its session (Android's TLS does; a
+      // pre-established session has one listener for all its communications, TS 24.582 clause 12.1): a full handshake.
+      Endpoint passive;
+      std::vector<Message> received;
+      std::string trouble;
+      const auto local = passive.listen("127.0.0.1",
+                                        {[&](const Message &message) { received.push_back(message); },
+                                         [&](std::string_view reason) { trouble = reason; }},
+                                        &server);
+      passive.keep_listening();
+      std::atomic<bool> done{false};
+      int handshakes = 0, resumed = 0;
+      std::thread peer([&] {
+        SSL_CTX *context = SSL_CTX_new(TLS_client_method());
+        SSL_CTX_set_max_proto_version(context, version);
+        SSL_CTX_use_certificate_chain_file(context, client.cert_file.c_str());
+        SSL_CTX_use_PrivateKey_file(context, client.key_file.c_str(), SSL_FILETYPE_PEM);
+        SSL_SESSION *before = nullptr;
+        for (int connection = 0; connection < 2; ++connection) {
+          const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+          const timeval wait{2, 0};
+          ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
+          sockaddr_in to{};
+          to.sin_family = AF_INET;
+          to.sin_port = htons(local.port);
+          to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+          SSL *tls = SSL_new(context);
+          if (before) SSL_set_session(tls, before);
+          if (::connect(fd, reinterpret_cast<sockaddr *>(&to), sizeof to) == 0 && SSL_set_fd(tls, fd) == 1 &&
+              SSL_connect(tls) == 1) {
+            Message bind;
+            bind.transaction = random_ident();
+            bind.method = "SEND";
+            bind.to_path = {local};
+            bind.from_path = {Uri{"127.0.0.1", random_ident(), "tcp", 0, true}};
+            bind.message_id = random_ident();
+            bind.content_type = "application/vnd.3gpp.mcdata-payload";
+            bind.body = "x";
+            const auto wire = encode(bind);
+            SSL_write(tls, wire.data(), static_cast<int>(wire.size()));
+            char answer[512];
+            if (SSL_read(tls, answer, sizeof answer) > 0) ++handshakes; // the 200, after any session ticket
+            resumed += SSL_session_reused(tls);
+            SSL_SESSION_free(before);
+            before = SSL_get1_session(tls);
+          }
+          SSL_shutdown(tls);
+          ::close(fd);
+          SSL_free(tls);
+        }
+        SSL_SESSION_free(before);
+        SSL_CTX_free(context);
+        done = true;
+      });
+      while (!done) {
+        passive.poll();
+        usleep(100);
+      }
+      peer.join();
+      check(handshakes == 2 && resumed == 0 && received.size() == 2,
+            ("a TLS client's second connection to the listener, offering its session: a full handshake: " + trouble).c_str());
     }
     {
       // The listener's certificate does not name the expected peer.
