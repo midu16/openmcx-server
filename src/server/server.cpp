@@ -1040,6 +1040,7 @@ void McServer::media_answered(std::string_view dialog, const MediaDescription &a
         throw std::runtime_error("floor priority answer differs from offer");
       if (media.queueing && !it->second->local.queueing)
         throw std::runtime_error("unoffered floor queueing in SDP answer");
+      if (!modes_shared(*it->second, media)) throw std::runtime_error("no AMR-WB mode shared with the call");
       set_leg_remote(*it->second, media);
     } catch (const std::exception &error) {
       event("sdp_rejected", {{"reason", error.what()}});

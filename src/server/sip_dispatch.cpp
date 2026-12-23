@@ -2493,7 +2493,7 @@ std::shared_ptr<McServer::Leg> McServer::group_call_leg(const SipMessage &messag
     return nullptr;
   }
   auto leg = make_leg(user.id, session, message.remote_media->floor_ssrc);
-  if (peer_floor_ssrc_refused(*leg, message.remote_media->floor_ssrc)) {
+  if (peer_floor_ssrc_refused(*leg, message.remote_media->floor_ssrc) || !modes_shared(*leg, *message.remote_media)) {
     response.status_code = 488;
     return nullptr;
   }

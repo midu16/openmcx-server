@@ -838,6 +838,73 @@ void OfferWithoutSpeechCodecNotAcceptable() {
 }
 
 //------------------------------------------------------------------------------
+// RFC 3264 sections 5.1 and 6.1 with TS 26.179 clause 4.1.3 and RFC 4867 section 8.1: an offer of several formats is
+// answered with the first AMR-WB one this server can use; those with frame CRCs, robust sorting, interleaving or two
+// channels, and the other codecs, are passed over. Protected speech takes the bandwidth-efficient payload type 96.
+void SpeechFormatChosenFromSeveral() {
+  MediaDescription ptt;
+  ptt.address = ptt.floor_address = "192.0.2.1";
+  ptt.audio_port = 4000;
+  ptt.rtcp_port = 4001;
+  ptt.floor_port = 5000;
+  ptt.floor_ssrc = 12345;
+  const auto base = make_sdp(ptt, 1);
+  const auto with = [&](const std::string &profile, const std::string &types, const std::string &lines) {
+    auto text = base;
+    const auto line = text.find("m=audio 4000 RTP/AVP 96");
+    text.replace(line, 23, "m=audio 4000 " + profile + " " + types);
+    const auto begin = text.find("a=rtpmap:96"), end = text.find("a=ptime:20");
+    check(begin != std::string::npos && end != std::string::npos, "the offer's AMR-WB lines");
+    return text.replace(begin, end - begin, lines);
+  };
+  const auto refused = [](const std::string &text) {
+    try {
+      (void)parse_sdp(text);
+    } catch (const SdpNotAcceptable &) {
+      return 488;
+    } catch (const std::exception &) {
+      return 400;
+    }
+    return 200;
+  };
+  auto media = parse_sdp(with("RTP/AVP", "0 101 98 97 99",
+                              "a=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/16000\r\na=fmtp:101 0-15\r\n"
+                              "a=rtpmap:98 amr-wb/16000\r\na=fmtp:98 octet-align=1; crc=1\r\n"
+                              "a=rtpmap:97 amr-wb/16000\r\na=fmtp:97 octet-align=1; mode-set=2,0\r\n"
+                              "a=rtpmap:99 AMR-WB/16000/1\r\n"));
+  check(media.payload_type == 97 && media.octet_aligned && media.mode_set == std::vector<std::uint8_t>({0, 2}),
+        "the first usable AMR-WB format of several");
+  media = parse_sdp(with("RTP/AVP", "100 99", "a=rtpmap:100 AMR-WB/16000/2\r\na=rtpmap:99 AMR-WB/16000/1\r\n"));
+  check(media.payload_type == 99 && !media.octet_aligned && media.mode_set.empty(), "a two-channel format passed over");
+  const std::string both = "a=rtpmap:104 AMR-WB/16000\r\na=fmtp:104 octet-align=1\r\na=rtpmap:96 AMR-WB/16000\r\n";
+  check(parse_sdp(with("RTP/AVP", "104 96", both)).payload_type == 104, "clear speech: the offerer's preference");
+  check(parse_sdp(with("RTP/SAVP", "104 96", both)).payload_type == 96, "protected speech: payload type 96");
+  check(refused(with("RTP/AVP", "98", "a=rtpmap:98 AMR-WB/16000\r\na=fmtp:98 octet-align=1;robust-sorting=1\r\n")) == 488,
+        "only an unusable AMR-WB format: 488");
+  check(refused(with("RTP/AVP", "98 98", "a=rtpmap:98 AMR-WB/16000\r\n")) == 400, "a payload type twice: 400");
+  check(refused(with("RTP/AVP", "98", "a=rtpmap:97 AMR-WB/16000\r\n")) == 400, "an rtpmap of no listed type: 400");
+
+  // RFC 4867 section 8.1: the mode-set written and the modes two of them share.
+  ptt.mode_set = {0, 1, 2};
+  const auto limited = make_sdp(ptt, 1);
+  check(limited.find("octet-align=0;mode-set=0,1,2;") != std::string::npos && parse_sdp(limited).mode_set == ptt.mode_set,
+        "mode-set written and read");
+  // RFC 4566 section 6: the packet time asked for, in whole frames and within maxptime.
+  const auto ptime = [&](const std::string &value, const std::string &most) {
+    auto text = base;
+    text.replace(text.find("a=ptime:20"), 10, "a=ptime:" + value);
+    return parse_sdp(text.replace(text.find("a=maxptime:240"), 14, "a=maxptime:" + most)).ptime;
+  };
+  check(ptime("20", "240") == 20 && ptime("60", "240") == 60 && ptime("70", "240") == 60 && ptime("400", "400") == 240 &&
+            ptime("100", "40") == 40 && ptime("10", "240") == 20,
+        "ptime and maxptime read");
+  using Modes = std::vector<std::uint8_t>;
+  check(amr_wb_common_modes({}, {}) == Modes{} && amr_wb_common_modes({}, {1}) == Modes{1} &&
+            amr_wb_common_modes({0, 2, 8}, {1, 2, 8}) == Modes({2, 8}) && !amr_wb_common_modes({0}, {8}),
+        "modes shared by two mode-sets");
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 16.2.2.4 p1 4)c): the terminating participating function of a group regroup notice stores the MCPTT IDs of
 // <users-for-regroup> as the users of the group regroup.
 void GroupRegroupNoticeUsersStored() {
@@ -863,6 +930,7 @@ void GroupRegroupNoticeUsersStored() {
 int main() {
   return run_tests("mcptt services tests", {
                                                {"offer without the speech codec", OfferWithoutSpeechCodecNotAcceptable},
+                                               {"speech format chosen from several", SpeechFormatChosenFromSeveral},
                                                {"group regroup notice users", GroupRegroupNoticeUsersStored},
                                                {"calling user", CallingUserFromAssertedIdentity},
                                                {"called user binding", BindingOfTheCalledUser},

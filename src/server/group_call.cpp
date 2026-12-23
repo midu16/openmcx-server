@@ -115,8 +115,49 @@ MediaDescription McServer::priority_answer_media(const std::shared_ptr<Leg> &leg
 // TS 24.379 6.3.3.2.1 p1 1)a), 2)a), 2)b), 2)c); TS 24.379 6.3.2.1.2.1 p1 1), 2), 3); TS 24.379 6.3.2.2.2.1 p1:
 // the answer of the combined participating and controlling function: the leg's own address and ports for the
 // speech and the media plane control channel, this server's "mc_floor_ssrc" and the TS 24.380 clause 14 fmtp.
+// RFC 4867 section 8.3.1: "If a mode set was supplied in the offer, the answerer SHALL return the mode set unmodified";
+// without one, the modes the other legs share (other_modes).
 MediaDescription McServer::answer_media(const Leg &leg) const {
-  return leg.remote ? floor_answer_media(leg.local, *leg.remote) : leg.local;
+  auto media = leg.remote ? floor_answer_media(leg.local, *leg.remote) : leg.local;
+  if (leg.remote && !leg.remote->mode_set.empty())
+    media.mode_set = leg.remote->mode_set;
+  else
+    media.mode_set = other_modes(leg).value_or(std::vector<std::uint8_t>{});
+  media.ptime = other_ptime(leg);
+  return media;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4566 section 6 "a=ptime": the longest packet time the other legs known so far ask for: the speech is relayed
+// packet by packet, so the client is asked for what they want.
+std::uint16_t McServer::other_ptime(const Leg &leg) const {
+  std::uint16_t ptime = 20;
+  if (leg.session)
+    for (const auto &other : session_legs(*leg.session))
+      if (other.get() != &leg && other->remote) ptime = std::max(ptime, other->remote->ptime);
+  return ptime;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4867 section 8.1: the AMR-WB modes the other legs of the call known so far can all receive: the speech is relayed
+// as it comes, so this server's SDP asks a client for no other ones. Empty: every mode; nullopt: they share none.
+std::optional<std::vector<std::uint8_t>> McServer::other_modes(const Leg &leg) const {
+  std::optional<std::vector<std::uint8_t>> modes{std::in_place};
+  if (!leg.session) return modes;
+  for (const auto &other : session_legs(*leg.session)) {
+    if (other.get() == &leg || !other->remote) continue;
+    modes = amr_wb_common_modes(*modes, other->remote->mode_set);
+    if (!modes) break;
+  }
+  return modes;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4867 section 8.1: whether a client that offers or answers `media` shares an AMR-WB mode with the other legs of the
+// call; without one neither could decode the other, and it is refused (488).
+bool McServer::modes_shared(const Leg &leg, const MediaDescription &media) const {
+  const auto others = other_modes(leg);
+  return !others || amr_wb_common_modes(*others, media.mode_set).has_value();
 }
 
 //------------------------------------------------------------------------------
@@ -126,7 +167,12 @@ MediaDescription McServer::answer_media(const Leg &leg) const {
 // TS 24.379 6.3.2.1.1.1 p2 1), 2), p3 1), 2), 3): one speech and one media plane control section, this server's
 // address, ports and "mc_floor_ssrc" (the participating and controlling functions are one here).
 MediaDescription McServer::offer_media(const Leg &leg) const {
-  return floor_offer_media(leg.local, floor_ssrc_advertised(leg));
+  auto media = floor_offer_media(leg.local, floor_ssrc_advertised(leg));
+  // The modes the other legs share (RFC 4867 section 8.1); none when no leg is limited (TS 26.179 clause 4.1.3). An
+  // offer made from a received one keeps that one's (offer_from_received).
+  if (media.mode_set.empty()) media.mode_set = other_modes(leg).value_or(std::vector<std::uint8_t>{});
+  media.ptime = other_ptime(leg);
+  return media;
 }
 
 //------------------------------------------------------------------------------

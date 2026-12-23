@@ -47,6 +47,17 @@ static void version_first(std::string_view sdp) {
 }
 
 //------------------------------------------------------------------------------
+// RFC 4867 section 8.1: the "mode-set" fmtp parameter with its leading ';', nothing for an empty set (every mode).
+static std::string mode_set_parameter(const std::vector<std::uint8_t> &modes) {
+  std::string text;
+  for (const auto mode : modes) {
+    if (mode > 8) invalid("AMR-WB mode-set out of range");
+    text += (text.empty() ? ";mode-set=" : ",") + std::to_string(unsigned(mode));
+  }
+  return text;
+}
+
+//------------------------------------------------------------------------------
 // TS 24.379 clause 6.2.1 and clause 6.2.2 with TS 24.380 clause 14.2 and clause 14.3 (MCPTT), TS 24.281 clause
 // 6.2.1 and clause 6.2.2 with TS 24.581 clause 12.1.2 (MCVideo): writes the SDP offer or answer: AMR-WB audio
 // (RFC 4867), H.264 video for MCVideo (RFC 6184), and the "m=application" media plane control channel with its
@@ -103,8 +114,9 @@ std::string make_sdp(const MediaDescription &media, std::uint64_t session_id, st
       << "\r\na=rtpmap:" << unsigned(media.payload_type) << " AMR-WB/16000/1\r\na=fmtp:" << unsigned(media.payload_type)
       << " octet-align=" << (media.octet_aligned ? 1 : 0)
       // TS 26.179 clause 4.1.3: mode-change-capability "2", max-red "0", ptime "20" and maxptime "240" offered;
-      // no mode-set (all modes); one channel.
-      << ";mode-change-capability=2;max-red=0\r\na=ptime:20\r\na=maxptime:240\r\na=" << media.direction << "\r\n";
+      // no mode-set (all modes) unless the media have one (MediaDescription::mode_set); one channel.
+      << mode_set_parameter(media.mode_set)
+      << ";mode-change-capability=2;max-red=0\r\na=ptime:" << media.ptime << "\r\na=maxptime:240\r\na=" << media.direction << "\r\n";
   if (media.rtcp_port) out << "a=rtcp:" << media.rtcp_port << "\r\n";
   if (media.audio_ssrc) out << "a=ssrc:" << media.audio_ssrc << " cname:" << (video ? "mcvideo" : "mcptt") << "\r\n";
   if (media.ice) write_ice_candidates(out, media.ice->audio);
@@ -308,6 +320,13 @@ MsrpMedia parse_msrp_sdp(std::string_view sdp) {
 
 namespace {
 
+// One RTP payload type of a media line with its "a=rtpmap" encoding (in upper case, RFC 4855 section 3: encoding names
+// are not case-sensitive) and its "a=fmtp" parameters.
+struct OfferedFormat {
+  std::uint8_t payload_type = 0;
+  std::string encoding, parameters;
+};
+
 // The state of an SDP being read: the current media section and what has been seen so far.
 struct SdpState {
   std::string section, session_address;
@@ -316,8 +335,47 @@ struct SdpState {
   bool matched_video_codec = false;
   std::uint16_t rtcp = 0;
   bool matched_codec = false;
+  // RFC 3264 section 5.1: the formats of the audio and of the video line, in the order of preference of the SDP, each
+  // with its rtpmap encoding and its fmtp parameters; one of them is chosen when every line is read.
+  std::vector<OfferedFormat> audio_formats, video_formats;
+  std::uint32_t ptime = 20, maxptime = 240; // "a=ptime" and "a=maxptime" of the audio, milliseconds
   IceSdpState ice;
 };
+
+//------------------------------------------------------------------------------
+// RFC 4566 section 5.14: the payload types of an RTP media line, from its fourth field on.
+std::vector<OfferedFormat> offered_formats(const std::vector<std::string> &fields) {
+  std::vector<OfferedFormat> formats;
+  for (std::size_t index = 3; index < fields.size(); ++index) {
+    const auto type = static_cast<std::uint8_t>(number(fields[index], 127));
+    if (std::any_of(formats.begin(), formats.end(), [&](const auto &format) { return format.payload_type == type; }))
+      invalid("duplicate SDP payload type");
+    formats.push_back({type, {}, {}});
+  }
+  return formats;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4566 section 6: the format an "a=rtpmap" or "a=fmtp" value ("rtpmap:<type> ...") is about, and the rest of it.
+std::pair<OfferedFormat &, std::string> described_format(std::vector<OfferedFormat> &formats, const std::string &value,
+                                                         std::size_t prefix, const char *error) {
+  const auto space = value.find(' ');
+  if (space == value.npos) invalid(error);
+  const auto type = number(value.substr(prefix, space - prefix), 127);
+  for (auto &format : formats)
+    if (format.payload_type == type) return {format, trim(value.substr(space + 1))};
+  invalid(error);
+}
+
+//------------------------------------------------------------------------------
+// RFC 4566 section 6: an "a=rtpmap" line of the audio or video section.
+void parse_rtpmap(std::vector<OfferedFormat> &formats, const std::string &value) {
+  auto [format, encoding] = described_format(formats, value, 7, "conflicting SDP payload mapping");
+  if (encoding.empty() || encoding.find(' ') != encoding.npos) invalid("conflicting SDP payload mapping");
+  std::transform(encoding.begin(), encoding.end(), encoding.begin(),
+                 [](unsigned char character) { return static_cast<char>(std::toupper(character)); });
+  format.encoding = encoding;
+}
 
 //------------------------------------------------------------------------------
 // RFC 4566 section 5.14 with TS 24.379 clause 6.2.1, TS 24.380 clause 14.2 and TS 24.281 clause 6.2.1: an "m="
@@ -325,8 +383,10 @@ struct SdpState {
 // channel.
 void parse_media_line(const std::string &value, MediaDescription &out, SdpState &state) {
   auto fields = tokens(value, ' ');
-  if (fields.size() != 4) invalid("unsupported SDP media formats");
+  if (fields.size() < 4) invalid("unsupported SDP media formats");
   state.section = fields[0];
+  if (fields.size() != 4 && state.section != "audio" && state.section != "video")
+    invalid("unsupported SDP media formats");
   auto port = number(fields[1], 65535);
   if (!port) {
     // RFC 3264 section 8.2: only the media-floor control stream may be removed (MediaDescription::control_removed);
@@ -343,18 +403,14 @@ void parse_media_line(const std::string &value, MediaDescription &out, SdpState 
     out.audio_port = port;
     if (fields[2] != "RTP/AVP" && fields[2] != "RTP/SAVP") invalid("unsupported RTP profile");
     out.protected_media = fields[2] == "RTP/SAVP";
-    out.payload_type = number(fields[3], 127);
-    // TS 24.379 clauses 10.1.1.3.1.1 p2 4), 10.1.1.4.2 p2 2), 10.1.2.3.1.1 p2 4), 10.1.2.4.1.1 p2 10), 17.3.2.1.1 p2 5)
-    // and others: an offer without the MCPTT speech codec (AMR-WB, a dynamic payload type) is answered 488.
-    if (out.payload_type < 96) not_acceptable("MCPTT speech codec not offered");
+    state.audio_formats = offered_formats(fields);
   } else if (state.section == "video") {
     // TS 24.281 clause 6.2.1 step 3: one H.264 video stream (MCVideo only).
     if (out.video) invalid("duplicate SDP video");
     if (fields[2] != "RTP/AVP" && fields[2] != "RTP/SAVP") invalid("unsupported RTP profile");
     VideoMedia video_media;
     video_media.port = port;
-    video_media.payload_type = number(fields[3], 127);
-    if (video_media.payload_type < 96) invalid("H.264 requires dynamic payload type");
+    state.video_formats = offered_formats(fields);
     if ((fields[2] == "RTP/SAVP") != out.protected_media && state.audio) invalid("mixed protected and clear media");
     out.video = video_media;
   } else if (state.section == "application") {
@@ -385,24 +441,28 @@ void parse_connection_line(const std::string &value, MediaDescription &out, SdpS
 }
 
 //------------------------------------------------------------------------------
-// RFC 6184 section 8.1 with TS 24.281 clause 6.2.1 step 3: the "a=fmtp" line of the H.264 video.
-void parse_video_format(const std::string &value, VideoMedia &video) {
-  auto space = value.find(' ');
-  if (space == value.npos || number(value.substr(5, space - 5), 127) != video.payload_type)
-    invalid("conflicting SDP format");
-  // RFC 6184 section 8.1; other parameters (sprop-parameter-sets and the like) are not needed here.
-  for (auto parameter : tokens(value.substr(space + 1), ';')) {
+// RFC 6184 section 8.1 with TS 24.281 clause 6.2.1 step 3: reads one format of the video line into `video`; false when
+// it is not one this endpoint can use: another codec, a static payload type, or the interleaved packetization mode 2.
+bool usable_video_format(const OfferedFormat &format, VideoMedia &video) {
+  if (format.payload_type < 96 || format.encoding != "H264/90000") return false;
+  video.payload_type = format.payload_type;
+  bool usable = true;
+  // Other parameters (sprop-parameter-sets and the like) are not needed here.
+  for (auto parameter : tokens(format.parameters, ';')) {
     auto eq = parameter.find('=');
     auto key = trim(parameter.substr(0, eq));
     auto val = eq == parameter.npos ? "" : trim(parameter.substr(eq + 1));
-    if (key == "packetization-mode")
-      video.packetization_mode = number(val, 1);
-    else if (key == "profile-level-id") {
+    if (key == "packetization-mode") {
+      const auto mode = number(val, 2);
+      if (mode > 1) usable = false;
+      else video.packetization_mode = mode;
+    } else if (key == "profile-level-id") {
       if (val.size() != 6 || val.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
         invalid("invalid H.264 profile-level-id");
       video.profile_level_id = val;
     }
   }
+  return usable;
 }
 
 //------------------------------------------------------------------------------
@@ -410,10 +470,7 @@ void parse_video_format(const std::string &value, VideoMedia &video) {
 // direction (RFC 4566), ssrc (RFC 5576), rtcp (RFC 3605) and fmtp.
 void parse_video_attribute(const std::string &line, const std::string &value, VideoMedia &video, SdpState &state) {
   if (line.starts_with("a=rtpmap:")) {
-    auto fields = tokens(value.substr(7), ' ');
-    if (fields.size() != 2 || number(fields[0], 127) != video.payload_type) invalid("conflicting SDP payload mapping");
-    if (fields[1] != "H264/90000") not_acceptable("unsupported video codec");
-    state.matched_video_codec = true;
+    parse_rtpmap(state.video_formats, value);
   } else if (media_direction(value) && line.starts_with("a=")) {
     video.direction = std::string(value);
   } else if (line.starts_with("a=ssrc:")) {
@@ -428,34 +485,89 @@ void parse_video_attribute(const std::string &line, const std::string &value, Vi
     if (parameters.size() != 1) invalid("RTCP requires one port in this profile");
     video.rtcp_port = number(parameters.front(), 65535);
   } else if (line.starts_with("a=fmtp:")) {
-    parse_video_format(value, video);
+    auto [format, parameters] = described_format(state.video_formats, value, 5, "conflicting SDP format");
+    format.parameters = parameters;
   }
 }
 
 //------------------------------------------------------------------------------
-// RFC 4867 section 8.1 (AMR-WB), TS 24.380 clause 14.2 and TS 24.581 clause 14.2: one fmtp parameter of the audio
-// or of the floor or transmission control channel.
+// RFC 4867 section 8.1: a "mode-set" value, a comma-separated list of the AMR-WB modes 0 to 8, in ascending order.
+std::vector<std::uint8_t> parse_mode_set(const std::string &value) {
+  std::vector<std::uint8_t> modes;
+  std::size_t start = 0;
+  while (start <= value.size()) {
+    const auto end = std::min(value.find(',', start), value.size());
+    const auto mode = static_cast<std::uint8_t>(number(trim(value.substr(start, end - start)), 8));
+    if (std::find(modes.begin(), modes.end(), mode) == modes.end()) modes.push_back(mode);
+    start = end + 1;
+  }
+  std::sort(modes.begin(), modes.end());
+  return modes;
+}
+
+//------------------------------------------------------------------------------
+// TS 26.179 clause 4.1.3 with RFC 4867 section 8.1: reads one format of the audio line into `out`; false when it is not
+// one this endpoint can use ("all other options [...] accepted or rejected in a proper way"): another codec (EVS,
+// telephone events), more than one channel, a static payload type, or AMR-WB with interleaving, frame CRCs or robust
+// sorting. An AMR-WB format with a malformed parameter makes the SDP malformed.
+bool usable_audio_format(const OfferedFormat &format, MediaDescription &out) {
+  if (format.payload_type < 96 || (format.encoding != "AMR-WB/16000/1" && format.encoding != "AMR-WB/16000"))
+    return false;
+  out.payload_type = format.payload_type;
+  out.octet_aligned = false;
+  out.mode_set.clear();
+  bool usable = true;
+  for (const auto &parameter : tokens(format.parameters, ';')) {
+    const auto eq = parameter.find('=');
+    const auto key = trim(parameter.substr(0, eq));
+    const auto val = eq == parameter.npos ? std::string{} : trim(parameter.substr(eq + 1));
+    if (key == "octet-align")
+      out.octet_aligned = number(val, 1) == 1;
+    else if ((key == "interleaving" || key == "crc" || key == "robust-sorting") && val != "0")
+      usable = false;
+    else if (key == "mode-set")
+      out.mode_set = parse_mode_set(val);
+  }
+  return usable;
+}
+
+//------------------------------------------------------------------------------
+// RFC 3264 section 6.1: the formats used of the audio and video lines: the first one this endpoint can use, in the
+// order of preference of the SDP. For protected speech a bandwidth-efficient AMR-WB format with payload type 96 comes
+// first when there is one: the server relays SRTP that it cannot open or repack, so all the legs of a protected call
+// have that one format.
+// TS 24.379 clauses 10.1.1.3.1.1 p2 4), 10.1.1.4.2 p2 2), 10.1.2.3.1.1 p2 4), 10.1.2.4.1.1 p2 10), 17.3.2.1.1 p2 5) and
+// others: an offer without the MCPTT speech codec in a usable format is answered 488 (finish_sdp).
+void choose_formats(MediaDescription &out, SdpState &state) {
+  constexpr std::uint8_t protected_payload_type = 96;
+  std::optional<MediaDescription> chosen;
+  for (const auto &format : state.audio_formats) {
+    auto candidate = out;
+    if (!usable_audio_format(format, candidate)) continue;
+    const bool common = candidate.payload_type == protected_payload_type && !candidate.octet_aligned;
+    if (!chosen || (out.protected_media && common)) chosen = candidate;
+    if (!out.protected_media || common) break;
+  }
+  state.matched_codec = chosen.has_value();
+  if (chosen) out = *chosen;
+  if (!out.video) return;
+  for (const auto &format : state.video_formats) {
+    auto candidate = *out.video;
+    if (!usable_video_format(format, candidate)) continue;
+    out.video = candidate;
+    state.matched_video_codec = true;
+    break;
+  }
+}
+
+//------------------------------------------------------------------------------
+// TS 24.380 clause 14.2 and TS 24.581 clause 14.2: one fmtp parameter of the floor or transmission control channel.
 void parse_format_parameter(const std::string &parameter, const std::string &section, bool transmission,
                             MediaDescription &out) {
   auto eq = parameter.find('=');
   auto key = trim(parameter.substr(0, eq));
   auto val = eq == parameter.npos ? "" : trim(parameter.substr(eq + 1));
-  if (section == "audio" && key == "octet-align")
-    out.octet_aligned = number(val, 1) == 1;
-  else if (section == "audio" && (key == "interleaving" || key == "crc" || key == "robust-sorting") && val != "0")
-    invalid("unsupported AMR-WB payload option");
-  else if (section == "audio" && key == "mode-set") {
-    // RFC 4867 section 8.1: a comma-separated list of the AMR-WB modes 0 to 8.
-    out.mode_set.clear();
-    std::size_t start = 0;
-    while (start <= val.size()) {
-      const auto end = std::min(val.find(',', start), val.size());
-      const auto mode = static_cast<std::uint8_t>(number(trim(val.substr(start, end - start)), 8));
-      if (std::find(out.mode_set.begin(), out.mode_set.end(), mode) == out.mode_set.end()) out.mode_set.push_back(mode);
-      start = end + 1;
-    }
-  }
-  else if (transmission && key == "mc_transmission_ssrc") {
+  if (transmission && key == "mc_transmission_ssrc") {
     if (out.floor_ssrc) invalid("duplicate transmission control SSRC");
     out.floor_ssrc = number(val, UINT32_MAX);
   } else if (section == "application" && key == "mc_granted")
@@ -486,13 +598,17 @@ void parse_format_parameter(const std::string &parameter, const std::string &sec
 
 //------------------------------------------------------------------------------
 // TS 24.380 clause 14.2 (MCPTT) and TS 24.581 clause 14.2 (MCVideo) with RFC 4867 section 8.1: an "a=fmtp" line
-// outside the video section: the AMR-WB parameters or those of the media plane control channel.
-void parse_format(const std::string &value, MediaDescription &out, const SdpState &state) {
+// outside the video section: the parameters of an audio format or those of the media plane control channel.
+void parse_format(const std::string &value, MediaDescription &out, SdpState &state) {
   const auto &section = state.section;
+  if (section == "audio") {
+    auto [format_described, parameters] = described_format(state.audio_formats, value, 5, "conflicting SDP format");
+    format_described.parameters = parameters;
+    return;
+  }
   auto space = value.find(' ');
   if (space == value.npos) invalid("invalid SDP format parameters");
   auto format = value.substr(5, space - 5);
-  if (section == "audio" && number(format, 127) != out.payload_type) invalid("conflicting SDP format");
   if (section == "application" && format != state.control_name) invalid("conflicting floor format");
   const bool transmission = section == "application" && out.control == MediaControl::transmission;
   // TS 24.581 clause 12.1.2.3 lists the MCVideo parameters with COLON between them;
@@ -514,10 +630,11 @@ void parse_attribute(const std::string &line, const std::string &value, MediaDes
   const auto &section = state.section;
   if (line.starts_with("a=") && parse_ice_attribute(line, section, state.ice)) return;
   if (section == "audio" && line.starts_with("a=rtpmap:")) {
-    auto fields = tokens(value.substr(7), ' ');
-    if (fields.size() != 2 || number(fields[0], 127) != out.payload_type) invalid("conflicting SDP payload mapping");
-    if (fields[1] != "AMR-WB/16000/1" && fields[1] != "AMR-WB/16000") not_acceptable("MCPTT speech codec not offered");
-    state.matched_codec = true;
+    parse_rtpmap(state.audio_formats, value);
+  } else if (section == "audio" && line.starts_with("a=ptime:")) {
+    state.ptime = number(trim(value.substr(6)), 65535);
+  } else if (section == "audio" && line.starts_with("a=maxptime:")) {
+    state.maxptime = number(trim(value.substr(9)), 65535);
   } else if (section == "audio" && media_direction(value) && line.starts_with("a=")) {
     // RFC 4566 direction; TS 24.379 clause 6.2.1 uses sendonly/recvonly in ambient listening offers.
     out.direction = std::string(value);
@@ -635,6 +752,9 @@ MediaDescription parse_sdp(std::string_view sdp) {
     } else
       parse_attribute(line, value, out, state);
   }
+  choose_formats(out, state);
+  // Whole AMR-WB frames of 20 ms, 1 to 12 of them (TS 26.179 clause 4.1.3: maxptime 240).
+  out.ptime = static_cast<std::uint16_t>(std::clamp(std::min(state.ptime, state.maxptime) / 20U, 1U, 12U) * 20U);
   finish_sdp(out, state);
   return out;
 }
@@ -714,6 +834,18 @@ int amr_wb_send_mode(int wanted, const std::vector<std::uint8_t> &mode_set) {
     lowest = std::min<int>(lowest, mode);
   }
   return below >= 0 ? below : lowest;
+}
+
+//------------------------------------------------------------------------------
+std::optional<std::vector<std::uint8_t>> amr_wb_common_modes(const std::vector<std::uint8_t> &a,
+                                                             const std::vector<std::uint8_t> &b) {
+  if (a.empty()) return b;
+  if (b.empty()) return a;
+  std::vector<std::uint8_t> common;
+  for (const auto mode : a)
+    if (std::find(b.begin(), b.end(), mode) != b.end()) common.push_back(mode);
+  if (common.empty()) return std::nullopt;
+  return common;
 }
 
 } // namespace mcx

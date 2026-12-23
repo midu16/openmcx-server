@@ -817,6 +817,9 @@ struct MediaDescription {
   // RFC 4867 section 8.1 "mode-set" of the AMR-WB format: the codec modes (0 to 8) the peer accepts; empty when the
   // peer gives none (every mode). TS 26.179 clause 4.1.3: support all modes, offer no particular mode set.
   std::vector<std::uint8_t> mode_set;
+  // RFC 4566 section 6 with RFC 4867 section 8.1: "a=ptime", the milliseconds of speech in a packet the peer asks for,
+  // at most its "a=maxptime": 20 to 240, in frames of 20 ms. TS 26.179 clause 4.1.3: 20 offered.
+  std::uint16_t ptime = 20;
   // Audio direction attribute (RFC 4566): "sendrecv", or "sendonly"/"recvonly"
   // in an ambient listening call (TS 24.379 clause 6.2.1 step 2c).
   std::string direction = "sendrecv";
@@ -1089,4 +1092,10 @@ public:
 // `wanted` if the peer's mode-set allows it (or gives none), else the highest allowed mode below it, else the lowest
 // allowed mode.
 int amr_wb_send_mode(int wanted, const std::vector<std::uint8_t> &mode_set);
+
+//------------------------------------------------------------------------------
+// RFC 4867 section 8.1: the AMR-WB modes two mode-sets share (an empty one: every mode; the result is empty when both
+// are); nullopt when they share none.
+std::optional<std::vector<std::uint8_t>> amr_wb_common_modes(const std::vector<std::uint8_t> &a,
+                                                             const std::vector<std::uint8_t> &b);
 } // namespace mcx

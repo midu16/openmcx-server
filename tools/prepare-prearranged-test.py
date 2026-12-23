@@ -2777,6 +2777,12 @@ def main():
         '(media.reorder_ms 0), as the reference beside client-b, which does',
     )
     parser.add_argument(
+        '--codec-formats',
+        action='store_true',
+        help='for codec_formats_scenario.py: client-b sends speech in AMR-WB mode 8 with discontinuous transmission '
+        '(media.mode, media.dtx)',
+    )
+    parser.add_argument(
         '--multicast',
         action='store_true',
         help='MBMS delivery of group call media over a pre-activated bearer (TS 24.380 clause 10): client-d outside',
@@ -3409,6 +3415,8 @@ def main():
             cfg['media'].update(advertise='192.0.2.10', nat_keepalive_s=5)
         if args.media_netem and role == 'client-c':
             cfg['media']['reorder_ms'] = 0
+        if args.codec_formats and role == 'client-b':
+            cfg['media'].update(mode=8, dtx=True)
         path.write_text(json.dumps(cfg, indent=2) + '\n')
     if args.multicast or args.mbs:
         add_multicast(fixture, args.protected, args.mbs)

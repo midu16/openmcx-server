@@ -830,6 +830,11 @@ LABS = [
     # order and conceals the losses (media.reorder_ms, the default); client-c, with media.reorder_ms 0, shows what
     # the network did (media_netem_scenario.py).
     lab('media-netem', 'single', ['--media-netem'], ['media_netem_scenario'], ['mcptt', 'netem']),
+    # TS 26.179 clause 4.1 with RFC 4867: a client of another vendor with a list of speech formats, a mode-set, octet
+    # alignment and 40 ms packets; discontinuous transmission (codec_formats_scenario.py with codec_probe.py).
+    lab(
+        'codec-formats', 'single', ['--private-call', '--codec-formats'], ['codec_formats_scenario'], ['mcptt', 'codec']
+    ),
     lab('nomux-floor', 'single', ['--private-call'], ['nomux_floor_scenario'], ['mcptt']),
     lab(
         'nomux-protected',

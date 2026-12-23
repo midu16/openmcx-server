@@ -1593,6 +1593,12 @@ protected:
 
   [[nodiscard]] MediaDescription answer_media(const Leg &leg) const;
 
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> other_modes(const Leg &leg) const;
+
+  [[nodiscard]] std::uint16_t other_ptime(const Leg &leg) const;
+
+  [[nodiscard]] bool modes_shared(const Leg &leg, const MediaDescription &media) const;
+
   // TS 24.379 clause 6.4, TS 24.380 clauses 14.3.5 and 14.3.6: the answer to the SDP offer of a re-INVITE changing
   // the call's priority (offer), accepting the implicit floor request of an upgrade (upgrade) as for an initial
   // INVITE, and the request's processing once answered (upgrade_floor_request).

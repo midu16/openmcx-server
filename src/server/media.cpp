@@ -91,7 +91,7 @@ void McServer::audio_packet(Leg &leg, const Datagram &datagram) {
     return;
   }
   const auto payload = packet.payload;
-  (void)unpack_amr_wb(payload, leg.remote->octet_aligned); // malformed speech is refused even with no receiver
+  (void)unpack_amr_wb_frames(payload, leg.remote->octet_aligned); // malformed speech is refused even with no receiver
   for (auto &[id, dst] : legs_) {
     if (dst.get() == &leg || dst->session != session || !eligible(*dst, true) || !media_reaches(leg, *dst)) continue;
     if (subchannel && multicast_leg(*dst)) {

@@ -59,6 +59,7 @@ std::shared_ptr<McServer::Leg> McServer::incoming_leg(const SipMessage &message,
   if (!message.remote_media) return nullptr;
   auto leg = make_leg(user.id, session, message.remote_media->floor_ssrc);
   if (peer_floor_ssrc_refused(*leg, message.remote_media->floor_ssrc)) return nullptr;
+  if (!modes_shared(*leg, *message.remote_media)) return nullptr;
   leg->dialog = message.dialog_id;
   leg->incoming_offer = true;
   set_leg_remote(*leg, *message.remote_media);

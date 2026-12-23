@@ -29,15 +29,24 @@ public:
   AmrWbCodec(AmrWbCodec &&) = delete;
   AmrWbCodec &operator=(AmrWbCodec &&) = delete;
 
-  // Encodes 20 ms of 16 kHz PCM (320 samples) in AMR-WB mode 0 to 8 as an RFC 4867 section 5.3 storage frame.
-  [[nodiscard]] std::vector<std::uint8_t> encode(std::span<const std::int16_t> pcm, int mode = 0);
+  // Encodes 20 ms of 16 kHz PCM (320 samples) in AMR-WB mode 0 to 8 as an RFC 4867 section 5.3 storage frame. With
+  // dtx, source controlled rate operation (TS 26.193) with voice activity detection (TS 26.194): a silent frame is a
+  // SID frame (frame type 9) or NO_DATA (15, nothing to send).
+  [[nodiscard]] std::vector<std::uint8_t> encode(std::span<const std::int16_t> pcm, int mode = 0, bool dtx = false);
   // Decodes an RFC 4867 section 5.3 storage frame into 320 PCM samples.
   [[nodiscard]] std::vector<std::int16_t> decode(std::span<const std::uint8_t> storage_frame);
+  // The 320 PCM samples of a frame that did not come: comfort noise in a pause of a sender with discontinuous
+  // transmission (TS 26.192), else the concealment of a lost frame (TS 26.191).
+  [[nodiscard]] std::vector<std::int16_t> fill();
 
 private:
   void *encoder_ = nullptr;
   void *decoder_ = nullptr;
 };
+
+//------------------------------------------------------------------------------
+// RFC 4867 table 1a: whether a storage frame belongs to a pause of discontinuous transmission (SID or NO_DATA).
+[[nodiscard]] bool amr_wb_comfort_noise(std::span<const std::uint8_t> storage_frame);
 
 //------------------------------------------------------------------------------
 // RFC 3711 section 3.2: the outbound and inbound SRTP cryptographic contexts of one SSRC (AES_CM_128_HMAC_SHA1_80).
@@ -61,6 +70,14 @@ private:
   void *inbound_ = nullptr;
   std::uint32_t ssrc_ = 0;
 };
+
+//------------------------------------------------------------------------------
+// RFC 4867 sections 4.3 and 4.4 with TS 26.179 clause 4.1.3 (maxptime 240): packs 1 to 12 storage frames, 20 ms each
+// and one after the other, as one AMR-WB RTP payload, and unpacks such a payload.
+[[nodiscard]] std::vector<std::uint8_t> pack_amr_wb_frames(std::span<const std::vector<std::uint8_t>> storage_frames,
+                                                           bool octet_aligned = false);
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> unpack_amr_wb_frames(std::span<const std::uint8_t> payload,
+                                                                         bool octet_aligned = false);
 
 //------------------------------------------------------------------------------
 // RFC 4867 sections 4.3 and 4.4: packs one storage frame as a single-frame AMR-WB RTP payload, in bandwidth-efficient

@@ -39,6 +39,11 @@ constexpr std::size_t kMaximumWavDataBytes = 32U * 1024U * 1024U;
 // RFC 4867 table 1a: number of speech bits for each AMR-WB frame type.
 constexpr std::array<int, 16> kAmrWbFrameBits{132, 177, 253, 285, 317, 365, 397, 461, 477, 40, -1, -1, -1, -1, 0, 0};
 
+// TS 26.179 clause 4.1.3: maxptime 240, so at most 12 frames of 20 ms in a packet.
+constexpr std::size_t kMaximumFramesPerPacket = 12;
+// RFC 4867 table 1a: comfort noise (SID) and no transmission.
+constexpr std::uint8_t kFrameTypeSid = 9, kFrameTypeNoData = 15;
+
 struct FrameInfo {
   std::uint8_t frame_type;
   bool good_quality;
@@ -302,8 +307,9 @@ std::vector<std::uint8_t> SrtpContext::unprotect_rtp(std::span<const std::uint8_
 }
 
 //------------------------------------------------------------------------------
-// Helper: encodes 20 ms of 16 kHz PCM (320 samples) in AMR-WB mode 0 to 8 as an RFC 4867 section 5.3 storage frame.
-std::vector<std::uint8_t> AmrWbCodec::encode(std::span<const std::int16_t> pcm, int mode) {
+// Helper: encodes 20 ms of 16 kHz PCM (320 samples) in AMR-WB mode 0 to 8 as an RFC 4867 section 5.3 storage frame;
+// with dtx (TS 26.193, TS 26.194) a silent frame is a SID (frame type 9) or NO_DATA (15).
+std::vector<std::uint8_t> AmrWbCodec::encode(std::span<const std::int16_t> pcm, int mode, bool dtx) {
   if (pcm.size() != kPcmSamplesPerFrame) {
     throw std::invalid_argument("AMR-WB encoding requires exactly 320 PCM samples");
   }
@@ -315,13 +321,14 @@ std::vector<std::uint8_t> AmrWbCodec::encode(std::span<const std::int16_t> pcm, 
   std::array<short, kPcmSamplesPerFrame> input{};
   std::copy(pcm.begin(), pcm.end(), input.begin());
   std::array<unsigned char, 64> encoded{};
-  const int encoded_size = E_IF_encode(encoder_, mode, input.data(), encoded.data(), 0);
+  const int encoded_size = E_IF_encode(encoder_, mode, input.data(), encoded.data(), dtx ? 1 : 0);
   if (encoded_size <= 0 || static_cast<std::size_t>(encoded_size) > encoded.size()) {
     throw std::runtime_error("AMR-WB encoder failed");
   }
   std::vector<std::uint8_t> frame(encoded.begin(), encoded.begin() + encoded_size);
   const auto info = validate_storage_frame(frame);
-  if (info.frame_type != static_cast<std::uint8_t>(mode)) {
+  const bool silence = dtx && (info.frame_type == kFrameTypeSid || info.frame_type == kFrameTypeNoData);
+  if (info.frame_type != static_cast<std::uint8_t>(mode) && !silence) {
     throw std::runtime_error("AMR-WB encoder returned an unexpected frame type");
   }
   return frame;
@@ -342,77 +349,114 @@ std::vector<std::int16_t> AmrWbCodec::decode(std::span<const std::uint8_t> stora
 }
 
 //------------------------------------------------------------------------------
-// RFC 4867 sections 4.3 and 4.4: packs one storage frame as a single-frame AMR-WB RTP payload, in
-// bandwidth-efficient or octet-aligned mode, with CMR=15 (no mode request) and F=0.
-std::vector<std::uint8_t> pack_amr_wb(std::span<const std::uint8_t> storage_frame, bool octet_aligned) {
-  const auto info = validate_storage_frame(storage_frame);
+// TS 26.191, TS 26.192: 20 ms without a frame.
+std::vector<std::int16_t> AmrWbCodec::fill() {
+  constexpr std::array<std::uint8_t, 1> no_data{(kFrameTypeNoData << 3U) | 0x04U};
+  return decode(no_data);
+}
+
+//------------------------------------------------------------------------------
+bool amr_wb_comfort_noise(std::span<const std::uint8_t> storage_frame) {
+  if (storage_frame.empty()) return false;
+  const auto type = static_cast<std::uint8_t>((storage_frame.front() >> 3U) & 0x0fU);
+  return type == kFrameTypeSid || type == kFrameTypeNoData;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4867 sections 4.3 and 4.4: packs storage frames as one AMR-WB RTP payload, in bandwidth-efficient or
+// octet-aligned mode, with CMR=15 (no mode request): the table of contents, F=1 on every entry but the last, then the
+// speech bits of each frame.
+std::vector<std::uint8_t> pack_amr_wb_frames(std::span<const std::vector<std::uint8_t>> storage_frames,
+                                             bool octet_aligned) {
+  if (storage_frames.empty() || storage_frames.size() > kMaximumFramesPerPacket)
+    throw std::invalid_argument("an AMR-WB payload has 1 to 12 frames");
+  std::vector<FrameInfo> infos;
+  std::size_t speech_bits = 0, speech_bytes = 0;
+  for (const auto &frame : storage_frames) {
+    infos.push_back(validate_storage_frame(frame));
+    speech_bits += infos.back().speech_bits;
+    speech_bytes += infos.back().speech_bytes;
+  }
   if (octet_aligned) {
-    const auto canonical = canonical_storage_frame(storage_frame, info);
     std::vector<std::uint8_t> payload;
-    payload.reserve(storage_frame.size() + 1U);
+    payload.reserve(1U + infos.size() + speech_bytes);
     payload.push_back(0xf0); // CMR=15 and four reserved zero bits.
-    payload.insert(payload.end(), canonical.begin(), canonical.end());
+    for (std::size_t index = 0; index < infos.size(); ++index) {
+      const auto header = canonical_storage_frame(storage_frames[index], infos[index]).front();
+      payload.push_back(static_cast<std::uint8_t>(header | (index + 1U < infos.size() ? 0x80U : 0U)));
+    }
+    for (std::size_t index = 0; index < infos.size(); ++index) {
+      const auto canonical = canonical_storage_frame(storage_frames[index], infos[index]);
+      payload.insert(payload.end(), canonical.begin() + 1, canonical.end());
+    }
     return payload;
   }
-
-  const std::size_t meaningful_bits = 4U + 6U + info.speech_bits;
-  std::vector<std::uint8_t> payload((meaningful_bits + 7U) / 8U, 0);
-  for (std::size_t bit = 0; bit < 4; ++bit) {
-    set_bit(payload, bit, true); // CMR=15.
+  std::vector<std::uint8_t> payload((4U + 6U * infos.size() + speech_bits + 7U) / 8U, 0);
+  std::size_t position = 0;
+  for (; position < 4; ++position) set_bit(payload, position, true); // CMR=15.
+  for (std::size_t index = 0; index < infos.size(); ++index) {
+    set_bit(payload, position++, index + 1U < infos.size());
+    for (std::size_t bit = 0; bit < 4; ++bit)
+      set_bit(payload, position++, (infos[index].frame_type & (0x08U >> bit)) != 0);
+    set_bit(payload, position++, infos[index].good_quality);
   }
-  // F=0 at bit 4. FT occupies bits 5..8 and Q is bit 9.
-  for (std::size_t bit = 0; bit < 4; ++bit) {
-    set_bit(payload, 5U + bit, (info.frame_type & (0x08U >> bit)) != 0);
-  }
-  set_bit(payload, 9U, info.good_quality);
-  for (std::size_t bit = 0; bit < info.speech_bits; ++bit) {
-    set_bit(payload, 10U + bit, get_bit(storage_frame.subspan(1), bit));
+  for (std::size_t index = 0; index < infos.size(); ++index) {
+    const auto speech = std::span<const std::uint8_t>(storage_frames[index]).subspan(1);
+    for (std::size_t bit = 0; bit < infos[index].speech_bits; ++bit)
+      set_bit(payload, position++, get_bit(speech, bit));
   }
   return payload;
 }
 
 //------------------------------------------------------------------------------
-// RFC 4867 sections 4.3 and 4.4: unpacks a single-frame AMR-WB RTP payload (bandwidth-efficient or
-// octet-aligned) into a storage frame; compound payloads are refused.
+// RFC 4867 sections 4.3 and 4.4: packs one storage frame as an AMR-WB RTP payload.
+std::vector<std::uint8_t> pack_amr_wb(std::span<const std::uint8_t> storage_frame, bool octet_aligned) {
+  const std::vector<std::uint8_t> frame(storage_frame.begin(), storage_frame.end());
+  return pack_amr_wb_frames({&frame, 1}, octet_aligned);
+}
+
+//------------------------------------------------------------------------------
+// RFC 4867 sections 4.3 and 4.4: unpacks an AMR-WB RTP payload (bandwidth-efficient or octet-aligned) into its
+// storage frames: the table of contents up to the entry with F=0, then the speech bits. Refused: a reserved frame
+// type, more than 12 frames (240 ms, the maxptime of TS 26.179 clause 4.1.3) and a payload of another size than its
+// table of contents says.
+std::vector<std::vector<std::uint8_t>> unpack_amr_wb_frames(std::span<const std::uint8_t> payload,
+                                                            bool octet_aligned) {
+  const std::size_t payload_bits = payload.size() * 8U;
+  std::size_t position = octet_aligned ? 8U : 4U; // the CMR, octet-aligned with four reserved bits
+  std::vector<FrameInfo> infos;
+  for (bool follows = true; follows;) {
+    if (infos.size() == kMaximumFramesPerPacket) throw std::invalid_argument("too many frames in an AMR-WB payload");
+    if (position + (octet_aligned ? 8U : 6U) > payload_bits) throw std::invalid_argument("truncated AMR-WB payload");
+    follows = get_bit(payload, position++);
+    std::uint8_t frame_type = 0;
+    for (std::size_t bit = 0; bit < 4; ++bit)
+      frame_type = static_cast<std::uint8_t>((frame_type << 1U) | (get_bit(payload, position++) ? 1U : 0U));
+    infos.push_back(frame_info(frame_type, get_bit(payload, position++)));
+    if (octet_aligned) position += 2U; // padding bits
+  }
+  std::size_t speech_bits = 0;
+  for (const auto &info : infos) speech_bits += octet_aligned ? info.speech_bytes * 8U : info.speech_bits;
+  if (payload.size() != (position + speech_bits + 7U) / 8U)
+    throw std::invalid_argument("incorrect AMR-WB payload size");
+  std::vector<std::vector<std::uint8_t>> frames;
+  for (const auto &info : infos) {
+    std::vector<std::uint8_t> frame(info.speech_bytes + 1U, 0);
+    frame[0] = static_cast<std::uint8_t>((info.frame_type << 3U) | (info.good_quality ? 0x04U : 0U));
+    for (std::size_t bit = 0; bit < info.speech_bits; ++bit)
+      set_bit(std::span<std::uint8_t>(frame).subspan(1), bit, get_bit(payload, position + bit));
+    position += octet_aligned ? info.speech_bytes * 8U : info.speech_bits;
+    frames.push_back(std::move(frame));
+  }
+  return frames;
+}
+
+//------------------------------------------------------------------------------
+// RFC 4867 sections 4.3 and 4.4: unpacks an AMR-WB RTP payload of exactly one frame.
 std::vector<std::uint8_t> unpack_amr_wb(std::span<const std::uint8_t> payload, bool octet_aligned) {
-  if (octet_aligned) {
-    if (payload.size() < 2U) {
-      throw std::invalid_argument("truncated octet-aligned AMR-WB payload");
-    }
-    if ((payload[1] & 0x80U) != 0) {
-      throw std::invalid_argument("compound AMR-WB payload is unsupported");
-    }
-    const auto info = frame_info(static_cast<std::uint8_t>((payload[1] >> 3U) & 0x0fU), (payload[1] & 0x04U) != 0);
-    if (payload.size() != info.speech_bytes + 2U) {
-      throw std::invalid_argument("incorrect octet-aligned AMR-WB payload size");
-    }
-    return canonical_storage_frame(payload.subspan(1), info);
-  }
-
-  if (payload.size() < 2U) {
-    throw std::invalid_argument("truncated bandwidth-efficient AMR-WB payload");
-  }
-  if (get_bit(payload, 4)) {
-    throw std::invalid_argument("compound AMR-WB payload is unsupported");
-  }
-  std::uint8_t frame_type = 0;
-  for (std::size_t bit = 0; bit < 4; ++bit) {
-    frame_type = static_cast<std::uint8_t>((frame_type << 1U) | (get_bit(payload, 5U + bit) ? 1U : 0U));
-  }
-  const bool good_quality = get_bit(payload, 9);
-  const auto info = frame_info(frame_type, good_quality);
-  const std::size_t meaningful_bits = 10U + info.speech_bits;
-  const std::size_t expected_size = (meaningful_bits + 7U) / 8U;
-  if (payload.size() != expected_size) {
-    throw std::invalid_argument("incorrect bandwidth-efficient AMR-WB payload size");
-  }
-  std::vector<std::uint8_t> frame(info.speech_bytes + 1U, 0);
-  frame[0] = static_cast<std::uint8_t>((frame_type << 3U) | (good_quality ? 0x04U : 0U));
-  for (std::size_t bit = 0; bit < info.speech_bits; ++bit) {
-    set_bit(std::span<std::uint8_t>(frame).subspan(1), bit, get_bit(payload, 10U + bit));
-  }
-
-  return frame;
+  auto frames = unpack_amr_wb_frames(payload, octet_aligned);
+  if (frames.size() != 1U) throw std::invalid_argument("an AMR-WB payload of one frame was expected");
+  return std::move(frames.front());
 }
 
 //------------------------------------------------------------------------------
@@ -662,6 +706,6 @@ void write_wav(const std::filesystem::path &path, std::span<const std::int16_t> 
 std::vector<std::uint8_t> relay_payload(std::span<const std::uint8_t> payload, RtpCodec codec, bool from_octet_aligned,
                                         bool to_octet_aligned) {
   if (codec != RtpCodec::amr_wb) return {payload.begin(), payload.end()};
-  return pack_amr_wb(unpack_amr_wb(payload, from_octet_aligned), to_octet_aligned);
+  return pack_amr_wb_frames(unpack_amr_wb_frames(payload, from_octet_aligned), to_octet_aligned);
 }
 } // namespace mcx

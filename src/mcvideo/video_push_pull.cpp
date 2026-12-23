@@ -169,6 +169,7 @@ SipResponse McvideoServer::server_video_invite(const SipMessage &message, const 
   leg->local.direction = push ? "recvonly" : "sendonly";
   response.status_code = 200;
   response.local_media = leg->local;
+  if (leg->remote) response.local_media->mode_set = leg->remote->mode_set; // RFC 4867 section 8.3.1
   response.contact_uri = session->uri;
   response.focus = true;
   McpttInfo answer;

@@ -257,6 +257,7 @@ void McServer::pre_session_offer(const SipMessage &message, const User &user, Si
 
   response.status_code = 200;
   response.local_media = session->local;
+  response.local_media->mode_set = offer.mode_set; // RFC 4867 section 8.3.1: returned unmodified
   response.contact_uri = session->uri;
   response.headers.push_back({"P-Asserted-Identity", "<" + pre_established_uri() + ">"});
   response.headers.push_back({"Supported", "norefersub"});
@@ -1366,7 +1367,16 @@ void McServer::pre_session_dispatch(const std::shared_ptr<PreSession> &session, 
 // P-Answer-State and the called party) and clause 9.3.2.4.11 (a failure: Disconnect, the call ends). For any other
 // leg, the SIP answer.
 void McServer::answer_leg(const std::shared_ptr<Leg> &leg, const SipResponse &response) {
-  if (leg->pre_session.empty()) return sip_.answer(leg->dialog, response);
+  if (leg->pre_session.empty()) {
+    // An answer made before the invited members answered (kept in Leg::answer) takes the modes they can receive.
+    auto answer = response;
+    if (answer.local_media && leg->session) {
+      const auto now = answer_media(*leg);
+      answer.local_media->mode_set = now.mode_set;
+      answer.local_media->ptime = now.ptime;
+    }
+    return sip_.answer(leg->dialog, answer);
+  }
   // TS 24.379 11.1.6.3.1.4 p3 1), p4 1) and p5 1): over a pre-established session the responses to the call's INVITE
   // are not forwarded; the media plane (Connect, Disconnect) tells the client.
   pre_session_answer(leg, response);

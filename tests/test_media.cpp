@@ -119,9 +119,80 @@ void test_rfc4867_literals() {
 }
 
 //------------------------------------------------------------------------------
+// RFC 4867 sections 4.3.2 and 4.4.2 with TS 26.179 clause 4.1.3 (maxptime 240): payloads of several frames, the
+// F bit set on every table of contents entry but the last, and the relay between the two payload formats.
+void test_amr_compound_payloads() {
+  const std::vector<std::uint8_t> no_data{0x7c};
+  const std::vector<std::vector<std::uint8_t>> silent{no_data, no_data};
+  // CMR 1111, then F=1 FT=1111 Q=1 and F=0 FT=1111 Q=1: 1111 111111 011111.
+  check(mcx::pack_amr_wb_frames(silent) == std::vector<std::uint8_t>({0xff, 0xdf}),
+        "two NO_DATA frames, bandwidth-efficient, match the literal bits");
+  check(mcx::pack_amr_wb_frames(silent, true) == std::vector<std::uint8_t>({0xf0, 0xfc, 0x7c}),
+        "two NO_DATA frames, octet-aligned, match the literal octets");
+
+  std::vector<std::uint8_t> low(18, 0), high(33, 0), sid(6, 0);
+  low[0] = 0x04; // FT=0, 132 bits
+  low[1] = 0x81;
+  low[17] = 0x10;
+  high[0] = 0x14; // FT=2, 253 bits
+  high[1] = 0x7e;
+  high[32] = 0x08;
+  sid[0] = 0x4c; // FT=9, 40 bits
+  sid[5] = 0xa5;
+  const std::vector<std::vector<std::uint8_t>> mixed{low, high, no_data, sid};
+  const auto efficient = mcx::pack_amr_wb_frames(mixed);
+  const auto aligned = mcx::pack_amr_wb_frames(mixed, true);
+  check(efficient.size() == (4 + 4 * 6 + 132 + 253 + 40 + 7) / 8 && aligned.size() == 1 + 4 + 17 + 32 + 5,
+        "sizes of a payload of four frames");
+  check(mcx::unpack_amr_wb_frames(efficient) == mixed && mcx::unpack_amr_wb_frames(aligned, true) == mixed,
+        "a payload of four frames recovers them");
+  check(mcx::relay_payload(efficient, mcx::RtpCodec::amr_wb, false, true) == aligned &&
+            mcx::relay_payload(aligned, mcx::RtpCodec::amr_wb, true, false) == efficient,
+        "the relay repacks a payload of four frames");
+  check_throws([&] { (void)mcx::unpack_amr_wb(efficient); }, "several frames are rejected by the single-frame API");
+
+  const std::vector<std::vector<std::uint8_t>> twelve(12, low), thirteen(13, low);
+  check(mcx::unpack_amr_wb_frames(mcx::pack_amr_wb_frames(twelve)) == twelve, "12 frames, 240 ms, in a payload");
+  check_throws([&] { (void)mcx::pack_amr_wb_frames(thirteen); }, "13 frames are not packed");
+  check_throws([&] { (void)mcx::pack_amr_wb_frames({}); }, "no frames are not packed");
+  std::vector<std::uint8_t> long_toc(14, 0xfc);
+  long_toc[0] = 0xf0;
+  long_toc.back() = 0x7c;
+  check_throws([&] { (void)mcx::unpack_amr_wb_frames(long_toc, true); }, "13 frames are not unpacked");
+}
+
+//------------------------------------------------------------------------------
+// TS 26.193 and TS 26.194: with discontinuous transmission silence becomes SID and NO_DATA frames and speech stays
+// speech; TS 26.191 and TS 26.192: a missing frame is filled with 20 ms of comfort noise or concealment.
+void test_amr_discontinuous_transmission() {
+  mcx::AmrWbCodec codec, plain, receiver;
+  std::vector<std::int16_t> silence(320, 0), tone(320);
+  int sid = 0, no_data = 0, paused = 0;
+  for (int index = 0; index < 100; ++index) {
+    const auto frame = codec.encode(silence, 2, true);
+    const auto type = (frame.front() >> 3U) & 0x0fU;
+    sid += type == 9;
+    no_data += type == 15;
+    paused += mcx::amr_wb_comfort_noise(frame);
+    check(!mcx::amr_wb_comfort_noise(plain.encode(silence, 2)), "without DTX silence is sent as speech frames");
+    check(receiver.decode(frame).size() == 320, "SID and NO_DATA frames decode to 20 ms");
+  }
+  check(sid > 5 && no_data > sid && paused == sid + no_data, "silence is sent as SID and NO_DATA frames");
+  int speech = 0;
+  for (int index = 0; index < 50; ++index) {
+    for (int sample = 0; sample < 320; ++sample)
+      tone[sample] = static_cast<std::int16_t>(
+          12000 * std::sin(2 * 3.14159265 * (200 + 10 * (index % 25)) * (index * 320 + sample) / 16000.0));
+    speech += !mcx::amr_wb_comfort_noise(codec.encode(tone, 2, true));
+  }
+  check(speech > 40, "sound is sent as speech frames with DTX");
+  check(receiver.fill().size() == 320, "a missing frame is filled with 20 ms");
+}
+
+//------------------------------------------------------------------------------
 // RFC 4867 sections 4.3 and 4.4: empty, reserved, truncated and overlong frames are rejected; padding
-// and reserved bits are ignored on reception and canonicalized; a reserved CMR is ignored; a compound payload
-// and excess octet-aligned data are rejected by the single-frame API.
+// and reserved bits are ignored on reception and canonicalized; a reserved CMR is ignored; a truncated compound payload
+// and excess octet-aligned data are rejected.
 void test_amr_payload_rejection() {
   check_throws([&] { (void)mcx::pack_amr_wb({}); }, "empty AMR-WB frame is rejected");
 
@@ -150,7 +221,7 @@ void test_amr_payload_rejection() {
 
   const std::array<std::uint8_t, 2> compound_toc{0xf8, 0x40};
   check_throws([&] { (void)mcx::unpack_amr_wb(compound_toc); },
-               "compound bandwidth-efficient payload is rejected by single-frame API");
+               "truncated compound bandwidth-efficient payload is rejected");
 
   const std::array<std::uint8_t, 2> invalid_payload_padding{0xf7, 0xc1};
   check(mcx::unpack_amr_wb(invalid_payload_padding) == std::vector<std::uint8_t>({0x7c}),
@@ -404,6 +475,8 @@ void test_recording_order() {
 int main() {
   test_rfc4867_literals();
   test_amr_payload_rejection();
+  test_amr_compound_payloads();
+  test_amr_discontinuous_transmission();
   test_rtp_literals_and_bounds();
   test_srtp_round_trip_authentication_and_replay();
   test_real_codec_all_modes_and_loss();

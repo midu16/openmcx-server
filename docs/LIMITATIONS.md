@@ -76,7 +76,8 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
 - **Keys through a restart or a log-off of the client.** TS 33.180 clause 5.11.2 keeps the CSKs, GMKs, KMS key sets and
   tokens in the UE through power cycles and log-offs. The clients (Linux and Android) keep them in memory only and fetch
   them again from the IdMS, KMS and GMS; kept keys would serve off-network use, which they do not have. Kept are the
-  refresh token (Linux, `oauth.refresh_token_file`, a file only its owner reads), the pre-provisioned TrK and InK and
+  refresh token (Linux: `oauth.refresh_token_file`, a file only its owner reads; Android: encrypted with a key of the
+  Android Keystore, deleted at log-off), the pre-provisioned TrK and InK and
   the TLS key.
 - **End of the user's access.** When the access token expires without a new one, the clients delete the CSKs, GMKs, PCKs,
   MBMS keys and the access token, and a refresh token that the IdMS refused (TS 33.180 clause 5.11.2). A refresh token
@@ -165,6 +166,12 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   DP_AES_128_GCM or DP_AES_256_GCM (table 8.5.4.1-1, spec defect, reported): DP_AES_256_GCM, which OpenMCS accepts for
   MCData signalling under the CSK (annex F.1.5), is recognised only when the profile names its code
   (`key_parameter_profile.algorithm_256`), and OpenMCS sends DP_AES_128_GCM (the default of NOTE 6).
+- **RTP profile of an MCPTT offer (deviation from TS 26.179 clause 4.1.2).** The clause says that an MCPTT client "shall
+  not reject an SDP offer due to offered RTP profile being either "RTP/AVP" or "RTP/SAVP"". The Linux client does, on
+  purpose: its `security.protect_media` setting decides the profile of its MCPTT calls, and an offer with the other one
+  is refused, so that a client set to protect its speech is not brought into a call in the clear. Both profiles are
+  supported, one per setting. This holds for the MCPTT calls of the Linux client only: its MCVideo calls and the
+  on-demand calls of the Android client follow the offered profile, and protected media are refused only without the key.
 - **SSRCs under shared keys.** Each endpoint keeps the history of RFC 7714 section 8.4: an SSRC it issued, or one it
   holds a stream for under its keys, is not given out again. The MC client and the MC server both protect SRTCP under
   the client's CSK. The SSRC the other side allocates for an endpoint's floor or transmission control messages (TS
@@ -417,9 +424,27 @@ What the present standalone edition of OpenMCS does not do, and the limits of wh
   clauses 9.2.1.3.2 step 1, 22.3.2.1.2 step 1) is not run in a lab: with separate servers each relay leg of the
   participating server has its leg at the controlling server, so the controlling server runs out of ports first.
 - **Jitter.** The servers relay RTP as it arrives: no jitter buffer, no loss or reordering handling at the media
-  distribution function (it does not decode what it relays). The Linux client reorders received speech and conceals
-  its losses with silence (`media.reorder_ms`); it has no adaptive playout delay, no decoder-based concealment, and
-  does neither for multi-talker mixing, live audio (`media.live`) or video.
+  distribution function (it does not decode what it relays). The Linux client reorders received speech and its decoder
+  conceals the losses (`media.reorder_ms`; TS 26.179 clause 4.1.1). Over an MBMS subchannel the wait for a missing packet
+  follows the delay seen (160 to 640 ms). It writes the speech as it decodes it and has no playout clock: whoever plays
+  it (the dispatcher position plays with 60 ms in hand) takes up the rest. Multi-talker speech is concealed, not
+  reordered; video is neither.
+- **AMR-WB formats (TS 26.179 clause 4.1.3, RFC 4867).** Of several formats offered the first AMR-WB one that can be
+  used is taken: 16 kHz, one channel, bandwidth-efficient or octet-aligned, without CRCs, robust sorting and
+  interleaving. Protected speech must be bandwidth-efficient with payload type 96, since the server relays it encrypted
+  and cannot repack it: an offer without that format is refused (488).
+- **Codec modes in a call (RFC 4867 section 8.1).** The server tells each client, in the `mode-set` of its offer or
+  answer, the modes the other clients known at that time accept, and refuses (488) one that shares none with them. A
+  client that joins later with fewer modes does not cause a new offer to those already in the call: speech in a mode it
+  does not have can then reach it. A client that offered a `mode-set` gets it back unmodified (section 8.3.1), so it is
+  not told of a narrower one. Every client here takes all modes; this concerns clients of other vendors.
+- **Discontinuous transmission (TS 26.179 clause 4.1.1, TS 26.193).** Every client receives it, with comfort noise. The
+  Linux client sends it with `media.dtx` (off by default). The Android app cannot ask for it: Android's encoder interface
+  has no such setting, so it is sent only by a phone whose AMR-WB encoder does so by itself.
+- **H.264 profile (TS 26.281 clause 4.1.1).** The clients send and name Constrained Baseline Profile, level 3.1, which
+  the clause requires. Constrained High Profile, which it recommends ("should"), is not offered.
+- **Audio of MCVideo on the Linux client (TS 26.281 clause 4.1.2).** It negotiates the audio stream of an MCVideo call
+  but neither sends nor plays audio in it; the Android app does both.
 
 ### MCPTT
 
