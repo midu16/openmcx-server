@@ -154,11 +154,19 @@ wait_for 'client-a on the prearranged group operations' "on(['client-a'], '$PREA
 mcx client-a chat
 wait_for 'a chat call on the prearranged group: 404 with warning 117' "rejected('client-a', 404, '117 the group identity indicated in the request is a prearranged group')"
 
-step '10. Implicit affiliation: client-d leaves the group, then joins the chat anyway'
+step '10. Implicit affiliation: a normal call needs the affiliation, a chat join makes it'
+# The server checks the call type against the group type (TS 24.379 clause 10.1.1.4.2 step 5) before the
+# affiliation (step 14), so the normal call goes to the prearranged group: on the chat group it would get warning 118.
+mcx client-d group "$PREARRANGED"
+wait_for 'client-d on the prearranged group operations' "on(['client-d'], '$PREARRANGED')"
 mcx client-d deaffiliate
 wait_for 'client-d not affiliated' "not st('client-d').get('affiliated')"
 mcx client-d call force
 wait_for 'a normal call while not affiliated: 403 with warning 120' "rejected('client-d', 403, '120 user is not affiliated to this group')"
+mcx client-d group "$CHAT"
+wait_for 'client-d on the chat group' "on(['client-d'], '$CHAT')"
+mcx client-d deaffiliate
+wait_for 'client-d not affiliated' "not st('client-d').get('affiliated')"
 mcx client-d chat
 wait_for 'the chat join is accepted' "chat_active(['client-d'])"
 wait_for 'and the server affiliated client-d' "st('client-d').get('affiliated')"

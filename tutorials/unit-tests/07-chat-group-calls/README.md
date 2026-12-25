@@ -120,13 +120,13 @@ docker compose exec client-b mcx-client --config /config/client-b.json --command
 | 7 | `client-b: hangup`, `client-c: hangup` | With one participant left after others had joined, the server releases the session with a BYE to client-a (clause 6.3.8.1 item 2). |
 | 8 | `client-d: chat` | client-d joins alone; nobody joins it and nobody talks, and after 20 s the server releases the session. |
 | 9 | `client-a: call`, `client-a: group sip:operations@mcx.test`, `client-a: chat` | The call type must match the group: a prearranged call on a chat group gets 404 (Not Found) with warning 118, a chat call on a prearranged group 404 with warning 117 (clause 6.3.5.2 steps 5c and 5d). |
-| 10 | `client-d: deaffiliate`, `client-d: call force`, `client-d: chat` | client-d is no longer affiliated: a normal call gets 403 with warning 120 "user is not affiliated to this group", but the chat join is accepted and the server affiliates client-d itself (implicit affiliation, clauses 9.2.2.3.6 to 9.2.2.3.8), telling it by an affiliation NOTIFY. |
+| 10 | `client-d: group operations`, `deaffiliate`, `call force`; `client-d: group operations-chat`, `deaffiliate`, `chat` | client-d is not affiliated to the prearranged group operations: its normal call there gets 403 with warning 120 "user is not affiliated to this group" (TS 24.379 clause 10.1.1.4.2 step 14; the group type is checked first, step 5, so on the chat group the same call would get 404 with warning 118). Not affiliated to the chat group either, client-d joins the chat: the join is accepted and the server affiliates client-d itself (implicit affiliation, clauses 9.2.2.3.6 to 9.2.2.3.8), telling it by an affiliation NOTIFY. |
 | 11 | `client-c: group …preconfigured`, `chat`; `client-c: group …regrouped`, `chat` | On a group for preconfigured use only, client-c's own client refuses the chat call: the user is told that calls are not allowed and nothing is sent (clause 10.1.2.2.1.1 step 1A; the server would answer 403 with warning 167, clause 10.1.2.4.1.1 step 4 b)). On a regrouped group the server refuses it: 403 with warning 148 (step 4 c)). |
 
 ## 4. Look at the capture
 
 The script `run.sh` copies the capture of your run to `captures/07-chat-group-calls-run.pcap.gz`. The folder also holds a reference run,
-[`captures/07-chat-group-calls-full.pcap.gz`](captures/07-chat-group-calls-full.pcap.gz) (151 KB, 2 708 frames): the frame numbers below and in the call flow are
+[`captures/07-chat-group-calls-full.pcap.gz`](captures/07-chat-group-calls-full.pcap.gz) (159 KB, 2 757 frames): the frame numbers below and in the call flow are
 those of the reference. Wireshark opens the compressed file directly (or `gunzip` it first).
 
 The capture filter is `ip and not host 172.31.7.1 and (tcp port 5060 or (udp and not port 53) or icmp)`:
@@ -156,31 +156,33 @@ meaning is "Another MCPTT client has permission" (TS 24.380 clause 8.2.6.2).
 
 What to look for, in the reference run:
 
-- **The first join** (frames 612 to 645): client-a's INVITE (619, after the 407 to 612) with
-  `<session-type>chat</session-type>`. The server answers 200 OK (623, to client-a 627) with no 180 Ringing before
-  it, and a Contact with `isfocus` and the session URI. Floor Idle (630), then client-a's conference subscription
-  (633) and its first roster (645). No INVITE goes from the server to anyone.
-- **The second join** (frames 657 to 679): client-b's INVITE (664) gets the same session URI in its 200 OK (672);
-  the server sends client-b a Floor Idle (677) and client-a a new roster (679).
-- **Floor control** (frames 718 to 2133): client-a's Floor Request (718), Floor Granted (719), Floor Taken to client-b
-  (720), client-a's speech from 723. client-b's Floor Request (767) is answered with Floor Deny (769). client-a's
-  Floor Release (1400) and Floor Idle (1402); then client-b's request (1406), grant (1407), speech from 1411 and
-  release (2133). 337 and 355 RTP packets reach the listener, about 6.7 and 7.1 s of speech.
-- **One too many** (frames 2212 to 2227): client-d's INVITE (2219) is refused with 486 and `Warning: 399 mcptt-server "122
-  too many participants"` (2223, to client-d 2227).
-- **The creator leaves and comes back** (frames 2238 to 2287): client-a's BYE (2241) ends only its own part: its
-  conference subscription ends (NOTIFY `terminated`, 2256), client-b's roster drops it (2254), and the server sends
-  no BYE to anyone. client-a's new INVITE (2279) joins the same session (200 OK 2287).
-- **Release when one is left** (frames 2351 to 2417): client-b leaves (2354) and the session goes on; client-c leaves
-  (2387) and the server releases client-a with a BYE (2397, to client-a 2404). client-a answers 200 OK (2409) and its
-  subscription ends (2417).
-- **Release when nobody talks** (frames 2423 to 2482): client-d's lone session starts at 2437 (33.8 s) and the
-  server's BYE comes at 2482 (53.8 s), 20 s later.
-- **Call type and group checks** (frames 2495 to 2704): 404 with warning 118 (2506) and 117 (2543), then 403 with
-  warning 120 (2581) and 148 (2700). On the preconfigured group client-c makes the check of step 11 itself and sends
-  no INVITE, so there is no warning 167.
-- **Implicit affiliation** (frames 2590 to 2640): client-d's chat INVITE (2596) is accepted (200 OK 2600), and the
-  server tells client-d of its new affiliation with a presence NOTIFY (2602). client-d leaves (2639).
+- **The first join** (frames 609 to 642): client-a's INVITE (616, after the 407 to 609) with
+  `<session-type>chat</session-type>`. The server answers 200 OK (620, to client-a 624) with no 180 Ringing before
+  it, and a Contact with `isfocus` and the session URI. Floor Idle (627), then client-a's conference subscription
+  (630) and its first roster (642). No INVITE goes from the server to anyone.
+- **The second join** (frames 654 to 676): client-b's INVITE (661) gets the same session URI in its 200 OK (669);
+  the server sends client-b a Floor Idle (674) and client-a a new roster (676).
+- **Floor control** (frames 715 to 2130): client-a's Floor Request (715), Floor Granted (716), Floor Taken to client-b
+  (717), client-a's speech from 720. client-b's Floor Request (754) is answered with Floor Deny (755). client-a's
+  Floor Release (1397) and Floor Idle (1399); then client-b's request (1403), grant (1404), speech from 1408 and
+  release (2130). 337 and 355 RTP packets reach the listener, about 6.7 and 7.1 s of speech.
+- **One too many** (frames 2207 to 2228): client-d's INVITE (2214) is refused with 486 and `Warning: 399 mcptt-server "122
+  too many participants"` (2218, to client-d 2228).
+- **The creator leaves and comes back** (frames 2233 to 2282): client-a's BYE (2236) ends only its own part: its
+  conference subscription ends (NOTIFY `terminated`, 2253), client-b's roster drops it (2247), and the server sends
+  no BYE to anyone. client-a's new INVITE (2274) joins the same session (200 OK 2282).
+- **Release when one is left** (frames 2346 to 2411): client-b leaves (2349) and the session goes on; client-c leaves
+  (2382) and the server releases client-a with a BYE (2391, to client-a 2398). client-a answers 200 OK (2403) and its
+  subscription ends (2411).
+- **Release when nobody talks** (frames 2418 to 2476): client-d's lone session starts at 2432 (33.5 s) and the
+  server's BYE comes at 2476 (53.5 s), 20 s later.
+- **Call type and group checks** (frames 2490 to 2753): 404 with warning 118 (2501) and 117 (2538), then 403 with
+  warning 120 (2594, on the prearranged group: step 10) and 148 (2749). On the preconfigured group client-c makes
+  the check of step 11 itself and sends no INVITE, so there is no warning 167.
+- **Implicit affiliation** (frames 2583 to 2688): on the prearranged group operations, which client-d has left,
+  its normal call (INVITE 2590) gets 403 with warning 120 (2594, to client-d 2598). Back on the chat group and not
+  affiliated to it either, client-d's chat INVITE (2645) is accepted (200 OK 2649), and the server tells client-d of its
+  new affiliation with a presence NOTIFY (2654). client-d leaves (2688).
 
 ## 5. Stop or start over
 
