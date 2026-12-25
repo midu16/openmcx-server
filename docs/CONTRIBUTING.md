@@ -22,6 +22,10 @@ covers every OpenMCS repository.
 - [Entity CLA](https://openmcs.com/community/contribute/cla-entity/): an organisation lets its people contribute and
   lists who is covered.
 
+The CI checks it ([CI, section 4](CI.md#4-contributor-licence-agreement)): once your agreement is received, a
+maintainer adds your GitHub account and the e-mail addresses you commit with, as hashes, to `.github/cla/signers.json`.
+Commit with one of those addresses, or with one linked to your GitHub account.
+
 ## 3. Build
 
 Everything builds in Docker; nothing is installed on the host. The images and the commands are in
@@ -53,6 +57,9 @@ procedure, add a scenario that covers it, including the negative case
 
 - Follow the [coding style](CODING_STYLE.md). `tools/format` formats C++, Go and Python; `tools/format --check`
   and `tools/lint` check them in the `openmcx-lint` image. Formatting changes go in commits of their own.
+- Every pull request runs the [CI](CI.md) checks: licence lines, pinned dependencies, a secret scan, formatting and lint
+  of the changed files, and the image builds with the unit tests. `tools/ci/gate origin/main` and
+  `tools/ci/static origin/main` run the first ones by hand.
 - Cite the specification: the file header names the specifications and versions, and every function names the deepest
   clause it implements. Mark deviations (`// Deviation from TS … clause …: … because …`) and gaps
   (`// Not implemented: TS … clause …`).

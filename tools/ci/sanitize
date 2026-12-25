@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# CI stage 5, memory leaks and safety (docs/CI.md): the C++ unit tests built with AddressSanitizer,
+# LeakSanitizer and UndefinedBehaviorSanitizer, and the Go tests with the race detector, in the development image.
+#
+#   tools/ci/sanitize [DEV_IMAGE]      DEV_IMAGE defaults to openmcx-dev:0.7
+#
+# Fails on a leak, a heap or stack error, undefined behaviour (-fno-sanitize-recover) or a data race. AddressSanitizer
+# and LeakSanitizer write their reports to files (log_path), printed when a test fails; an UndefinedBehaviorSanitizer
+# report of a program that a test runs with its output captured (the SIP engine of tests/run_sip_tls.py) is only in
+# that output: rerun the test by hand to see it. Output in artifacts/ci/sanitize/: the ctest and go test logs and
+# reports/. OpenMCS build tooling, no 3GPP behaviour.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+image=${1:-openmcx-dev:0.7}
+out=$PWD/artifacts/ci/sanitize
+rm -rf "$out"; mkdir -p "$out"
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOFLAGS=-mod=vendor \
+  -v "$PWD:/src:ro" -v "$out:/out" "$image" bash -c '
+set -uo pipefail
+flags="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined"
+status=0
+start=$SECONDS
+cmake -S /src -B /tmp/build -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="$flags" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" > /out/cmake.log 2>&1 \
+  && cmake --build /tmp/build -j"$(nproc)" >> /out/cmake.log 2>&1 || { tail -30 /out/cmake.log; exit 2; }
+echo "C++ sanitizer build: $((SECONDS - start)) s"
+# diameter_sctp needs SCTP in the kernel, which a CI runner or a container may not have; the build stage skips it too.
+mkdir -p /out/reports
+if ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1:log_path=/out/reports/asan \
+  UBSAN_OPTIONS=print_stacktrace=1:log_path=/out/reports/ubsan \
+  ctest --test-dir /tmp/build -E diameter_sctp -j"$(nproc)" --output-on-failure > /out/ctest.log 2>&1; then
+  echo "C++ unit tests under ASan, LSan and UBSan: $(grep -o "[0-9]* tests failed out of [0-9]*" /out/ctest.log | sed "s/ tests failed out of / failed of /") tests"
+else
+  grep -E "tests passed|\*\*\*Failed" /out/ctest.log | head -20
+  for report in /out/reports/*; do
+    [ -f "$report" ] || continue
+    echo "== ${report#/out/}"
+    grep -E "ERROR: (Address|Leak)Sanitizer|runtime error|SUMMARY:|^    #[0-9]+ .* /src/" "$report" | head -12
+  done
+  status=1
+fi
+start=$SECONDS
+if (cd /src/services && go test -race ./... > /out/go-race.log 2>&1); then
+  echo "Go tests with the race detector: ok ($((SECONDS - start)) s)"
+else
+  grep -E "WARNING: DATA RACE|^(FAIL|---)" /out/go-race.log | head -20
+  status=1
+fi
+exit $status
+'

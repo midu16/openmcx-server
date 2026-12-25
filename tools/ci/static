@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# CI stage 2, code style and lint (docs/CI.md): formatting and lint of the files a pull request changes, measured
+# against its base, so that the existing backlog (docs/CODING_STYLE.md) does not fail every pull request.
+#
+#   tools/ci/static BASE      on a checkout of the pull request; needs the openmcx-lint:0.3 image (tools/lint-image)
+#
+# The changed files are those of the working tree against BASE (uncommitted changes count too, for a run by hand).
+#
+#   format   tools/format --check on the changed files: fails on a file the pull request adds unformatted, or one that
+#            was formatted at BASE and no longer is
+#   lint     tools/lint on the changed files (golangci-lint on every package), at HEAD and at BASE (a temporary
+#            worktree), compared by tools/ci/compare-findings.py: reports the findings the pull request adds, as
+#            warnings while the refactoring of docs/CODING_STYLE.md is under way; with CI_LINT_ENFORCE=1 they fail
+#
+# Output in artifacts/ci/static/. Exits 1 if a check failed. OpenMCS build tooling, no 3GPP behaviour.
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 1
+base=${1:?usage: tools/ci/static BASE}
+out=$PWD/artifacts/ci/static
+rm -rf "$out"; mkdir -p "$out/head" "$out/base"
+status=0
+
+git diff --name-only --diff-filter=AMR "$base" > "$out/changed.list"
+git ls-files --others --exclude-standard >> "$out/changed.list"
+echo "changed files: $(wc -l < "$out/changed.list")"
+
+# The base in a temporary worktree, with this pull request's tools/format and tools/lint (for --files).
+basedir=$PWD/artifacts/ci/base-tree
+rm -rf "$basedir"; git worktree prune
+trap 'git worktree remove --force "$basedir" >/dev/null 2>&1; rm -rf "$basedir"' EXIT
+git worktree add --detach --quiet "$basedir" "$base"
+cp tools/format tools/lint "$basedir/tools/"
+
+# Formatting: unformatted files at HEAD that were not unformatted at BASE.
+unformatted() { grep -vE ' not formatted:$' | LC_ALL=C sort -u; }
+tools/format --check --files "$out/changed.list" | unformatted > "$out/head/format.txt"
+(cd "$basedir" && tools/format --check --files "$out/changed.list") | unformatted > "$out/base/format.txt"
+LC_ALL=C comm -23 "$out/head/format.txt" "$out/base/format.txt" > "$out/format-new.txt"
+if [ -s "$out/format-new.txt" ]; then
+  while read -r file; do
+    if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::error file=$file::not formatted: run tools/format"; else echo "not formatted: $file"; fi
+  done < "$out/format-new.txt"
+  echo "format: $(wc -l < "$out/format-new.txt") file(s) not formatted (run tools/format); $(wc -l < "$out/head/format.txt") changed file(s) unformatted in all, the rest already at the base"
+  status=1
+else
+  echo "format: ok ($(wc -l < "$out/head/format.txt") changed file(s) were already unformatted at the base)"
+fi
+
+# Lint: findings at HEAD that are not at BASE.
+tools/lint --files "$out/changed.list" > "$out/head/lint.log" 2>&1
+cp artifacts/lint/cpp.txt artifacts/lint/go.txt artifacts/lint/py.txt artifacts/lint/py-names.txt "$out/head/" 2>/dev/null
+(cd "$basedir" && tools/lint --files "$out/changed.list") > "$out/base/lint.log" 2>&1
+cp "$basedir"/artifacts/lint/{cpp,go,py,py-names}.txt "$out/base/" 2>/dev/null
+enforce=--warn-only; [ "${CI_LINT_ENFORCE:-0}" = 1 ] && enforce=
+if python3 tools/ci/compare-findings.py $enforce "$out/head" "$out/base" > "$out/lint.txt"; then
+  grep -v '^new: \|^::' "$out/lint.txt"
+  grep -q '^new: \|^::' "$out/lint.txt" && echo "lint: new findings, reported only (artifacts/ci/static/lint.txt)" \
+    || echo "lint: ok (no new findings)"
+  [ -z "${GITHUB_ACTIONS:-}" ] || grep '^::' "$out/lint.txt" | head -50
+else
+  cat "$out/lint.txt"
+  echo "lint: new findings (details: artifacts/ci/static/lint.txt; the full lists in head/ and base/)"
+  status=1
+fi
+exit $status

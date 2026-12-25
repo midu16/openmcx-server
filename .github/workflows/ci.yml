@@ -1,0 +1,197 @@
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# CI of the OpenMCS server (docs/CI.md): the light checks of a pull request on GitHub-hosted runners.
+#   1 Basic checks                 sign-off (warning) and contributor licence agreement, licence lines, pinned
+#                                  dependencies, secret leaks (gitleaks)
+#   2 Code Style and Lint          formatting (fails) and lint (reported) of the changed files, against the base
+#   3 Build and Unit Tests         the server images on Ubuntu 24.04, with the Go and C++ unit tests
+#   4 Build and Unit Tests         the same on Ubuntu 26.04, the default
+#   5 Memory Leaks and Safety      the C++ unit tests under ASan, LSan and UBSan; the Go tests with the race detector
+#   6 Summary                      one table of the run
+# The heavy tests (full regression, tutorials, Android, phones) and publishing run in Jenkins on the lab machine.
+# Pull requests only for now: pushes to main are not built (docs/CI.md).
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  BASE: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+
+jobs:
+  gate:
+    name: '1 · Basic Checks: Sign-off/CLA, Licence, Dependencies, Secret Leaks'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Sign-off, licence lines, pinned dependencies
+        run: |
+          set -o pipefail
+          tools/ci/gate "$BASE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Contributor licence agreement
+        env:
+          PR_AUTHOR_ID: ${{ github.event.pull_request.user.id }}
+          PR_AUTHOR_LOGIN: ${{ github.event.pull_request.user.login }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -o pipefail
+          tools/ci/cla "$BASE" "${{ github.event.pull_request.head.sha || 'HEAD' }}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Secret scan (gitleaks)
+        run: tools/ci/secret-scan "$BASE"
+
+  static:
+    name: 2 · Code Style and Lint
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Lint image (openmcx-lint:0.3, cached)
+        run: |
+          base=$(python3 -c 'import json; print(json.load(open("dependencies/lock.json"))["base_images"]["26.04"])')
+          docker buildx bake -f docker/bake.hcl lint --load \
+            --set "*.args.BASE_IMAGE=$base" \
+            --set "*.cache-from=type=gha,scope=dev-26.04" --set "dev.cache-to=type=gha,scope=dev-26.04,mode=max" \
+            --set "lint.cache-from=type=gha,scope=lint" --set "lint.cache-to=type=gha,scope=lint,mode=max"
+      - name: Formatting and lint of the changed files
+        run: |
+          set +e
+          start=$SECONDS
+          tools/ci/static "$BASE" | tee artifacts-static.txt
+          status=${PIPESTATUS[0]}
+          { echo '### 2 · Code Style and Lint'; echo '```'; grep -v '^::' artifacts-static.txt; echo '```';
+            echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload the findings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-findings
+          path: artifacts/ci/static/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  build:
+    name: ${{ matrix.stage }} · Build and Unit Tests (Ubuntu ${{ matrix.ubuntu }})
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - stage: 3
+            ubuntu: '24.04'
+          - stage: 4
+            ubuntu: '26.04'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Development image (cached)
+        run: |
+          release=${{ matrix.ubuntu }}
+          lock() { python3 -c 'import json, sys; l = json.load(open("dependencies/lock.json")); print(l[sys.argv[1]] if len(sys.argv) < 3 else l[sys.argv[1]][sys.argv[2]])' "$@"; }
+          base=$(lock base_images "$release")
+          tag=openmcx-dev:0.7
+          [ "$base" = "$(lock base_image)" ] || tag=openmcx-dev:0.7-ubuntu$release
+          docker buildx bake -f docker/bake.hcl dev --load \
+            --set "*.args.BASE_IMAGE=$base" --set "*.args.UBUNTU=$release" --set "*.tags=$tag" \
+            --set "*.cache-from=type=gha,scope=dev-$release" --set "*.cache-to=type=gha,scope=dev-$release,mode=max"
+          docker buildx prune --all --force >/dev/null
+      - name: Server images, Go and C++ unit tests
+        run: |
+          start=$SECONDS
+          if [ "${{ matrix.ubuntu }}" = 26.04 ]; then tools/build-images ci; else tools/build-images --ubuntu 24.04 ci; fi
+          { echo "### ${{ matrix.stage }} · Build and Unit Tests, Ubuntu ${{ matrix.ubuntu }}"; echo '```';
+            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep ':ci ' | sort; echo '```';
+            echo "Go and C++ unit tests passed inside the build (go test, ctest)."
+            echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Disk use
+        if: always()
+        run: df -h /
+
+  sanitize:
+    name: 5 · Memory Leaks and Safety
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Development image (cached)
+        run: |
+          base=$(python3 -c 'import json; print(json.load(open("dependencies/lock.json"))["base_images"]["26.04"])')
+          docker buildx bake -f docker/bake.hcl dev --load --set "*.args.BASE_IMAGE=$base" \
+            --set "*.cache-from=type=gha,scope=dev-26.04"
+          docker buildx prune --all --force >/dev/null
+      - name: C++ unit tests under ASan, LSan and UBSan; Go tests with the race detector
+        run: |
+          set +e
+          start=$SECONDS
+          tools/ci/sanitize | tee sanitize.txt
+          status=${PIPESTATUS[0]}
+          { echo '### 5 · Memory Leaks and Safety'; echo '```'; cat sanitize.txt; echo '```';
+            echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - name: Upload the sanitizer reports
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sanitizer-reports
+          path: artifacts/ci/sanitize/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  report:
+    name: 6 · Summary
+    needs: [gate, static, build, sanitize]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Summary of the run
+        env:
+          GATE: ${{ needs.gate.result }}
+          STATIC: ${{ needs.static.result }}
+          BUILD: ${{ needs.build.result }}
+          SANITIZE: ${{ needs.sanitize.result }}
+        run: |
+          {
+            echo '### OpenMCS server CI'
+            echo '| Stage | Result |'
+            echo '|---|---|'
+            echo "| 1 · Basic Checks: Sign-off/CLA, Licence, Dependencies, Secret Leaks | $GATE |"
+            echo "| 2 · Code Style and Lint | $STATIC |"
+            echo "| 3, 4 · Build and Unit Tests (Ubuntu 24.04, 26.04) | $BUILD |"
+            echo "| 5 · Memory Leaks and Safety | $SANITIZE |"
+            echo
+            echo 'Full regression, tutorials and Android run in Jenkins on the lab machine (docs/CI.md).'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$GATE" = success ] && [ "$STATIC" = success ] && [ "$BUILD" = success ] && [ "$SANITIZE" = success ]

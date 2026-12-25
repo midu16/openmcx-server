@@ -1,0 +1,13 @@
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# gitleaks configuration of the CI secret scan (tools/ci/secret-scan, docs/CI.md): the default rules, except in the
+# unit and integration tests, whose tokens, keys and passwords are made-up fixtures of the test cases.
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Test fixtures: made-up tokens, keys and passwords of the unit and integration tests"
+paths = ['''^tests/''']

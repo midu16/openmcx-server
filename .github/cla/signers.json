@@ -1,0 +1,40 @@
+{
+  "signers": [
+    {
+      "github": "abh15",
+      "id": 11062180,
+      "basis": "owner",
+      "email_sha256": [
+        "13b0a9815bc509e8893bbd4aef8c3d2baa450a9a961d9febc864caf847ddba9a",
+        "e34348a9395cdc1992c913e39ffb9632a9ce286681295c174d89c9359e9898fd"
+      ]
+    },
+    {
+      "github": "rohanrkharade",
+      "id": 44278749,
+      "basis": "owner",
+      "email_sha256": [
+        "dc3e69ca2128b07f157561d4fdb9867d3811dfa83ad98f51e102792b5082694e"
+      ]
+    },
+    {
+      "github": "midu16",
+      "id": 12916943,
+      "basis": "individual CLA",
+      "email_sha256": [
+        "2cd122887e68eec159df2446bb5c157ba5c601e9471294f65e066202a31432c3",
+        "fce33add4c282ad2ad2e5cbf0d9a1f0c633f689ef2964c551c2c7278755bd8ed"
+      ]
+    }
+  ],
+  "bots": [
+    {
+      "github": "dependabot[bot]",
+      "id": 49699333
+    },
+    {
+      "github": "github-actions[bot]",
+      "id": 41898282
+    }
+  ]
+}

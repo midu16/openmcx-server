@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+"""CI stage 1: every contributor of a pull request is covered by a contributor licence agreement (docs/CI.md,
+docs/CONTRIBUTING.md section 2).
+
+  tools/ci/cla BASE [HEAD]
+
+The covered people are in .github/cla/signers.json: each by GitHub account (login and numeric id) and by the SHA-256
+of the lower-cased e-mail addresses they author commits with, so that no address is published. Checked:
+
+  the pull request's author   PR_AUTHOR_ID (the workflow passes github.event.pull_request.user.id) is a signer's id;
+                              left out when the variable is not set (a run by hand)
+  each commit's author        the author e-mail's hash is a signer's, or else GitHub links the commit to a signer's
+                              account (GITHUB_TOKEN and GITHUB_REPOSITORY set: the REST API's commit author)
+
+Bots in the file's "bots" list are covered. Co-authors (Co-Authored-By trailers) are not checked. Prints one line and
+exits 1 if anyone is not covered. OpenMCS build tooling, no 3GPP behaviour.
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+SIGNERS = os.path.join(ROOT, ".github", "cla", "signers.json")
+FORMS = ("sign https://openmcs.com/community/contribute/cla-individual/ or, for an organisation, "
+         "https://openmcs.com/community/contribute/cla-entity/")
+
+
+def annotate(level, message):
+    """A GitHub annotation in a workflow, a plain line elsewhere."""
+    print(f"::{level}::{message}" if os.environ.get("GITHUB_ACTIONS") else f"{level}: {message}")
+
+
+def email_hash(address):
+    return hashlib.sha256(address.strip().lower().encode()).hexdigest()
+
+
+def linked_account(sha):
+    """The id of the GitHub account the commit is linked to, or None (no API access, or not linked)."""
+    token, repo = os.environ.get("GITHUB_TOKEN"), os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        return None
+    request = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/commits/{sha}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            author = json.load(response).get("author") or {}
+    except (urllib.error.URLError, ValueError, TimeoutError):
+        return None
+    return author.get("id")
+
+
+def main():
+    if len(sys.argv) not in (2, 3):
+        sys.exit("usage: tools/ci/cla BASE [HEAD]")
+    base, head = sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else "HEAD"
+    with open(SIGNERS, encoding="utf-8") as handle:
+        data = json.load(handle)
+    covered_ids = {entry["id"] for entry in data["signers"] + data.get("bots", [])}
+    covered_hashes = {digest for entry in data["signers"] for digest in entry.get("email_sha256", [])}
+
+    missing = 0
+    author_id = os.environ.get("PR_AUTHOR_ID", "")
+    if author_id:
+        if int(author_id) not in covered_ids:
+            login = os.environ.get("PR_AUTHOR_LOGIN", author_id)
+            annotate("error", f"the pull request's author {login} is not covered by a contributor licence agreement "
+                              f"({FORMS}; a maintainer then adds you to .github/cla/signers.json)")
+            missing += 1
+
+    log = subprocess.run(["git", "log", "--no-merges", "--format=%H%x09%h%x09%an%x09%ae", f"{base}..{head}"],
+                         cwd=ROOT, capture_output=True, text=True, check=True).stdout
+    commits = [line.split("\t") for line in log.splitlines() if line]
+    for sha, short, name, address in commits:
+        if email_hash(address) in covered_hashes:
+            continue
+        if linked_account(sha) in covered_ids:
+            continue
+        annotate("error", f"commit {short} by {name}: its author is not covered by a contributor licence agreement "
+                          f"(author e-mail not in .github/cla/signers.json and the commit is not linked to a "
+                          f"covered GitHub account)")
+        missing += 1
+
+    if missing:
+        print(f"cla: {missing} contributor(s) or commit(s) not covered ({len(commits)} commit(s) checked)")
+        return 1
+    print(f"cla: ok ({len(commits)} commit(s) checked)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

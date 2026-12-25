@@ -158,6 +158,8 @@ and clang-tidy 23.1, golangci-lint 2.14.0 and ruff 0.16.9, pinned); nothing is i
 | `tools/format --check` | lists what is not formatted; fails if anything is |
 | `tools/lint [cpp\|go\|py]` | clang-tidy (`.clang-tidy`), golangci-lint (`services/.golangci.yml`), ruff and `tools/check-names.py`; findings in `artifacts/lint/`, counts on the terminal |
 | `tools/lint --strict` | fails on any finding (the target once the refactoring is done) |
+| `tools/format --check --files LIST`, `tools/lint --files LIST` | the same on the files named in LIST only (golangci-lint still checks every package) |
+| `tools/ci/static BASE` | formatting and lint of what changed since BASE, compared with BASE: what the CI runs on a pull request ([CI](CI.md)) |
 
 ### 7.1 Baseline (mcxserver `main` fe4a34e, 2026-09-30)
 

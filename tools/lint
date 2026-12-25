@@ -9,38 +9,62 @@
 #   tools/lint            report (exit 0): the baseline while the refactoring is under way
 #   tools/lint --strict   fail on any finding (once the code is clean)
 #   tools/lint cpp|go|py  one language only
+#   tools/lint --files LIST   clang-tidy and ruff on the files named in LIST only (one path per line, from the
+#                             repository root), as the CI does for the files a pull request changes (tools/ci/static);
+#                             golangci-lint still checks every package
 set -euo pipefail
 cd "$(dirname "$0")/.."
-strict=0; only=all
-for arg in "$@"; do case "$arg" in --strict) strict=1 ;; cpp|go|py) only=$arg ;; *) echo "usage: tools/lint [--strict] [cpp|go|py]" >&2; exit 2 ;; esac; done
+strict=0; only=all; files=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --strict) strict=1 ;;
+    cpp|go|py) only=$1 ;;
+    --files) files=$(cd "$OLDPWD" && realpath "${2:?--files needs a file}"); shift ;;
+    *) echo "usage: tools/lint [--strict] [cpp|go|py] [--files LIST]" >&2; exit 2 ;;
+  esac
+  shift
+done
 mkdir -p artifacts/lint
+# With --files every Go finding is listed, also two on one line, so that two runs compare exactly.
+uniq=true; [ -z "$files" ] || uniq=false
 # File lists from the host's git (inside the container a worktree's .git is not available).
-git ls-files 'src/*.cpp' > artifacts/lint/tidy.list
-git ls-files '*.py' > artifacts/lint/py.list
+if [ -n "$files" ]; then
+  list() { grep -E "$1" "$files" | while read -r f; do [ -f "$f" ] && echo "$f"; done || true; }
+  list '^src/.*\.cpp$' > artifacts/lint/tidy.list
+  list '\.py$' > artifacts/lint/py.list
+else
+  git ls-files 'src/*.cpp' > artifacts/lint/tidy.list
+  git ls-files '*.py' > artifacts/lint/py.list
+fi
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e GOCACHE=/tmp/go-cache -e GOFLAGS=-mod=vendor \
   -v "$PWD:/src" -w /src openmcx-lint:0.3 bash -c '
 set -uo pipefail
-only=$1
+only=$1 uniq=$2
 out=artifacts/lint
 if [ "$only" = all ] || [ "$only" = cpp ]; then
   cmake -S . -B /tmp/lint-build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Debug >/dev/null
   files=$(cat $out/tidy.list)
-  run-clang-tidy -quiet -p /tmp/lint-build $files > $out/cpp.txt 2>/dev/null
+  : > $out/cpp.txt
+  [ -z "$files" ] || run-clang-tidy -quiet -p /tmp/lint-build $files > $out/cpp.txt 2>/dev/null
   echo "C++ (clang-tidy): $(grep -c "warning:" $out/cpp.txt) findings"
   grep -o "\[[a-z-]*\]$" $out/cpp.txt | sort | uniq -c | sort -rn | head -12
 fi
 if [ "$only" = all ] || [ "$only" = go ]; then
-  (cd services && golangci-lint run --max-issues-per-linter 0 --max-same-issues 0 --output.text.path stdout ./... > ../$out/go.txt 2>&1)
+  (cd services && golangci-lint run --max-issues-per-linter 0 --max-same-issues 0 --uniq-by-line=$uniq --output.text.path stdout ./... > ../$out/go.txt 2>&1)
   echo "Go (golangci-lint): $(grep -cE "^[^ ].*\.go:[0-9]+:" $out/go.txt) findings"
   grep -oE "\((varnamelen|funlen|gocognit|govet|staticcheck|errcheck)\)$" $out/go.txt | sort | uniq -c | sort -rn
 fi
 if [ "$only" = all ] || [ "$only" = py ]; then
   py=$(cat $out/py.list)
-  ruff check --config tools/ruff.toml --quiet --output-format concise $py > $out/py.txt 2>&1
+  : > $out/py.txt; : > $out/py-names.txt
+  if [ -n "$py" ]; then
+    ruff check --config tools/ruff.toml --quiet --output-format concise $py > $out/py.txt 2>&1
+    python3 tools/check-names.py $py > $out/py-names.txt
+  fi
   echo "Python (ruff): $(grep -c ":[0-9]*:[0-9]*:" $out/py.txt) findings"
-  python3 tools/check-names.py $py > $out/py-names.txt; tail -1 $out/py-names.txt | sed "s/^/Python: /"
+  tail -1 $out/py-names.txt | sed "s/^/Python: /"
 fi
-' lint "$only"
+' lint "$only" "$uniq"
 echo "details: artifacts/lint/"
 if [ "$strict" = 1 ]; then
   ! grep -qs "warning:" artifacts/lint/cpp.txt && ! grep -qsE "\.go:[0-9]+:" artifacts/lint/go.txt \

@@ -49,6 +49,11 @@ common services, a SIP core, the clients and MCX Admin, as containers that start
   24.04 is still built and tested on request (`tools/build-images --ubuntu 24.04`, docs/BUILD.md). The development
   image is `openmcx-dev:0.7` (26.04) and `openmcx-dev:0.7-ubuntu24.04`; the lint image `openmcx-lint:0.3`, the SIP
   core `openmcx-kamailio:6.1.4-15`.
+- **Continuous integration.** Every pull request runs `.github/workflows/ci.yml` on GitHub-hosted runners: the licence
+  lines, the pinned dependencies and a secret scan; formatting and lint of the changed files against the base; the
+  server images on Ubuntu 26.04 and 24.04 with their unit tests; the unit tests under AddressSanitizer, LeakSanitizer
+  and UndefinedBehaviorSanitizer and the Go tests with the race detector (docs/CI.md). The same checks run by hand with
+  `tools/ci/gate`, `tools/ci/static` and `tools/ci/sanitize`; `tools/format` and `tools/lint` take `--files`.
 
 ## What 1.0.0 provides
 
