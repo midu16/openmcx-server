@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# CI stage 5, the server images on CentOS Stream 10 (docs/CI.md, docs/BUILD.md): every target of
+# docker/Dockerfile.centos, tagged openmcx-<target>:TAG-centos, with go test and ctest inside the build and each
+# image's ldd check.
+#
+#   tools/ci/build-centos [TAG]          TAG defaults to ci
+#
+# CentOS Stream's tags move with each update and quay.io removes the digests they leave, so the pinned base images
+# (dependencies/lock.json "centos_images") stop resolving after a while. That is no fault of the pull request: the
+# script then warns that they need pinning again (docs/BUILD.md) and builds nothing, unless CI_CENTOS_ENFORCE=1.
+# OpenMCS build tooling, no 3GPP behaviour.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+TAG=${1:-ci}
+TARGETS=(openmcx-mcptt-server openmcx-mcvideo-server openmcx-mcdata-server openmcx-common openmcx-http-proxy
+  openmcx-user-db)
+annotate() { # level message: a GitHub annotation in a workflow, a plain line elsewhere
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then echo "::$1::$2"; else echo "$1: $2"; fi
+}
+
+gone=()
+for role in builder runtime; do
+  image=$(python3 -c 'import json, sys; print(json.load(open("dependencies/lock.json"))["centos_images"][sys.argv[1]])' \
+    "$role")
+  docker buildx imagetools inspect "$image" > /dev/null 2>&1 || gone+=("$image")
+done
+if [ "${#gone[@]}" -gt 0 ]; then
+  for image in "${gone[@]}"; do
+    annotate warning "pinned CentOS base image no longer on quay.io: $image; pin the tag's current digest again in dependencies/lock.json and docker/Dockerfile.centos (docs/BUILD.md)"
+  done
+  if [ "${CI_CENTOS_ENFORCE:-0}" = 1 ]; then exit 1; fi
+  echo "centos: not built, the pinned base images need pinning again"
+  exit 0
+fi
+
+for target in "${TARGETS[@]}"; do
+  echo "== $target:$TAG-centos"
+  docker build -q --target "$target" -t "$target:$TAG-centos" -f docker/Dockerfile.centos .
+done
+echo "centos: ${#TARGETS[@]} images built, go test and ctest passed inside the build"

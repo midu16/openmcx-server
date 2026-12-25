@@ -164,9 +164,10 @@ RUN ! ldd /usr/local/bin/openmcx-mcvideo-server | grep 'not found'
 ENTRYPOINT ["/usr/local/bin/openmcx-mcvideo-server"]
 
 #------------------------------------------------------------------------------
-# MCData server (TS 24.282, TS 24.582).
+# MCData server (TS 24.282, TS 24.582): as the MCPTT server without the speech codecs, Diameter to the user database
+# included (docker/packages: mcdata).
 FROM runtime AS openmcx-mcdata-server
-RUN microdnf install -y libxml2 openssl-libs libuuid \
+RUN microdnf install -y libxml2 openssl-libs libuuid lksctp-tools gnutls libgcrypt libidn2 \
     && microdnf clean all -y && rm -rf /var/cache/yum /var/cache/dnf
 COPY --from=build /install/stripped/openmcx-mcdata-server /usr/local/bin/
 RUN ! ldd /usr/local/bin/openmcx-mcdata-server | grep 'not found'

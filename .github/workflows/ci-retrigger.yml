@@ -1,0 +1,50 @@
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+# The label retrigger-ci runs CI again on a pull request's head, without a new commit (docs/CI.md): the latest CI run of
+# that commit is run again, and the label is taken off, so that it can be set again.
+#
+# A workflow of its own, so that CI is not started by labels: a run started by another label would list every CI job
+# as skipped on the pull request. pull_request_target runs this file as it is on main, with the right to re-run
+# workflows and change labels; it checks out no code of the pull request and runs none.
+name: CI retrigger
+
+on:
+  pull_request_target:
+    types: [labeled]
+
+permissions:
+  actions: write
+  pull-requests: write
+
+jobs:
+  retrigger:
+    name: Run CI again
+    if: github.event.label.name == 'retrigger-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Re-run the latest CI run of the head and take the label off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh api -X DELETE "repos/$REPO/issues/$PR/labels/retrigger-ci" > /dev/null || true
+          run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$HEAD_SHA&event=pull_request&per_page=1" \
+            --jq '.workflow_runs[0] | "\(.id) \(.status)"')
+          [ -n "$run" ] || { echo "no CI run of $HEAD_SHA yet: push a commit, or wait for the first run"; exit 1; }
+          id=${run%% *}; status=${run#* }
+          if [ "$status" != completed ]; then
+            gh api -X POST "repos/$REPO/actions/runs/$id/cancel" > /dev/null
+            # The cancelled run must be completed before it can run again.
+            for _ in $(seq 1 30); do
+              [ "$(gh api "repos/$REPO/actions/runs/$id" --jq .status)" = completed ] && break
+              sleep 5
+            done
+          fi
+          gh api -X POST "repos/$REPO/actions/runs/$id/rerun" > /dev/null
+          echo "CI run $id of ${HEAD_SHA:0:7} (#$PR) runs again"

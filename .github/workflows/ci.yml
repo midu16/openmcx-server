@@ -5,13 +5,16 @@
 # CI of the OpenMCS server (docs/CI.md): the light checks of a pull request on GitHub-hosted runners.
 #   1 Basic checks                 sign-off (warning) and contributor licence agreement, licence lines, pinned
 #                                  dependencies, secret leaks (gitleaks)
-#   2 Code Style and Lint          formatting (fails) and lint (reported) of the changed files, against the base
+#   2 Code Style and Lint          formatting (fails) and lint (reported) of the changed files, against the base;
+#                                  the Helm chart (lint, rendering, Kubernetes schemas)
 #   3 Build and Unit Tests         the server images on Ubuntu 24.04, with the Go and C++ unit tests
 #   4 Build and Unit Tests         the same on Ubuntu 26.04, the default
-#   5 Memory Leaks and Safety      the C++ unit tests under ASan, LSan and UBSan; the Go tests with the race detector
-#   6 Summary                      one table of the run
+#   5 Build and Unit Tests         the same on CentOS Stream 10 (docker/Dockerfile.centos)
+#   6 Memory Leaks and Safety      the C++ unit tests under ASan, LSan and UBSan; the Go tests with the race detector
+#   7 Summary                      one table of the run, one row per job
 # The heavy tests (full regression, tutorials, Android, phones) and publishing run in Jenkins on the lab machine.
-# Pull requests only for now: pushes to main are not built (docs/CI.md).
+# Pull requests only for now: pushes to main are not built (docs/CI.md). The label retrigger-ci runs this workflow
+# again on the pull request's head (ci-retrigger.yml); labels do not start it themselves.
 name: CI
 
 on:
@@ -81,6 +84,15 @@ jobs:
           { echo '### 2 · Code Style and Lint'; echo '```'; grep -v '^::' artifacts-static.txt; echo '```';
             echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: Helm chart (lint, rendering, Kubernetes schemas)
+        run: |
+          set +e
+          start=$SECONDS
+          tools/ci/helm | tee helm.txt
+          status=${PIPESTATUS[0]}
+          { echo '### 2 · Helm chart'; echo '```'; cat helm.txt; echo '```';
+            echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - name: Upload the findings
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -91,7 +103,7 @@ jobs:
           if-no-files-found: ignore
 
   build:
-    name: ${{ matrix.stage }} · Build and Unit Tests (Ubuntu ${{ matrix.ubuntu }})
+    name: ${{ matrix.stage }} · Build and Unit Tests (${{ matrix.label }})
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -101,8 +113,12 @@ jobs:
         include:
           - stage: 3
             ubuntu: '24.04'
+            label: Ubuntu 24.04
           - stage: 4
             ubuntu: '26.04'
+            label: Ubuntu 26.04
+          - stage: 5
+            label: CentOS Stream 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -113,6 +129,7 @@ jobs:
           df -h /
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Development image (cached)
+        if: matrix.ubuntu
         run: |
           release=${{ matrix.ubuntu }}
           lock() { python3 -c 'import json, sys; l = json.load(open("dependencies/lock.json")); print(l[sys.argv[1]] if len(sys.argv) < 3 else l[sys.argv[1]][sys.argv[2]])' "$@"; }
@@ -126,9 +143,13 @@ jobs:
       - name: Server images, Go and C++ unit tests
         run: |
           start=$SECONDS
-          if [ "${{ matrix.ubuntu }}" = 26.04 ]; then tools/build-images ci; else tools/build-images --ubuntu 24.04 ci; fi
-          { echo "### ${{ matrix.stage }} · Build and Unit Tests, Ubuntu ${{ matrix.ubuntu }}"; echo '```';
-            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep ':ci ' | sort; echo '```';
+          case "${{ matrix.ubuntu }}" in
+            26.04) tools/build-images ci ;;
+            24.04) tools/build-images --ubuntu 24.04 ci ;;
+            *) tools/ci/build-centos ci ;;
+          esac
+          { echo "### ${{ matrix.stage }} · Build and Unit Tests, ${{ matrix.label }}"; echo '```';
+            docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep -E ':ci(-centos)? ' | sort; echo '```';
             echo "Go and C++ unit tests passed inside the build (go test, ctest)."
             echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
       - name: Disk use
@@ -136,7 +157,7 @@ jobs:
         run: df -h /
 
   sanitize:
-    name: 5 · Memory Leaks and Safety
+    name: 6 · Memory Leaks and Safety
     needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -157,7 +178,7 @@ jobs:
           start=$SECONDS
           tools/ci/sanitize | tee sanitize.txt
           status=${PIPESTATUS[0]}
-          { echo '### 5 · Memory Leaks and Safety'; echo '```'; cat sanitize.txt; echo '```';
+          { echo '### 6 · Memory Leaks and Safety'; echo '```'; cat sanitize.txt; echo '```';
             echo "Elapsed: $(( (SECONDS - start) / 60 ))m $(( (SECONDS - start) % 60 ))s"; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
       - name: Upload the sanitizer reports
@@ -170,28 +191,31 @@ jobs:
           if-no-files-found: ignore
 
   report:
-    name: 6 · Summary
+    name: 7 · Summary
     needs: [gate, static, build, sanitize]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
       - name: Summary of the run
         env:
-          GATE: ${{ needs.gate.result }}
-          STATIC: ${{ needs.static.result }}
-          BUILD: ${{ needs.build.result }}
-          SANITIZE: ${{ needs.sanitize.result }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # One row per job, from the run's own job list: each matrix build has its own result (needs.<job>.result is
+          # one result for the whole matrix).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '.jobs[] | select(.name | test("^[0-9]+ · ")) | select(.name | startswith("7 · ") | not)
+                  | "\(.name)\t\(.conclusion // .status)"' | sort -n > jobs.tsv
           {
             echo '### OpenMCS server CI'
-            echo '| Stage | Result |'
+            echo '| Job | Result |'
             echo '|---|---|'
-            echo "| 1 · Basic Checks: Sign-off/CLA, Licence, Dependencies, Secret Leaks | $GATE |"
-            echo "| 2 · Code Style and Lint | $STATIC |"
-            echo "| 3, 4 · Build and Unit Tests (Ubuntu 24.04, 26.04) | $BUILD |"
-            echo "| 5 · Memory Leaks and Safety | $SANITIZE |"
+            while IFS=$'\t' read -r name result; do echo "| $name | $result |"; done < jobs.tsv
             echo
             echo 'Full regression, tutorials and Android run in Jenkins on the lab machine (docs/CI.md).'
           } >> "$GITHUB_STEP_SUMMARY"
-          [ "$GATE" = success ] && [ "$STATIC" = success ] && [ "$BUILD" = success ] && [ "$SANITIZE" = success ]
+          cat jobs.tsv
+          # All six jobs listed, and every one a success.
+          [ "$(wc -l < jobs.tsv)" -eq 6 ] && ! cut -f2 jobs.tsv | grep -qv '^success$'

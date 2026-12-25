@@ -10,17 +10,23 @@ OpenMCS tests a change in two places:
   GitHub receives one check per stage with its counts only.
 
 For now the workflow runs for pull requests into `main` and by hand (`workflow_dispatch`), not for pushes to `main`.
+To run it again on a pull request's head without a new commit, set the label `retrigger-ci` on the pull request:
+`.github/workflows/ci-retrigger.yml` runs the commit's latest CI run again and takes the label off, so that it can be
+set again later. Labels do not start CI themselves, so setting another label adds no skipped jobs to the pull request.
+That workflow runs from `main` only, like the CI comment. The label `lab` starts the lab stages in Jenkins ([JENKINS](JENKINS.md)); setting
+it again after a lab run starts another.
 
 ## 1. Stages of a pull request
 
 | Stage | Job | What it checks | Fails the run |
 |---|---|---|---|
 | 1 | Basic Checks: Sign-off/CLA, Licence, Dependencies, Secret Leaks | commits without `Signed-off-by`; the contributor licence agreement (`tools/ci/cla`, section 4): the pull request's author and every commit's author covered; the licence lines of every source file the pull request adds ([coding style](CODING_STYLE.md)); `tools/check-dependencies.py`; a secret scan of the pull request's commits (gitleaks, pinned; `.gitleaks.toml` leaves out the made-up fixtures in `tests/`) | yes, except the sign-off, which is a warning |
-| 2 | Code Style and Lint | `tools/format --check` and `tools/lint` on the changed files, at the pull request and at its base | formatting: a changed file that is not formatted and was formatted at the base (or is new); lint: reported only, as warnings |
+| 2 | Code Style and Lint | `tools/format --check` and `tools/lint` on the changed files, at the pull request and at its base; the Helm chart `helm/openmcx` (`tools/ci/helm`): `helm lint --strict`, `helm template` with the default values and each file of `helm/openmcx/examples`, and kubeconform (strict) on every rendered manifest | formatting: a changed file that is not formatted and was formatted at the base (or is new); lint: reported only, as warnings |; the Helm chart: yes
 | 3 | Build and Unit Tests (Ubuntu 24.04) | `tools/build-images --ubuntu 24.04`: every server image, with `go test` and `ctest` inside the build | yes |
 | 4 | Build and Unit Tests (Ubuntu 26.04) | the same with `tools/build-images` on Ubuntu 26.04, the default | yes |
-| 5 | Memory Leaks and Safety | `tools/ci/sanitize`: the C++ unit tests built with AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (leaks, heap and stack errors, undefined behaviour); the Go tests with the race detector | yes |
-| 6 | Summary | one table of the stages in the run's summary | if a stage failed |
+| 5 | Build and Unit Tests (CentOS Stream 10) | `tools/ci/build-centos`: every target of `docker/Dockerfile.centos` ([build, Red Hat family](BUILD.md#red-hat-family-centos-stream-10)), with `go test`, `ctest` and each image's `ldd` check | yes; when quay.io has removed the pinned base images, a warning that they need pinning again, and nothing is built (`CI_CENTOS_ENFORCE=1` makes it fail) |
+| 6 | Memory Leaks and Safety | `tools/ci/sanitize`: the C++ unit tests built with AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer (leaks, heap and stack errors, undefined behaviour); the Go tests with the race detector | yes |
+| 7 | Summary | one table in the run's summary, one row per job (from the run's job list, so each build has its own result) | if a job failed |
 
 The development and lint images are built with `docker buildx bake -f docker/bake.hcl` and a layer cache in GitHub's
 cache, so a pull request that does not change `docker/Dockerfile.dev` or `docker/Dockerfile.lint` reuses them. The
@@ -32,9 +38,19 @@ measured against its base and only the findings it adds are reported. A finding 
 without the line, so that moving code does not count as new. Lint fails the run once the backlog is cleared
 (`CI_LINT_ENFORCE=1`).
 
+Deploying the chart on a cluster (`helm install` on kind with the pull request's images, then a call) is a lab test
+for Jenkins: kind needs `net.bridge.bridge-nf-call-iptables=1` and the Android NAT lab needs it off, so the two run one
+after the other on the lab machine.
+
 Leaks that only show in a running system (a server that keeps state for every call it has handled) are for the lab
 runs in Jenkins: the servers built with the sanitizers through a regression, and the memory of each server sampled
 through a long run.
+
+When a run has finished, `.github/workflows/ci-comment.yml` writes its result on the pull request: one comment, updated
+by each run, with a table of the jobs, their results and times, and a link to the run. It is a workflow of its own
+(`workflow_run`), since a pull request from a fork gets a read-only token in CI; it reads only the run's job list and
+runs no code of the pull request. GitHub runs a `workflow_run` workflow from `main` only, so it comments once it is
+merged.
 
 ## 2. The same checks by hand
 
@@ -47,6 +63,8 @@ tools/ci/secret-scan origin/main     # gitleaks on the commits since origin/main
 tools/lint-image                     # once: openmcx-lint:0.3
 tools/ci/static origin/main          # formatting and lint of what you changed; details in artifacts/ci/static/
 tools/build-images                   # the images, with the unit tests
+tools/ci/build-centos                # the CentOS Stream 10 images, with the unit tests
+tools/ci/helm                        # the Helm chart: lint, rendering, Kubernetes schemas
 tools/ci/sanitize                    # unit tests under the sanitizers, Go tests with the race detector
 ```
 
