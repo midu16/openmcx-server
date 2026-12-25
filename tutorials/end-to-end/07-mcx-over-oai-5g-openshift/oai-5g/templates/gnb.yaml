@@ -30,7 +30,7 @@ spec:
       # rfsim's IQ channel runs over 127.0.0.1 (the gNB is the rfsim server, the nr-UE its client). With the two
       # pods in their own network namespaces the gNB's loopback is unreachable from the UE. hostNetwork gives both
       # one shared host loopback, which is what the rfsimulator handshake expects.
-      # hostNetwork also forces dnsPolicy to the node's resolver (external, 192.168.1.133), which cannot resolve
+      # hostNetwork also forces dnsPolicy to the node's resolver (external), which cannot resolve
       # cluster Service names, so the rfsim handshake's "wait for oai-amf" fails. hostNetwork overrides dnsPolicy,
       # so set dnsConfig explicitly to the in-cluster resolver.
       dnsConfig:

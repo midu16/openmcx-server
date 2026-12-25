@@ -11,3 +11,9 @@ useDefault = true
 [[allowlists]]
 description = "Test fixtures: made-up tokens, keys and passwords of the unit and integration tests"
 paths = ['''^tests/''']
+
+[[allowlists]]
+description = "Tutorial 07 on OpenShift: the SIM key K of OAI's simulated UE, OAI's public default test key (its example configs), not a secret"
+condition = "AND"
+paths = ['''^tutorials/end-to-end/07-mcx-over-oai-5g-openshift/oai-5g/files/''']
+regexes = ['''^fec86ba6eb707ed08905757b1bb44b8f$''']
