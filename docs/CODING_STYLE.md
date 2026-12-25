@@ -118,6 +118,8 @@ The function's reference comment follows the separator directly (2.2).
   does not add them.
 - Every source file starts with the licence lines, then an empty line: `//`, `// OpenMCS Licence Information :
   AGPL-3.0-or-later`, `//` (`#` in Python, shell and Dockerfiles, after a `#!` line or a Dockerfile directive).
+  A file taken from another project keeps its own licence: leave its header as it is, with an
+  `SPDX-License-Identifier` line (other than the AGPL) in its first five lines, and the CI check accepts it.
 - C++ headers: `#pragma once`; includes grouped as own header, project (`mcx/...`), third party, standard library
   (clang-format sorts them); one namespace per module.
 

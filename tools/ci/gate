@@ -26,8 +26,10 @@ annotate() { # level file message: a GitHub annotation in a workflow, a plain li
 }
 
 # Licence lines in the source files the pull request adds. Vendored code, upstream patches, generated schemas and
-# third-party configuration keep their own headers.
+# third-party configuration keep their own headers; so does a third-party file anywhere else that keeps its own
+# SPDX-License-Identifier line in its first lines, unless that names the AGPL (then it is ours, without our lines).
 missing=0
+third_party=0
 while read -r file; do
   case "$file" in
     services/vendor/*|*/patches/*|dependencies/*|services/internal/common/schemas/*) continue ;;
@@ -36,11 +38,19 @@ while read -r file; do
   esac
   [ -f "$file" ] || continue
   case "$file" in tools/*.*) case "$file" in *.py|*.sh) ;; *) continue ;; esac ;; esac
-  if ! grep -q 'OpenMCS Licence Information : AGPL-3.0-or-later' <<< "$(head -5 "$file")"; then
+  top=$(head -5 "$file")
+  if ! grep -q 'OpenMCS Licence Information : AGPL-3.0-or-later' <<< "$top"; then
+    spdx=$(grep -o 'SPDX-License-Identifier: *[^ ]*' <<< "$top" | head -1 | sed 's/.*: *//')
+    if [ -n "$spdx" ] && ! grep -qi '^AGPL' <<< "$spdx"; then
+      annotate notice "$file" "third-party file under its own licence ($spdx): kept as it is"
+      third_party=$((third_party + 1))
+      continue
+    fi
     annotate error "$file" 'no licence lines at the top (docs/CODING_STYLE.md: OpenMCS Licence Information : AGPL-3.0-or-later)'
     missing=$((missing + 1))
   fi
 done < <(git diff --name-only --diff-filter=A "$base" "$head")
+[ "$third_party" -eq 0 ] || echo "licence: $third_party third-party file(s) under their own SPDX licence"
 if [ "$missing" -eq 0 ]; then echo "licence: ok"; else echo "licence: $missing added file(s) without the licence lines"; status=1; fi
 
 # Pinned dependencies.
