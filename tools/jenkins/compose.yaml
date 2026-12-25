@@ -1,0 +1,36 @@
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+# The Jenkins controller of the lab runs. Start and stop it with tools/jenkins/jenkins (docs/JENKINS.md), which sets
+# the variables below. The project is not named openmcx-*, so tools/lab-clean never removes it or its volume.
+
+name: ci-jenkins
+
+services:
+  controller:
+    build: .
+    image: ci-jenkins:2.580.3
+    restart: unless-stopped
+    # Only this machine reaches the web interface; GitHub is polled, never calls in.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      LAB_AGENT_DIR: ${LAB_AGENT_DIR:?}
+      LAB_LOCKS: ${LAB_LOCKS:?}
+      LAB_BIN: ${LAB_BIN:-}
+      LAB_KAMAILIO_IMAGE: ${LAB_KAMAILIO_IMAGE:-}
+      LAB_ADMIN_IMAGE: ${LAB_ADMIN_IMAGE:-}
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      # The directory, not the file: an editor that replaces casc.yaml would leave a file mount on the old copy.
+      - ./:/casc:ro
+    secrets:
+      - jenkins-admin-password
+    mem_limit: 2g
+
+secrets:
+  jenkins-admin-password:
+    file: ${JENKINS_SECRETS:?}/jenkins-admin-password
+
+volumes:
+  jenkins_home:

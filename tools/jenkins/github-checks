@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+
+"""Report the lab stages of a pull request to GitHub as check runs, through the lab's GitHub App (docs/JENKINS.md).
+
+  tools/jenkins/github-checks poll                       print "<number> <sha>" for each pull request to run, after
+                                                         marking its lab stages queued
+  tools/jenkins/github-checks start STAGE                a stage started
+  tools/jenkins/github-checks finish STAGE RESULT STEP OUT
+                                                         a stage ended: success, failure, skipped, cancelled or
+                                                         neutral; the summary of lab-run step STEP's reports in OUT
+                                                         becomes the check's summary
+  tools/jenkins/github-checks summarize STEP OUT         print that summary (no GitHub access)
+  tools/jenkins/github-checks finish-open                at the end of a run: running stages become cancelled and
+                                                         queued ones skipped
+
+A pull request runs when it is open against main, carries the label LAB_LABEL (default lab), the last one to set that
+label has at least the role LAB_TRIGGER_ROLE on the repository (default admin: an owner), it comes from a branch of
+the repository itself (a fork's pull request runs only by hand, with lab-manual: its author could push new code after
+the label was set), and its head commit has no lab check run yet, or its last lab run there ended before the label was
+set again: to run a commit again, an owner removes the label and sets it again. The check runs themselves are the
+record of what ran: nothing is kept here.
+
+The repository is public, so are its checks: a check's summary has counts and, for what failed, the name and the
+reason, never a path, a log or a trace; those stay on the lab machine. The checks have no Details link to Jenkins,
+which only the lab machine reaches.
+
+Settings (environment): GITHUB_APP_ID, GITHUB_APP_KEY (the app's private key file), GITHUB_REPO (owner/name,
+default openMCS/openmcs-server), GITHUB_CHECK_SHA (the commit, for start, finish and finish-open), JOB_NAME and
+BUILD_NUMBER (named in the summaries, from Jenkins). The key is read here only; it is never printed nor passed to
+Jenkins.
+"""
+
+import ast
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+API = 'https://api.github.com'
+STAGES = [
+    '8 · Lab Images',
+    '9 · Server Regression (TCP and TLS)',
+    '10 · Tutorials',
+    '11 · Android Regression',
+]
+SUMMARY_LIMIT = 60000
+# Repository roles, from least to most: LAB_TRIGGER_ROLE is the least a user needs for their label to start a run.
+RANKS = {'read': 1, 'triage': 2, 'write': 3, 'maintain': 4, 'admin': 5}
+# Failures listed in a summary, at most; the rest are counted.
+FAILURES_LISTED = 30
+
+
+def stage_key(name):
+    """A stage's name without its number and in lower case: "9 · Server Regression (TCP and TLS)" and
+    "7 · Server regression (TCP and TLS)" are the same stage."""
+    return name.split('·', 1)[-1].strip().lower()
+
+
+STAGE_KEYS = {stage_key(name): name for name in STAGES}
+
+
+def b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b'=').decode()
+
+
+def app_jwt():
+    now = int(time.time())
+    header = b64url(json.dumps({'alg': 'RS256', 'typ': 'JWT'}).encode())
+    payload = b64url(json.dumps({'iat': now - 60, 'exp': now + 540, 'iss': os.environ['GITHUB_APP_ID']}).encode())
+    signed = f'{header}.{payload}'.encode()
+    signature = subprocess.run(
+        ['openssl', 'dgst', '-sha256', '-sign', os.environ['GITHUB_APP_KEY']],
+        input=signed,
+        capture_output=True,
+        check=True,
+    ).stdout
+    return f'{header}.{payload}.{b64url(signature)}'
+
+
+def request(method, path, token, body=None, scheme='token'):
+    req = urllib.request.Request(
+        API + path, method=method, data=json.dumps(body).encode() if body is not None else None
+    )
+    req.add_header('Authorization', f'{scheme} {token}' if scheme == 'token' else f'Bearer {token}')
+    req.add_header('Accept', 'application/vnd.github+json')
+    req.add_header('X-GitHub-Api-Version', '2022-11-28')
+    req.add_header('User-Agent', 'openmcs-lab-ci')
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.load(resp) if resp.status != 204 else None
+    except urllib.error.HTTPError as e:
+        sys.exit(f'github-checks: {method} {path}: {e.code} {e.read().decode(errors="replace")[:300]}')
+
+
+class Repo:
+    def __init__(self):
+        self.name = os.environ.get('GITHUB_REPO', 'openMCS/openmcs-server')
+        jwt = app_jwt()
+        installation = request('GET', f'/repos/{self.name}/installation', jwt, scheme='bearer')
+        self.token = request(
+            'POST', f'/app/installations/{installation["id"]}/access_tokens', jwt, body={}, scheme='bearer'
+        )['token']
+        self.app_id = int(os.environ['GITHUB_APP_ID'])
+
+    def api(self, method, path, body=None):
+        return request(method, f'/repos/{self.name}{path}', self.token, body)
+
+    def runs(self, sha, any_name=False):
+        """The latest lab check run of this app on a commit, by name. With any_name, also the runs under an earlier
+        name of a stage (another number or capitalisation, before the stages were renumbered), under its current name:
+        poll then sees that the commit has had a lab run and does not queue a second one."""
+        found = self.api('GET', f'/commits/{sha}/check-runs?app_id={self.app_id}&per_page=100&filter=all')
+        latest = {}
+        for r in sorted(found['check_runs'], key=lambda r: r['id']):
+            if r['name'] in STAGES:
+                latest[r['name']] = r
+            elif any_name and stage_key(r['name']) in STAGE_KEYS:
+                latest[STAGE_KEYS[stage_key(r['name'])]] = r
+        return latest
+
+    def last_labelled(self, number, label):
+        """Who added the label to the pull request last, and when (ISO time), or (None, None)."""
+        actor, when, page = None, None, 1
+        while True:
+            events = self.api('GET', f'/issues/{number}/events?per_page=100&page={page}')
+            for e in events:
+                if e['event'] == 'labeled' and e.get('label', {}).get('name') == label and e.get('actor'):
+                    actor, when = e['actor']['login'], e['created_at']
+            if len(events) < 100:
+                return actor, when
+            page += 1
+
+    def permission(self, user):
+        return self.api('GET', f'/collaborators/{user}/permission').get('permission')
+
+    def queue(self, sha):
+        for name in STAGES:
+            self.api('POST', '/check-runs', {'name': name, 'head_sha': sha, 'status': 'queued'})
+
+
+def public(text, limit=300):
+    """One line of a report, made fit for a public check: no path, no newline, not too long."""
+    text = re.sub(r'(?:/home|/tmp|/var|/srv|/root|/run|/opt)/\S*', '<lab path>', str(text))
+    text = ' '.join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + '…'
+
+
+def load_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def failure_list(items):
+    lines = [f'- {public(item)}' for item in items[:FAILURES_LISTED]]
+    if len(items) > FAILURES_LISTED:
+        lines.append(f'- and {len(items) - FAILURES_LISTED} more')
+    return lines
+
+
+def summarize_images(out):
+    try:
+        with open(os.path.join(out, 'steps.txt'), encoding='utf-8') as f:
+            steps = [line.split(' ', 1)[1] for line in f if ' ' in line]
+    except OSError:
+        return None, []
+    rows = [
+        (name, rc == 'rc=0', elapsed.removeprefix('elapsed=').removeprefix('0h'))
+        for name, rc, elapsed in (line.split() for line in steps if len(line.split()) == 3)
+        if not name.startswith('tutorial-') and name not in ('server-regress', 'android-regress')
+    ]
+    failed = [name for name, ok, _ in rows if not ok]
+    headline = f'{", ".join(failed)} failed' if failed else f'{len(rows)} images built'
+    return headline, ['| Step | Result | Time |', '|---|---|---|'] + [
+        f'| {name} | {"ok" if ok else "failed"} | {elapsed} |' for name, ok, elapsed in rows
+    ]
+
+
+def scenario_description(scenario, root=None):
+    """What a regression scenario checks: the first sentence of its module docstring (tests/integration/<name>.py);
+    the call-type runs of the call-types labs are named for the call type."""
+    base = scenario.split('/')[0]
+    if base == 'call-types':
+        kind = scenario.split('/', 1)[1].removesuffix('-wire') if '/' in scenario else ''
+        return f'Call type {kind} through the call-type driver: set-up, floor, media and release'
+    root = root or os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..')
+    try:
+        with open(os.path.join(root, 'tests', 'integration', base + '.py'), encoding='utf-8') as f:
+            doc = ast.get_docstring(ast.parse(f.read())) or ''
+    except (OSError, SyntaxError):
+        return ''
+    first = ' '.join(doc.split('\n\n')[0].split())
+    sentence = first.split('. ')[0].rstrip('.')
+    return public(sentence, 140)
+
+
+def summarize_server(out):
+    """The server regression: totals per transport, the failures with their errors, then one row per lab and scenario
+    with what it checks, its result over TCP and TLS (a scenario's wire checks count with it) and its longest run."""
+    heads, failures, rows, totals = [], [], {}, []
+    for transport in ('tcp', 'tls'):
+        data = load_json(os.path.join(out, 'server-regress', transport, 'summary.json'))
+        if data is None:
+            continue
+        passed, failed = data.get('passed', 0), data.get('failed', 0)
+        totals.append(f'- **{transport.upper()}**: {passed} passed, {failed} failed')
+        heads.append(f'{transport.upper()} {passed}/{passed + failed}' + (f' ({failed} failed)' if failed else ''))
+        for r in data.get('results', []):
+            scenario = r.get('scenario') or ''
+            base = scenario.split('/')[0] if not scenario.startswith('call-types/') else scenario.removesuffix('-wire')
+            row = rows.setdefault((r.get('lab') or '', base), {'tcp': [0, 0], 'tls': [0, 0], 'minutes': 0.0})
+            row[transport][1] += 1
+            row['minutes'] = max(row['minutes'], r.get('minutes') or 0)
+            if r.get('passed'):
+                row[transport][0] += 1
+            else:
+                failures.append(f'{transport.upper()} · {r.get("lab")} · {scenario}: {r.get("error") or "failed"}')
+    if not heads:
+        return None, []
+    selection = os.environ.get('LAB_SELECT') or 'all'
+    lines = [f'Selection: `{public(selection, 80)}`', ''] + totals
+    if failures:
+        lines += ['', '**Failed**', ''] + failure_list(failures)
+
+    def cell(counts):
+        done, total = counts
+        if not total:
+            return '–'
+        return f'✅ {done}/{total}' if done == total else f'❌ {done}/{total}'
+
+    lines += ['', '| Lab | Scenario | What it checks | TCP | TLS | Time |', '|---|---|---|---|---|---|']
+    failed_first = sorted(rows.items(), key=lambda kv: (kv[1]['tcp'][0] == kv[1]['tcp'][1]
+                                                       and kv[1]['tls'][0] == kv[1]['tls'][1], kv[0]))
+    for (lab, scenario), row in failed_first:
+        name = scenario.removesuffix('_scenario')
+        lines.append(f'| {lab} | {name} | {scenario_description(scenario)} | {cell(row["tcp"])} | {cell(row["tls"])} '
+                     f'| {row["minutes"]:.1f} min |')
+    return f'{selection}: ' + ', '.join(heads), lines
+
+
+def summarize_tutorials(out):
+    dest = os.path.join(out, 'tutorials')
+    try:
+        with open(os.path.join(dest, 'summary.md'), encoding='utf-8') as f:
+            table = [line.rstrip('\n') for line in f if line.startswith('|')]
+    except OSError:
+        return None, []
+    failures, results = [], []
+    for row in table[2:]:
+        cells = [c.strip() for c in row.strip('|').split('|')]
+        if len(cells) >= 2:
+            results.append((cells[0].split('-', 1)[0], cells[1]))
+        if len(cells) >= 2 and cells[1] == 'failed':
+            reasons = []
+            try:
+                with open(os.path.join(dest, cells[0] + '.log'), encoding='utf-8', errors='replace') as f:
+                    reasons = [line.strip() for line in f if 'FAILED' in line][:3]
+            except OSError:
+                pass
+            failures += [f'{cells[0]}: {r}' for r in reasons] or [f'{cells[0]}: failed']
+    lines = table
+    if failures:
+        lines += ['', '**Failed**', ''] + failure_list(failures)
+    failed = [n for n, r in results if r != 'passed']
+    if len(results) <= 6:
+        headline = ', '.join(f'{n} {r}' for n, r in results)
+    else:
+        headline = f'{len(results) - len(failed)} of {len(results)} passed' + (
+            f'; failed: {", ".join(failed)}' if failed else ''
+        )
+    return headline or None, lines
+
+
+def summarize_android(out):
+    data = load_json(os.path.join(out, 'android-regress', 'summary.json'))
+    if data is None:
+        return None, []
+    t = data.get('totals', {})
+    counts = ', '.join(
+        f'{t[k]} {word}'
+        for k, word in (
+            ('pass', 'passed'),
+            ('fail', 'failed'),
+            ('flake', 'flaky'),
+            ('skip', 'skipped'),
+            ('stopped', 'stopped'),
+        )
+        if t.get(k)
+    )
+    lines = [
+        f'- {counts or "nothing ran"} of {t.get("scenarios", 0)} scenario runs; '
+        f'checks {t.get("checks_passed", 0)} of {t.get("checks", 0)}'
+    ]
+    for status, title in (('fail', 'Failed'), ('flake', 'Flaky (passed when run again)')):
+        items = [
+            f'{r.get("unit")} · {r.get("scenario")}: {r.get("error") or status}'
+            for r in data.get('results', [])
+            if r.get('status') == status
+        ]
+        if items:
+            lines += ['', f'**{title}**', ''] + failure_list(items)
+    return f'{counts or "nothing ran"} of {t.get("scenarios", 0)}', lines
+
+
+SUMMARIZERS = {
+    'images': summarize_images,
+    'server-regress': summarize_server,
+    'tutorials': summarize_tutorials,
+    'android-regress': summarize_android,
+}
+
+
+def summary(step, out):
+    """The check's headline (what ran and how it went, for its title) and its summary."""
+    headline, lines = SUMMARIZERS[step](out)
+    lines = lines or ['No report was written: the step failed before it.']
+    job, build = os.environ.get('JOB_NAME'), os.environ.get('BUILD_NUMBER')
+    where = f' (Jenkins {job} #{build})' if job and build else ''
+    lines += [
+        '',
+        f'The console output of the stage is below. Logs and traces stay on the lab machine{where}: ask a maintainer.',
+    ]
+    text = '\n'.join(lines)
+    return headline, text if len(text) <= SUMMARY_LIMIT else text[:SUMMARY_LIMIT] + '\n\n(cut)'
+
+
+def console(step, out):
+    """The end of the stage's console output (lab-run writes it to OUT/STEP.console.log), made public."""
+    try:
+        with open(os.path.join(out, step + '.console.log'), encoding='utf-8', errors='replace') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    kept, size = [], 0
+    for line in reversed(lines):
+        line = public(re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', line), 400)
+        size += len(line) + 1
+        if size > SUMMARY_LIMIT - 100:
+            kept.append('(earlier lines cut)')
+            break
+        kept.append(line)
+    return '```\n' + '\n'.join(reversed(kept)) + '\n```'
+
+
+def main(argv):
+    if not argv or argv[0] not in ('poll', 'start', 'finish', 'finish-open', 'summarize'):
+        print(__doc__, file=sys.stderr)
+        return 2
+    if argv[0] == 'summarize':
+        headline, text = summary(argv[1], argv[2])
+        print(f'title: {headline}\n\n{text}\n\n{console(argv[1], argv[2]) or "(no console output)"}')
+        return 0
+    repo = Repo()
+    command = argv[0]
+    if command == 'poll':
+        label = os.environ.get('LAB_LABEL', 'lab')
+        trigger_role = os.environ.get('LAB_TRIGGER_ROLE', 'admin')
+        for pr in repo.api('GET', '/pulls?state=open&base=main&per_page=100'):
+            if label not in [lb['name'] for lb in pr['labels']]:
+                continue
+            if pr['head']['repo'] is None or pr['head']['repo']['full_name'].lower() != repo.name.lower():
+                print(f'github-checks: #{pr["number"]} is from a fork: run it by hand (lab-manual)', file=sys.stderr)
+                continue
+            number, sha = pr['number'], pr['head']['sha']
+            # Only the label as a trusted user set it counts: whoever set it last must have the role.
+            actor, labelled_at = repo.last_labelled(number, label)
+            if actor is None or RANKS.get(repo.permission(actor), 0) < RANKS[trigger_role]:
+                print(
+                    f'github-checks: #{number}: the {label} label was set by {actor}, who is not {trigger_role}: '
+                    'not run',
+                    file=sys.stderr,
+                )
+                continue
+            runs = repo.runs(sha, any_name=True)
+            if runs:
+                if any(r['status'] != 'completed' for r in runs.values()):
+                    continue  # running or queued
+                # Ran already: again only when the label was set again after that run.
+                if labelled_at <= max(r['started_at'] or r['completed_at'] for r in runs.values()):
+                    continue
+            repo.queue(sha)
+            print(number, sha)
+        return 0
+    sha = os.environ['GITHUB_CHECK_SHA']
+    runs = repo.runs(sha)
+    if command == 'start':
+        name = argv[1]
+        body = {'status': 'in_progress'}
+        if name in runs:
+            repo.api('PATCH', f'/check-runs/{runs[name]["id"]}', body)
+        else:
+            repo.api('POST', '/check-runs', {'name': name, 'head_sha': sha, **body})
+        return 0
+    if command == 'finish':
+        name, result, step, out = argv[1:5]
+        body = {'status': 'completed', 'conclusion': result}
+        headline, text = summary(step, out)
+        body['output'] = {'title': f'{name}: {headline or result}', 'summary': text}
+        log = console(step, out)
+        if log:
+            body['output']['text'] = log
+        if name in runs:
+            repo.api('PATCH', f'/check-runs/{runs[name]["id"]}', body)
+        else:
+            repo.api('POST', '/check-runs', {'name': name, 'head_sha': sha, **body})
+        return 0
+    # finish-open
+    for name, run in runs.items():
+        if run['status'] == 'completed':
+            continue
+        result = 'cancelled' if run['status'] == 'in_progress' else 'skipped'
+        repo.api(
+            'PATCH',
+            f'/check-runs/{run["id"]}',
+            {
+                'status': 'completed',
+                'conclusion': result,
+                'output': {
+                    'title': f'{name}: {result}',
+                    'summary': 'The lab run ended before this stage ran.'
+                    if result == 'skipped'
+                    else 'The lab run was stopped during this stage.',
+                },
+            },
+        )
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

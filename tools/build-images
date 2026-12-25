@@ -22,6 +22,22 @@ if [ "${1:-}" = --ubuntu ]; then
 fi
 TAG=${1:-0.1}
 shift || true
+# docker build with its full output in $BUILD_LOGS/<name>.log (default artifacts/build-logs); on failure, the last 80
+# lines of it, where the failing command's own error is (docker build -q shows only which command failed).
+BUILD_LOGS=${BUILD_LOGS:-artifacts/build-logs}
+mkdir -p "$BUILD_LOGS"
+build() { # name, then docker build arguments
+  local name=$1 log
+  shift
+  log="$BUILD_LOGS/$name.log"
+  if docker build --progress=plain "$@" > "$log" 2>&1; then
+    echo "   ok ($log)"
+  else
+    echo "== the build of $name failed; the last 80 lines of $log:"
+    tail -n 80 "$log"
+    return 1
+  fi
+}
 TARGETS=(openmcx-mcptt-server openmcx-mcvideo-server openmcx-mcdata-server openmcx-common openmcx-http-proxy
   openmcx-user-db openmcx-all)
 DEV_IMAGE=openmcx-dev:0.7
@@ -34,7 +50,7 @@ if [ -n "$UBUNTU" ]; then
     DEV_IMAGE=openmcx-dev:0.7-ubuntu$UBUNTU
     if ! docker image inspect "$DEV_IMAGE" >/dev/null 2>&1; then
       echo "== $DEV_IMAGE"
-      docker build -q -t "$DEV_IMAGE" --build-arg BASE_IMAGE="$base" --build-arg UBUNTU="$UBUNTU" \
+      build "${DEV_IMAGE//[:\/]/_}" -t "$DEV_IMAGE" --build-arg BASE_IMAGE="$base" --build-arg UBUNTU="$UBUNTU" \
         -f docker/Dockerfile.dev .
     fi
   fi
@@ -44,6 +60,6 @@ docker image inspect "$DEV_IMAGE" >/dev/null 2>&1 \
   || { echo "$DEV_IMAGE is missing: docker build -t openmcx-dev:0.7 -f docker/Dockerfile.dev ." >&2; exit 1; }
 for target in "${TARGETS[@]}"; do
   echo "== $target:$TAG"
-  docker build -q --target "$target" -t "$target:$TAG" -f docker/Dockerfile "${release_args[@]}" "$@" .
+  build "$target" --target "$target" -t "$target:$TAG" -f docker/Dockerfile "${release_args[@]}" "$@" .
 done
 docker image ls --format '{{.Repository}}:{{.Tag}}  {{.Size}}' | grep -E "^($(IFS=\|; echo "${TARGETS[*]}")):$TAG " | sort

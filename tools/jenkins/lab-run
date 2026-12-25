@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+# The lab stages of a Jenkins lab run (tools/jenkins/Jenkinsfile.lab), one step per stage; also runs by hand, from the
+# top of a server tree (docs/JENKINS.md).
+#
+#   tools/jenkins/lab-run images            server images, client image (from LAB_CLIENT_TREE) and setup image
+#   tools/jenkins/lab-run server-regress    tools/regress.py over TCP and TLS
+#   tools/jenkins/lab-run tutorials         the unit-test tutorials, on the images of this run
+#   tools/jenkins/lab-run android-regress   the Android client's regression (LAB_CLIENT_TREE)
+#   tools/jenkins/lab-run clean             tools/lab-clean, the images of this run, runs older than 30 days
+#
+# Settings (environment):
+#   LAB_TAG            image tag of this run                     default ci-<short commit>
+#   LAB_OUT            where the run's reports and traces go     default artifacts/lab/<LAB_TAG>
+#   LAB_RUNS           directory of all runs, pruned by clean    optional
+#   LAB_CLIENT_TREE    a checkout of openmcx-client (images, android-regress)
+#   LAB_LOCKS          directory of the build and lab locks      default artifacts/locks
+#   LAB_BIN            put first in PATH (tshark)                optional
+#   LAB_JOBS           parallel labs                             default 4
+#   LAB_SELECT         server regression selection, e.g. smoke   default all
+#   LAB_ANDROID_SELECT Android regression selection              default all
+#   LAB_TUTORIALS      tutorials to run, e.g. "01 07"            default all
+#   LAB_ADMIN_IMAGE    admin image                               default the regression's and tutorials' own
+#   LAB_KAMAILIO_IMAGE kamailio image of the tutorials           default the tutorials' own
+#   GITHUB_CHECK_SHA   report the step to GitHub as a check run on this commit (tools/jenkins/github-checks)
+#
+# Each step exits non-zero when what it ran failed; its report is in LAB_OUT/<step>.
+
+set -euo pipefail
+
+step=${1:-}
+tree=$(pwd)
+[[ -x $tree/tools/build-images ]] || { echo "lab-run: run it from the top of a server tree" >&2; exit 2; }
+TAG=${LAB_TAG:-ci-$(git -C "$tree" rev-parse --short=7 HEAD)}
+OUT=${LAB_OUT:-$tree/artifacts/lab/$TAG}
+LOCKS=${LAB_LOCKS:-$tree/artifacts/locks}
+JOBS=${LAB_JOBS:-4}
+CLIENT_IMAGE=openmcx-client:$TAG
+SETUP_IMAGE=openmcx-setup:$TAG
+[[ -n ${LAB_BIN:-} ]] && export PATH=$LAB_BIN:$PATH
+mkdir -p "$OUT" "$LOCKS"
+
+# A pull request's run reports each stage to GitHub: running now, then its result with a public summary of its
+# reports (counts, and the name and reason of what failed).
+declare -A stage_of=([images]='8 · Lab Images' [server-regress]='9 · Server Regression (TCP and TLS)'
+                     [tutorials]='10 · Tutorials' [android-regress]='11 · Android Regression')
+checks=$(dirname "$0")/github-checks
+report_end() {
+    local rc=$? result=success
+    ((rc)) && result=failure
+    # Let tee write the last lines before the check reads them.
+    exec 1>&3 2>&4
+    wait "$tee_pid" 2>/dev/null || true
+    "$checks" finish "${stage_of[$step]}" "$result" "$step" "$OUT" ||
+        echo "lab-run: the result could not be reported to GitHub" >&2
+    exit $rc
+}
+if [[ -n ${GITHUB_CHECK_SHA:-} && -n ${stage_of[$step]:-} ]]; then
+    # The console output also goes to OUT/<step>.console.log, whose end the check shows (without paths).
+    exec 3>&1 4>&2 > >(tee "$OUT/$step.console.log") 2>&1
+    tee_pid=$!
+    "$checks" start "${stage_of[$step]}" || echo "lab-run: the start could not be reported to GitHub" >&2
+    trap report_end EXIT
+fi
+
+client_tree() {
+    [[ -d ${LAB_CLIENT_TREE:-} ]] || { echo "lab-run: LAB_CLIENT_TREE is not a client checkout" >&2; exit 2; }
+    cd "$LAB_CLIENT_TREE" && pwd
+}
+
+# Time a command and write "<name> rc=<rc> elapsed=<h>h<m>m<s>s" to LAB_OUT/steps.txt; return its status.
+timed() {
+    local name=$1 start rc=0 e
+    shift
+    start=$(date +%s)
+    "$@" || rc=$?
+    e=$(($(date +%s) - start))
+    printf '%s %s rc=%d elapsed=%dh%dm%ds\n' "$(date +%H:%M:%S)" "$name" "$rc" $((e / 3600)) $((e % 3600 / 60)) $((e % 60)) |
+        tee -a "$OUT/steps.txt"
+    return $rc
+}
+
+case $step in
+images)
+    client=$(client_tree)
+    cd "$tree"
+    tools/mcx fetch
+    tools/mcx speech
+    timed server-images flock "$LOCKS/build.lock" tools/build-images "$TAG"
+    timed client-image bash -c "cd '$client/linux' && flock '$LOCKS/build.lock' tools/build-image -t '$CLIENT_IMAGE' --server '$tree'"
+    timed setup-image flock "$LOCKS/build.lock" docker build -q -t "$SETUP_IMAGE" \
+        -f tutorials/end-to-end/01-mcx-over-wlan-android/setup/Dockerfile .
+    ;;
+server-regress)
+    select=(--all)
+    [[ -n ${LAB_SELECT:-} ]] && select=(--select "$LAB_SELECT")
+    admin=()
+    [[ -n ${LAB_ADMIN_IMAGE:-} ]] && admin=(--admin-image "$LAB_ADMIN_IMAGE")
+    timed server-regress flock "$LOCKS/lab.lock" python3 tools/regress.py --images "$TAG" --client-image "$CLIENT_IMAGE" \
+        "${admin[@]}" "${select[@]}" --transport both --jobs "$JOBS" --output "$OUT/server-regress"
+    ;;
+tutorials)
+    dest=$OUT/tutorials
+    rm -rf "$dest"
+    mkdir -p "$dest"
+    # The tutorials name the develop images on Docker Hub: use this run's instead.
+    rewrite="s#docker.io/openmcx/openmcx-client:develop#$CLIENT_IMAGE#; s#docker.io/openmcx/openmcx-setup:develop#$SETUP_IMAGE#"
+    [[ -n ${LAB_ADMIN_IMAGE:-} ]] && rewrite+="; s#docker.io/openmcx/openmcx-admin:develop#$LAB_ADMIN_IMAGE#"
+    [[ -n ${LAB_KAMAILIO_IMAGE:-} ]] && rewrite+="; s#docker.io/openmcx/openmcx-kamailio:develop#$LAB_KAMAILIO_IMAGE#"
+    rewrite+="; s#docker.io/openmcx/(openmcx-[a-z-]+):develop#\\1:$TAG#"
+    failed=()
+    echo "| Tutorial | Result | Time |" > "$dest/summary.md"
+    echo "|---|---|---|" >> "$dest/summary.md"
+    for src in tutorials/unit-tests/[0-9]*/; do
+        name=$(basename "$src")
+        if [[ -n ${LAB_TUTORIALS:-} ]] && ! grep -qw "${name%%-*}" <<< "$LAB_TUTORIALS"; then continue; fi
+        cp -a "$src" "$dest/$name"
+        rm -rf "$dest/$name/config"
+        sed -i -E "$rewrite" "$dest/$name/docker-compose.yaml"
+        start=$(date +%s)
+        rc=0
+        timed "tutorial-$name" flock "$LOCKS/lab.lock" bash -c "cd '$dest/$name' &&
+            { docker compose --profile setup run --rm setup && docker compose up -d --wait && ./run.sh; rc=\$?;
+              docker compose --profile setup --profile activation down -v; exit \$rc; } > '$dest/$name.log' 2>&1" || rc=$?
+        e=$(($(date +%s) - start))
+        result=passed
+        if ((rc)); then result=failed; failed+=("$name"); fi
+        printf '| %s | %s | %dm%02ds |\n' "$name" "$result" $((e / 60)) $((e % 60)) >> "$dest/summary.md"
+    done
+    if ((${#failed[@]})); then
+        echo "lab-run: tutorials failed: ${failed[*]} (logs in $dest)" >&2
+        exit 1
+    fi
+    ;;
+android-regress)
+    client=$(client_tree)
+    select=(--all)
+    [[ -n ${LAB_ANDROID_SELECT:-} ]] && select=(--select "$LAB_ANDROID_SELECT")
+    timed android-regress bash -c "cd '$client' && flock '$LOCKS/lab.lock' python3 android/tools/regress.py \
+        --server-tree '$tree' --server-image 'openmcx-all:$TAG' --peer-image '$CLIENT_IMAGE' ${select[*]} \
+        --jobs '$JOBS' --out '$OUT/android-regress'"
+    ;;
+clean)
+    tools/lab-clean || true
+    docker images --format '{{.Repository}}:{{.Tag}}' | grep -E "^openmcx-[a-z-]+:$TAG\$" | xargs -r docker rmi -f > /dev/null
+    if [[ -n ${LAB_RUNS:-} && -d $LAB_RUNS ]]; then
+        find "$LAB_RUNS" -mindepth 2 -maxdepth 2 -type d -mtime +30 -exec rm -rf {} +
+    fi
+    ;;
+*)
+    sed -n '5,28p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

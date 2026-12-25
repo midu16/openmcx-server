@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+# Run the Jenkins controller of the lab runs and its lab agent on this machine (docs/JENKINS.md).
+#
+#   tools/jenkins/jenkins up          build and start the controller on 127.0.0.1:8080 (the admin password is made once)
+#   tools/jenkins/jenkins agent       run the lab agent in the foreground, as you (needs Java 21: openjdk-21-jre-headless)
+#   tools/jenkins/jenkins service     install and start the agent as a systemd user service (jenkins-lab-agent), and
+#                                     with GITHUB_APP_ID set, a timer that polls GitHub every 5 minutes (jenkins-lab-poll)
+#   tools/jenkins/jenkins poll        start a lab run for each pull request labelled lab whose head has no lab checks yet
+#   tools/jenkins/jenkins reload      apply a changed casc.yaml to the running controller
+#   tools/jenkins/jenkins status      controller container and agent connection
+#   tools/jenkins/jenkins down        stop the controller (its jenkins_home volume is kept)
+#
+# Settings, from the environment or from ~/.config/openmcs-jenkins.env (KEY=value lines):
+#   JENKINS_SECRETS     directory of the jenkins-admin-password file      default ~/.openmcx-secrets
+#   LAB_AGENT_DIR       the agent's work directory (its job workspaces)   default ~/.local/state/openmcs-jenkins/agent
+#   LAB_LOCKS           directory of the lab and build locks (flock), shared with runs by hand
+#                                                                         default ~/.local/state/openmcs-jenkins/locks
+#   LAB_BIN             directory put first in PATH for lab runs (tshark), optional
+#   LAB_KAMAILIO_IMAGE, LAB_ADMIN_IMAGE   images the lab runs use instead of the develop ones on Docker Hub, optional
+#   GITHUB_APP_ID, GITHUB_APP_KEY         the lab's GitHub App and its private key file, for poll and the checks
+#   GITHUB_REPO                           the repository polled                default openMCS/openmcs-server
+#
+# The admin password is never printed: it is in $JENKINS_SECRETS/jenkins-admin-password (mode 600).
+
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+url=http://127.0.0.1:8080
+env_file=${OPENMCS_JENKINS_ENV:-$HOME/.config/openmcs-jenkins.env}
+# shellcheck source=/dev/null
+if [[ -f $env_file ]]; then set -a; . "$env_file"; set +a; fi
+state=${XDG_STATE_HOME:-$HOME/.local/state}/openmcs-jenkins
+export JENKINS_SECRETS=${JENKINS_SECRETS:-$HOME/.openmcx-secrets}
+export LAB_AGENT_DIR=${LAB_AGENT_DIR:-$state/agent}
+export LAB_LOCKS=${LAB_LOCKS:-$state/locks}
+export LAB_BIN=${LAB_BIN:-} LAB_KAMAILIO_IMAGE=${LAB_KAMAILIO_IMAGE:-} LAB_ADMIN_IMAGE=${LAB_ADMIN_IMAGE:-}
+export GITHUB_APP_ID=${GITHUB_APP_ID:-} GITHUB_APP_KEY=${GITHUB_APP_KEY:-} GITHUB_REPO=${GITHUB_REPO:-openMCS/openmcs-server}
+password_file=$JENKINS_SECRETS/jenkins-admin-password
+
+compose() { docker compose -f "$here/compose.yaml" "$@"; }
+
+# curl as admin, the password passed on stdin, never on the command line.
+admin_curl() {
+    printf 'user = "admin:%s"\n' "$(cat "$password_file")" | curl -fsS -K - "$@"
+}
+
+# Apply casc.yaml to the running controller: a job added there is created at once (at a start, Jenkins writes it
+# to disk but loads it only at the next start), and a running controller takes a changed casc.yaml without a restart.
+reload_config() {
+    local jar crumb
+    jar=$(mktemp)
+    crumb=$(admin_curl -c "$jar" "$url/crumbIssuer/api/json" |
+        python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["crumbRequestField"] + ":" + d["crumb"])')
+    admin_curl -b "$jar" -H "$crumb" -X POST -o /dev/null "$url/configuration-as-code/reload"
+    rm -f "$jar"
+}
+
+wait_ready() {
+    local i
+    for i in $(seq 1 120); do
+        if curl -fs -o /dev/null "$url/login"; then return 0; fi
+        sleep 2
+    done
+    echo "jenkins: the controller did not answer on $url in 4 minutes (tools/jenkins/jenkins logs)" >&2
+    return 1
+}
+
+case ${1:-} in
+up)
+    mkdir -p "$JENKINS_SECRETS" "$LAB_AGENT_DIR" "$LAB_LOCKS"
+    chmod 700 "$JENKINS_SECRETS"
+    if [[ ! -s $password_file ]]; then
+        (umask 077; openssl rand -base64 24 | tr -d '\n' > "$password_file")
+        echo "jenkins: admin password made: $password_file"
+    fi
+    compose up -d --build
+    wait_ready
+    reload_config
+    echo "jenkins: controller up on $url (user admin, password in $password_file)"
+    ;;
+agent)
+    command -v java >/dev/null || { echo "jenkins: Java is missing: sudo apt install openjdk-21-jre-headless" >&2; exit 1; }
+    mkdir -p "$LAB_AGENT_DIR"
+    wait_ready
+    curl -fsS -o "$LAB_AGENT_DIR/agent.jar.new" "$url/jnlpJars/agent.jar"
+    mv "$LAB_AGENT_DIR/agent.jar.new" "$LAB_AGENT_DIR/agent.jar"
+    secret=$(admin_curl "$url/computer/lab/jenkins-agent.jnlp" |
+        python3 -c 'import sys, xml.etree.ElementTree as E; print(E.parse(sys.stdin).getroot().find("application-desc/argument").text)')
+    (umask 077; printf '%s' "$secret" > "$LAB_AGENT_DIR/secret")
+    cd "$LAB_AGENT_DIR"
+    exec java -jar agent.jar -url "$url/" -name lab -secret @"$LAB_AGENT_DIR/secret" -webSocket -workDir "$LAB_AGENT_DIR"
+    ;;
+service)
+    unit=$HOME/.config/systemd/user/jenkins-lab-agent.service
+    mkdir -p "$(dirname "$unit")"
+    cat > "$unit" <<EOF
+[Unit]
+Description=Jenkins lab agent of the OpenMCS lab runs
+After=docker.service
+
+[Service]
+ExecStart=$here/jenkins agent
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+    if [[ -n $GITHUB_APP_ID ]]; then
+        cat > "$(dirname "$unit")/jenkins-lab-poll.service" <<EOF
+[Unit]
+Description=Start lab runs of the pull requests labelled lab
+
+[Service]
+Type=oneshot
+ExecStart=$here/jenkins poll
+EOF
+        cat > "$(dirname "$unit")/jenkins-lab-poll.timer" <<EOF
+[Unit]
+Description=Poll GitHub for pull requests labelled lab every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
+EOF
+    fi
+    systemctl --user daemon-reload
+    systemctl --user enable --now jenkins-lab-agent
+    echo "jenkins: agent service started (journalctl --user -u jenkins-lab-agent)."
+    if [[ -n $GITHUB_APP_ID ]]; then
+        systemctl --user enable --now jenkins-lab-poll.timer
+        echo "jenkins: GitHub poll every 5 minutes (journalctl --user -u jenkins-lab-poll)."
+    fi
+    echo "jenkins: to keep it running when you are logged out: sudo loginctl enable-linger $(id -un)"
+    ;;
+status)
+    compose ps
+    if curl -fsS -o /dev/null "$url/login" 2>/dev/null; then
+        admin_curl "$url/computer/lab/api/json?tree=offline" |
+            python3 -c 'import json, sys; print("lab agent:", "offline" if json.load(sys.stdin)["offline"] else "online")'
+    fi
+    ;;
+poll)
+    [[ -n $GITHUB_APP_ID && -r $GITHUB_APP_KEY ]] || { echo "jenkins: GITHUB_APP_ID and GITHUB_APP_KEY are not set" >&2; exit 1; }
+    wait_ready
+    "$here/github-checks" poll | while read -r number sha; do
+        jar=$(mktemp)
+        crumb=$(admin_curl -c "$jar" "$url/crumbIssuer/api/json" |
+            python3 -c 'import json, sys; d = json.load(sys.stdin); print(d["crumbRequestField"] + ":" + d["crumb"])')
+        if admin_curl -b "$jar" -H "$crumb" -X POST "$url/job/lab-manual/buildWithParameters" \
+            --data-urlencode "PR_NUMBER=$number" --data-urlencode "SERVER_SHA=$sha"; then
+            echo "jenkins: lab run queued for #$number at ${sha:0:7}"
+        else
+            echo "jenkins: could not start the lab run of #$number: its lab checks are closed as skipped" >&2
+            GITHUB_CHECK_SHA=$sha "$here/github-checks" finish-open || true
+        fi
+        rm -f "$jar"
+    done
+    ;;
+reload)
+    reload_config
+    echo "jenkins: casc.yaml applied"
+    ;;
+logs)
+    compose logs --tail 100 controller
+    ;;
+down)
+    compose down
+    ;;
+*)
+    sed -n '5,26p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

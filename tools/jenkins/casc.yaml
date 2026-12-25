@@ -1,0 +1,138 @@
+#
+# OpenMCS Licence Information : AGPL-3.0-or-later
+#
+# Jenkins controller configuration (Configuration as Code), read at every start: changes made in the web interface
+# are lost at the next restart; change this file instead (docs/JENKINS.md).
+#
+# Secrets come from /run/secrets/<name> (Compose secrets): ${jenkins-admin-password}. ${LAB_AGENT_DIR} and the
+# LAB_* values of the agent come from the controller's environment (compose.yaml).
+
+jenkins:
+  systemMessage: "OpenMCS lab runs. Local to this machine: traces and logs stay here for 30 days."
+  # Nothing runs on the controller: every build runs on the lab agent, on the host.
+  numExecutors: 0
+  mode: EXCLUSIVE
+  # Agents connect over WebSocket on the HTTP port; no separate agent port.
+  slaveAgentPort: -1
+  disableRememberMe: true
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: admin
+          name: Lab admin
+          password: "${jenkins-admin-password}"
+  authorizationStrategy:
+    globalMatrix:
+      entries:
+        - user:
+            name: admin
+            permissions:
+              - "Overall/Administer"
+        - group:
+            name: authenticated
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+  nodes:
+    - permanent:
+        name: lab
+        labelString: lab
+        nodeDescription: "This machine: Docker, the emulators and the lab locks"
+        # One lab run at a time; manual runs take the same locks (LAB_LOCKS).
+        numExecutors: 1
+        mode: EXCLUSIVE
+        remoteFS: "${LAB_AGENT_DIR}"
+        launcher:
+          inbound:
+            webSocket: true
+            workDirSettings:
+              disabled: false
+              failIfWorkDirIsMissing: false
+              internalDir: remoting
+        retentionStrategy: always
+        nodeProperties:
+          - envVars:
+              env:
+                - key: LAB_RUNS
+                  value: "${LAB_AGENT_DIR}/runs"
+                - key: LAB_LOCKS
+                  value: "${LAB_LOCKS}"
+                - key: LAB_BIN
+                  value: "${LAB_BIN}"
+                - key: LAB_KAMAILIO_IMAGE
+                  value: "${LAB_KAMAILIO_IMAGE}"
+                - key: LAB_ADMIN_IMAGE
+                  value: "${LAB_ADMIN_IMAGE}"
+
+security:
+  globalJobDslSecurityConfiguration:
+    useScriptSecurity: true
+
+unclassified:
+  location:
+    url: "http://127.0.0.1:8080/"
+  buildDiscarders:
+    configuredBuildDiscarders:
+      - "jobBuildDiscarder"
+      - simpleBuildDiscarder:
+          discarder:
+            logRotator:
+              daysToKeepStr: "30"
+              artifactDaysToKeepStr: "30"
+
+jobs:
+  # Checks that the lab agent is connected and can reach Docker: no lab, a few seconds.
+  - script: |
+      pipelineJob('lab-smoke') {
+        description('Is the lab agent connected and can it use Docker?')
+        definition {
+          cps {
+            sandbox(true)
+            script('''
+              pipeline {
+                agent { label 'lab' }
+                options { timeout(time: 5, unit: 'MINUTES') }
+                stages {
+                  stage('Agent') {
+                    steps {
+                      sh 'id -un; uname -r; nproc; df -h --output=avail . | tail -1'
+                      sh 'docker version --format "Docker {{.Server.Version}}"'
+                      sh 'docker ps --format "{{.Names}}" | wc -l'
+                    }
+                  }
+                }
+              }
+            '''.stripIndent())
+          }
+        }
+      }
+  # A lab run started by hand, on any server branch (SERVER_REF), with the Jenkinsfile of the branch below.
+  - script: |
+      pipelineJob('lab-manual') {
+        description('Lab run (stages 8 to 11) of a server branch, started by hand')
+        // The same parameters as Jenkinsfile.lab, so the first build already takes them.
+        parameters {
+          stringParam('SERVER_REF', 'main', 'openmcs-server branch to test')
+          stringParam('PR_NUMBER', '', 'Pull request to test, with SERVER_SHA (set by tools/jenkins/jenkins poll); its stages are reported to GitHub')
+          stringParam('SERVER_SHA', '', 'Commit of PR_NUMBER to test')
+          stringParam('CLIENT_BRANCH', 'main', 'openmcs-client branch the client images and the Android regression are built from')
+          stringParam('LAB_SELECT', '', 'Server regression selection (tools/regress.py --select); empty: all')
+          stringParam('LAB_ANDROID_SELECT', '', 'Android regression selection; empty: all')
+          stringParam('LAB_TUTORIALS', '', 'Tutorials to run, e.g. "01 07"; empty: all')
+          stringParam('KAMAILIO_IMAGE', '', 'Kamailio image of the tutorials; empty: the lab machine setting')
+          booleanParam('RUN_ANDROID', true, 'Run 11 · Android Regression')
+        }
+        definition {
+          cpsScm {
+            scm {
+              git {
+                remote { url('https://github.com/openMCS/openmcs-server.git') }
+                branch('test/jenkins-lab')
+              }
+            }
+            scriptPath('tools/jenkins/Jenkinsfile.lab')
+            lightweight(true)
+          }
+        }
+      }

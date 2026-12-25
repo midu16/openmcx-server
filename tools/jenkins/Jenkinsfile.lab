@@ -1,0 +1,110 @@
+// OpenMCS Licence Information : AGPL-3.0-or-later
+//
+// The lab run of a server pull request, on the lab agent of this machine (docs/JENKINS.md). It follows the GitHub
+// checks 1 to 7 (.github/workflows/ci.yml) with the stages that need the lab: 8 to 11. Each stage is a step of
+// tools/jenkins/lab-run, which also runs by hand. A failed regression stage does not stop the next ones; the lab
+// and the images of the run are removed at the end, whatever the outcome.
+//
+// The stages run the tools/jenkins of the job's own checkout (ci/) on the server tree under test (server/): the pull
+// request by default, or SERVER_REF, which need not have tools/jenkins yet.
+//
+// Reports and traces stay on this machine, in $LAB_RUNS/<job>/<build>, for 30 days; Jenkins keeps only the summaries.
+
+pipeline {
+    agent { label 'lab' }
+    options {
+        skipDefaultCheckout()
+        timestamps()
+        timeout(time: 6, unit: 'HOURS')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(daysToKeepStr: '30'))
+    }
+    parameters {
+        string(name: 'SERVER_REF', defaultValue: '', description: 'openmcs-server branch to test; empty: the change of this build')
+        string(name: 'PR_NUMBER', defaultValue: '', description: 'Pull request to test, with SERVER_SHA (set by tools/jenkins/jenkins poll); its stages are reported to GitHub')
+        string(name: 'SERVER_SHA', defaultValue: '', description: 'Commit of PR_NUMBER to test')
+        string(name: 'CLIENT_BRANCH', defaultValue: 'main', description: 'openmcs-client branch the client images and the Android regression are built from')
+        string(name: 'LAB_SELECT', defaultValue: '', description: 'Server regression selection (tools/regress.py --select); empty: all')
+        string(name: 'LAB_ANDROID_SELECT', defaultValue: '', description: 'Android regression selection; empty: all')
+        string(name: 'LAB_TUTORIALS', defaultValue: '', description: 'Tutorials to run, e.g. "01 07"; empty: all')
+        string(name: 'KAMAILIO_IMAGE', defaultValue: '', description: 'Kamailio image of the tutorials; empty: the lab machine setting')
+        booleanParam(name: 'RUN_ANDROID', defaultValue: true, description: 'Run 11 · Android Regression')
+    }
+    environment {
+        LAB_CLIENT_TREE = "${WORKSPACE}/client"
+        LAB_OUT = "${env.LAB_RUNS}/${env.JOB_NAME.replaceAll('[^A-Za-z0-9_.-]', '_')}/${env.BUILD_NUMBER}"
+        LAB_TAG = "ci-${env.JOB_BASE_NAME.replaceAll('[^A-Za-z0-9_.-]', '_')}-${env.BUILD_NUMBER}"
+        LAB_SELECT = "${params.LAB_SELECT}"
+        LAB_ANDROID_SELECT = "${params.LAB_ANDROID_SELECT}"
+        LAB_TUTORIALS = "${params.LAB_TUTORIALS}"
+        GITHUB_CHECK_SHA = "${params.PR_NUMBER ? params.SERVER_SHA : ''}"
+        LAB_KAMAILIO_IMAGE = "${params.KAMAILIO_IMAGE ?: env.LAB_KAMAILIO_IMAGE}"
+    }
+    stages {
+        stage('Checkout') {
+            steps {
+                dir('ci') { checkout scm }
+                dir('server') {
+                    script {
+                        if (params.PR_NUMBER) {
+                            currentBuild.displayName = "#${env.BUILD_NUMBER} PR ${params.PR_NUMBER}"
+                            checkout([$class: 'GitSCM', branches: [[name: params.SERVER_SHA]],
+                                      userRemoteConfigs: [[url: 'https://github.com/openMCS/openmcs-server.git',
+                                                           refspec: "+refs/pull/${params.PR_NUMBER}/head:refs/remotes/origin/pr/${params.PR_NUMBER}"]]])
+                        } else if (params.SERVER_REF) {
+                            git url: 'https://github.com/openMCS/openmcs-server.git', branch: params.SERVER_REF
+                        } else {
+                            checkout scm
+                        }
+                    }
+                }
+                dir('client') {
+                    git url: 'https://github.com/openMCS/openmcs-client.git', branch: params.CLIENT_BRANCH
+                }
+            }
+        }
+        stage('8 · Lab Images') {
+            steps {
+                dir('server') { sh '../ci/tools/jenkins/lab-run images' }
+            }
+        }
+        stage('9 · Server Regression (TCP and TLS)') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    dir('server') { sh '../ci/tools/jenkins/lab-run server-regress' }
+                }
+            }
+        }
+        stage('10 · Tutorials') {
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    dir('server') { sh '../ci/tools/jenkins/lab-run tutorials' }
+                }
+            }
+        }
+        stage('11 · Android Regression') {
+            when { expression { params.RUN_ANDROID } }
+            steps {
+                catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+                    dir('server') { sh '../ci/tools/jenkins/lab-run android-regress' }
+                }
+            }
+        }
+    }
+    post {
+        always {
+            dir('server') { sh '../ci/tools/jenkins/lab-run clean' }
+            sh '''
+                rm -rf summaries && mkdir summaries
+                cp "$LAB_OUT/steps.txt" summaries/ 2>/dev/null || true
+                cp "$LAB_OUT/server-regress/summary.md" summaries/server-regress.md 2>/dev/null || true
+                cp "$LAB_OUT/tutorials/summary.md" summaries/tutorials.md 2>/dev/null || true
+                cp "$LAB_OUT/android-regress/SUMMARY.md" summaries/android-regress.md 2>/dev/null || true
+                echo "Reports and traces on the lab machine: $LAB_OUT" > summaries/README.txt
+            '''
+            archiveArtifacts artifacts: 'summaries/*', allowEmptyArchive: true
+            // Stages that never ran (skipped, or the run stopped) are closed on GitHub too.
+            sh '[ -z "$GITHUB_CHECK_SHA" ] || ci/tools/jenkins/github-checks finish-open'
+        }
+    }
+}

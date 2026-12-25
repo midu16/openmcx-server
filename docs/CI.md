@@ -71,7 +71,9 @@ tools/ci/sanitize                    # unit tests under the sanitizers, Go tests
 ## 3. What the run keeps
 
 The code style stage uploads its lists of findings (`static-findings`, kept 14 days), and the memory stage its logs and
-sanitizer reports when it fails (`sanitizer-reports`). The build stage lists the images and their sizes in the run's
+sanitizer reports when it fails (`sanitizer-reports`). A build stage that fails uploads the full output of its image
+builds (`build-logs-<stage>`): `tools/build-images` and `tools/ci/build-centos` keep it in `artifacts/build-logs/`
+and print its last 80 lines in the job's log, where the failing command's own error is. The build stage lists the images and their sizes in the run's
 summary. No other file of the run is uploaded: the labs' keys, certificates, captures and card data never leave the
 machine that ran them.
 

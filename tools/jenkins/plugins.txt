@@ -1,0 +1,10 @@
+# Jenkins plugins of the lab controller, with their dependencies resolved at build time.
+configuration-as-code
+job-dsl
+workflow-aggregator
+git
+github-branch-source
+github-checks
+pipeline-graph-view
+timestamper
+matrix-auth
